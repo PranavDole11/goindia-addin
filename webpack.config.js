@@ -339,7 +339,18 @@ module.exports = async (env, options) => {
               to: distRoot,
             }),
             new CopyToDistRootPlugin({
-              files: ["google-signin-dialog.html", "google-signin-callback.html", "_headers"],
+              // help.html needs the exact same treatment as the Google sign-in pages above: every
+              // @helpUrl in functions.js (see custom-functions-metadata-plugin's generated
+              // functions.json) is a hardcoded, UNVERSIONED absolute URL
+              // (https://goindia-addin.netlify.app/help.html#...) — Excel's "Help on this function"
+              // link opens that literal string verbatim, with none of the manifest*.xml PROD_BASE
+              // rewriting above applied to it. Without this, help.html only ever lands in this
+              // version's own dist/v{VERSION}/ folder, which RestoreLegacyRootPlugin's legacy-root
+              // snapshot (frozen from before help.html existed) then paves over at the true dist/
+              // root — so the hosted link 404s even though the file is sitting right there one
+              // folder down. Confirmed live: Partner Center's "Your offer must have the helpUrl
+              // property set" re-submission opened exactly that 404.
+              files: ["google-signin-dialog.html", "google-signin-callback.html", "_headers", "help.html"],
               from: outputPath,
               to: distRoot,
             }),
