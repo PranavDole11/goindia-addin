@@ -26,6 +26,7 @@ import METRIC_REGISTRY from "../taskpane/metric-registry.json";
  * SPIKE ONLY. Proves the Custom Functions manifest/webpack wiring works at all — no network,
  * no async, nothing that could fail for any reason other than "the plumbing is broken."
  * @customfunction
+ * @helpUrl https://goindia-addin.netlify.app/help.html#diagnostic
  * @returns {string} A static string.
  */
 function ping() {
@@ -38,6 +39,7 @@ function ping() {
  * identity. Log into the add-in via the task pane FIRST, then type this formula in the same
  * Excel session.
  * @customfunction
+ * @helpUrl https://goindia-addin.netlify.app/help.html#diagnostic
  * @returns {string} The logged-in user's id, or "NO_LOCAL_STORAGE_USER" if nothing is there.
  */
 function whoami() {
@@ -57,6 +59,7 @@ function whoami() {
  * cell elsewhere on the sheet, press F9/Ctrl+Alt+F9, and edit `nonce` itself — note which of
  * these actually change the returned timestamp.
  * @customfunction
+ * @helpUrl https://goindia-addin.netlify.app/help.html#diagnostic
  * @param {number} nonce Any value — changing it is the "edited input" trigger specifically.
  * @returns {Promise<string>} The ISO timestamp of this invocation.
  */
@@ -69,7 +72,22 @@ async function recalcProbe(nonce) {
 // which bundle/runtime reads it.
 const GOINDIASTOCKS_API_TOKEN = process.env.GOINDIASTOCKS_API_TOKEN || "";
 
+// Shown the instant a GET()/ENTITY() cell starts resolving, in place of Excel's own default
+// #BUSY! placeholder — see get()/entityGet() below, both now "streaming" custom functions
+// (CustomFunctions.StreamingInvocation) specifically so they can set this before the real
+// value is ready, which a plain Promise-returning function can never do: Excel shows #BUSY!
+// for ANY pending async custom function, hard-coded, with no way for the function itself to
+// override that text.
+const FETCHING_PLACEHOLDER = "#FETCHING";
+
 const BASIC_INFO_TABLE = "GIAStock_Data.dbo.basic_info";
+// get()'s own table/column arguments are attacker-controllable text that ends up straight in raw
+// SQL (see safeIdentifier + the allowlist check in get() below) — GIAStock_Data.dbo.* is allowed
+// by pattern because every METRIC_REGISTRY table genuinely lives there, and GET() allows NOTHING
+// outside that one database: it's deliberately scoped to financial metrics/companies only. A
+// non-Company entity (Sector, PMS, MTF, Bulk/Block Deals, ...) — including one backed by a table
+// outside GIAStock_Data, like bulk_block_record — goes through GIA.ENTITY() instead (see
+// entity-registry.json/ENTITY_REGISTRY.md), never by widening this check.
 const SCHEMA_BASE_URL = "https://ir-reports.s3.ap-south-1.amazonaws.com/dbcatalog/";
 const PERIOD_FORMAT_PLAIN_YEAR = "PLAIN_YEAR";
 const PERIOD_FORMAT_MONTH_YEAR_ANNUAL = "MONTH_YEAR_ANNUAL";
@@ -166,7 +184,21 @@ async function fetchRealTableColumnsUncached(qualifiedTable) {
     }
     return names;
 }
-const qualifyTable = (short) => (short === "basic_info" ? BASIC_INFO_TABLE : `GIAStock_Data.dbo.${short}`);
+// A BARE/short name (no dot — only ever METRIC_REGISTRY's own slot.prefer, or a short name typed
+// directly into a formula) is assumed to live in GIAStock_Data, which is true for every registry
+// table but NOT a safe assumption in general. An ALREADY-QUALIFIED name (one a caller explicitly
+// passed as a table/column override) is returned verbatim instead of being reconstructed —
+// reconstructing it from scratch is exactly the bug this replaces: resolveGetArgs used to reduce
+// a caller's already-qualified table down to its bare name (shortTableName) and hand THAT to
+// this function, which then silently rebuilt the WRONG database for any table that wasn't
+// actually in GIAStock_Data, 403ing its schema fetch with no indication why. get() itself still
+// only ever ACCEPTS the result if it resolves to GIAStock_Data.dbo.* (see its own isDefaultDatabaseTable
+// check) — this function just qualifies correctly either way, before that check runs.
+const qualifyTable = (nameOrShort) => {
+    const value = String(nameOrShort || "");
+    if (value.includes(".")) return value;
+    return value === "basic_info" ? BASIC_INFO_TABLE : `GIAStock_Data.dbo.${value}`;
+};
 
 // Converts a 2-digit fiscal-year suffix (as buildFormulaGrid's own "FY26"/"Q3 FY26" labels in
 // taskpane.js carry — see parseFiscalLabel below) to a full 4-digit year, by picking whichever
@@ -250,25 +282,31 @@ const extractDataFrequency = (markdown) => {
 // Caches the in-flight PROMISE rather than the resolved value, for the same reason
 // realColumnsCache above does — see its own comment.
 const schemaCache = new Map();
-const loadTableSchema = (short) => {
-    if (!schemaCache.has(short)) {
-        const pending = loadTableSchemaUncached(short);
+// Takes the FULLY-QUALIFIED table name directly now — callers already have it (either from
+// qualifyTable, or straight from a caller-supplied override), so this no longer re-derives it
+// itself. Re-deriving it from a bare short name here (the previous shape) is exactly what caused
+// GET() to silently rebuild the WRONG database for a table outside GIAStock_Data — see qualifyTable's
+// own comment. Cache key is now the qualified name too, which is fine: it's still one cache entry
+// per real table, just addressed by its full name instead of its short one.
+const loadTableSchema = (qualified) => {
+    if (!schemaCache.has(qualified)) {
+        const pending = loadTableSchemaUncached(qualified);
         // A REJECTED promise must not stay cached the way a resolved one does — otherwise a single
         // transient S3 blip would permanently break every formula on that table for the rest of
         // the session. (Caching the value only after the await, as this used to, got that right by
         // accident; caching the promise has to do it on purpose.)
-        pending.catch(() => schemaCache.delete(short));
-        schemaCache.set(short, pending);
+        pending.catch(() => schemaCache.delete(qualified));
+        schemaCache.set(qualified, pending);
     }
-    return schemaCache.get(short);
+    return schemaCache.get(qualified);
 };
-const loadTableSchemaUncached = async (short) => {
+const loadTableSchemaUncached = async (qualified) => {
     // dbcatalog's .md filenames are keyed by the FULLY-QUALIFIED table name (confirmed against
     // index.json, e.g. "GIAStock_Data.dbo.sc_year_data.md"), not the short name METRIC_REGISTRY's
     // "prefer"/table overrides use — fetching the short name 403s (S3 hides "no such key" behind
     // a 403 for anonymous requests, rather than a 404).
-    const res = await fetch(`${SCHEMA_BASE_URL}${encodeURIComponent(qualifyTable(short))}.md`);
-    if (!res.ok) throw new Error(`schema fetch for "${short}" returned ${res.status}`);
+    const res = await fetch(`${SCHEMA_BASE_URL}${encodeURIComponent(qualified)}.md`);
+    if (!res.ok) throw new Error(`schema fetch for "${qualified}" returned ${res.status}`);
     const markdown = await res.text();
     return { details: extractColumnDetails(markdown), frequency: extractDataFrequency(markdown) };
 };
@@ -289,7 +327,7 @@ const loadTableSchemaUncached = async (short) => {
  */
 async function resolveGetArgs(metric, period, quarterNo, table, column, periodLiteral) {
     if (table && column && periodLiteral) {
-        return { table: qualifyTable(shortTableName(table)), column, periodColumn: "", periodLiteral, modeColumn: "", estimateColumn: "" };
+        return { table: qualifyTable(table), column, periodColumn: "", periodLiteral, modeColumn: "", estimateColumn: "" };
     }
 
     let short = table ? shortTableName(table) : null;
@@ -305,8 +343,14 @@ async function resolveGetArgs(metric, period, quarterNo, table, column, periodLi
         candidateColumns = candidateColumns || slot.columns || [];
     }
 
+    // The caller's OWN table argument (when given) is what must be qualified, not `short` — by
+    // this point `short` has already been reduced to the bare name (shortTableName above), which
+    // throws away a caller-supplied qualifier. table is only ever ABSENT when short instead came
+    // from METRIC_REGISTRY's own slot.prefer (always a bare name genuinely in GIAStock_Data), so
+    // qualifyTable's short-name fallback is still exactly right for that case.
+    const qualified = qualifyTable(table || short);
     let schema;
-    try { schema = await loadTableSchema(short); } catch (e) { return { error: `couldn't load "${short}"'s schema: ${e.message}` }; }
+    try { schema = await loadTableSchema(qualified); } catch (e) { return { error: `couldn't load "${qualified}"'s schema: ${e.message}` }; }
 
     if (short === "basic_info") {
         const col = candidateColumns.find((c) => schema.details.has(c));
@@ -318,7 +362,7 @@ async function resolveGetArgs(metric, period, quarterNo, table, column, periodLi
     if (!cols.length && Array.from(schema.details.keys()).some(isTemplatedColumnName)) {
         // Templated table (e.g. sc_year_data, sc_quater_data) — its real per-metric columns
         // never appear literally in the doc, so fall back to INFORMATION_SCHEMA.
-        const realColumns = await fetchRealTableColumns(qualifyTable(short));
+        const realColumns = await fetchRealTableColumns(qualified);
         cols = candidateColumns.filter((c) => realColumns.includes(c));
     }
     if (!cols.length) return { error: `couldn't match a real column on ${short}` };
@@ -350,7 +394,7 @@ async function resolveGetArgs(metric, period, quarterNo, table, column, periodLi
     } else if (quarterNo) {
         return { error: `${short} has no period column to filter a quarter on` };
     }
-    return { table: qualifyTable(short), column: cols.join("|"), periodColumn, periodLiteral: resolvedPeriodLiteral, modeColumn, estimateColumn };
+    return { table: qualified, column: cols.join("|"), periodColumn, periodLiteral: resolvedPeriodLiteral, modeColumn, estimateColumn };
 }
 
 // ── Batching ──────────────────────────────────────────────────────────────────────────────────
@@ -483,6 +527,57 @@ async function fetchGroupChunk(group, fincodes, depth = 0) {
     return byKey;
 }
 
+// ── Snapshot-metric fallback ────────────────────────────────────────────────────────────────
+// Some tables hold exactly one row per company that gets OVERWRITTEN on every re-scrape rather
+// than accumulating a new row per period — e.g. a "latest" figure whose own period column just
+// advances to today's date each time it refreshes. A formula built against yesterday's period
+// literal then finds nothing in fetchGroupChunk's own period-filtered query above — not because
+// the metric is missing, but because that exact row doesn't exist under that period any more.
+//
+// Telling that apart from a GENUINE miss (this company never had this period at all) needs one
+// more query, run only for requests that already missed above: fetch each missed fincode's own
+// row(s) in this table with NO period filter at all, capped at 2 per fincode via ROW_NUMBER() —
+// enough to tell "exactly one row exists" (a snapshot — use it regardless of which period it's
+// actually dated) from "two or more exist" (genuinely multi-period — the requested one really
+// isn't there) without ever pulling a table's full history just to answer that question.
+function buildSnapshotProbeSql(group, fincodes) {
+    const periodColumn = safeIdentifier(group.periodColumn);
+    const modeColumn = safeIdentifier(group.modeColumn);
+    const estimateColumn = safeIdentifier(group.estimateColumn);
+    const inList = fincodes.map((f) => `'${escapeSqlLiteral(f)}'`).join(", ");
+    const innerCols = group.columns.map((c) => `t1.[${c}] AS [${c}]`).join(", ");
+    const outerCols = group.columns.map((c) => `[${c}]`).join(", ");
+    let sql = `SELECT fincode, [Period], ${outerCols} FROM (`
+        + `SELECT t1.fincode AS fincode, t1.[${periodColumn}] AS [Period], ${innerCols}, `
+        + `ROW_NUMBER() OVER (PARTITION BY t1.fincode ORDER BY t1.[${periodColumn}] DESC) AS rn `
+        + `FROM ${group.table} t1 JOIN ${BASIC_INFO_TABLE} b ON t1.fincode = b.fincode`;
+    if (modeColumn) sql += ` AND t1.[${modeColumn}] = b.mode`;
+    sql += ` WHERE b.fincode IN (${inList}) AND b.isdefault = 'yes'`;
+    if (estimateColumn) sql += ` AND t1.[${estimateColumn}] = 'no'`;
+    sql += `) x WHERE rn <= 2`;
+    return sql;
+}
+// Chunked at a fixed size rather than fetchGroupChunk's rowBudget-derived one — each fincode
+// contributes at most 2 rows here regardless of table size, so even a large miss set stays well
+// under the row cap without needing a dynamic chunk size.
+const SNAPSHOT_PROBE_CHUNK_SIZE = 1000;
+async function fetchSnapshotProbe(group, fincodes) {
+    const byFincode = new Map();
+    for (let i = 0; i < fincodes.length; i += SNAPSHOT_PROBE_CHUNK_SIZE) {
+        const chunk = fincodes.slice(i, i + SNAPSHOT_PROBE_CHUNK_SIZE);
+        const sql = buildSnapshotProbeSql(group, chunk);
+        const data = await runWalletQuery(sql, `[GIA.GET] snapshot-probe ${shortTableName(group.table)} x${chunk.length}`);
+        const columns = (data.columns || []).map((c) => c.name);
+        for (const row of (data.rows || [])) {
+            const f = String(row[0]);
+            if (!byFincode.has(f)) byFincode.set(f, []);
+            const rows = byFincode.get(f);
+            if (rows.length < 2) rows.push({ row, columns });
+        }
+    }
+    return byFincode;
+}
+
 async function flushBatch() {
     flushTimer = null;
     const batch = pendingRequests;
@@ -538,17 +633,50 @@ async function flushBatch() {
                 const part = await fetchGroupChunk(g, fincodes.slice(i, i + chunkSize));
                 for (const [k, v] of part) found.set(k, v);
             }
+
+            // Walk each request's own candidate companies in order and take the first that
+            // actually has a row for the period asked for — what the old query's "TOP 1 after the
+            // join" did (see resolveCompanies). Other requests' fincodes are in the same response
+            // but are never considered here. Exact misses are set aside rather than resolved right
+            // away — but only when this table HAS a period column to have missed on at all; a
+            // group with none (periodColumn === "", periodLiteral always "" too) already matched
+            // every fincode's one-and-only row above, so there's nothing left for the fallback
+            // below to apply to.
+            const matchedByRequest = new Map();
+            const misses = [];
             for (const r of g.requests) {
-                // Walk this request's own candidate companies in order and take the first that
-                // actually has a row for the period asked for — what the old query's "TOP 1 after
-                // the join" did (see resolveCompanies). Other requests' fincodes are in the same
-                // response but are never considered here.
                 let match = null;
                 for (const f of r.fincodes) {
                     match = found.get(`${f}|${r.periodLiteral || ""}`);
                     if (match) break;
                 }
-                if (!match) { r.resolve({ found: false }); continue; }
+                if (match) matchedByRequest.set(r, match);
+                else if (g.periodColumn) misses.push(r);
+                else r.resolve({ found: false });
+            }
+
+            // Snapshot-metric fallback (see fetchSnapshotProbe's own comment) — one extra query
+            // for this whole group's misses together, not one per cell.
+            if (misses.length) {
+                const missedFincodes = Array.from(new Set(misses.flatMap((r) => r.fincodes)));
+                const probe = await fetchSnapshotProbe(g, missedFincodes);
+                for (const r of misses) {
+                    let rows = null;
+                    for (const f of r.fincodes) {
+                        rows = probe.get(f);
+                        if (rows && rows.length) break;
+                    }
+                    // Exactly one row for this company in the whole table right now — a snapshot,
+                    // used regardless of which period it's actually dated. Two rows means the
+                    // table genuinely has more than one period for this company, so the period
+                    // originally asked for really is missing — left as the same "not found" as
+                    // before.
+                    if (rows && rows.length === 1) matchedByRequest.set(r, rows[0]);
+                    else r.resolve({ found: false });
+                }
+            }
+
+            for (const [r, match] of matchedByRequest) {
                 // First non-null across the request's own candidate columns — the COALESCE the
                 // old per-cell SQL did, applied per request rather than per query.
                 let value = null;
@@ -602,6 +730,7 @@ if (typeof window !== "undefined") {
  * Looks up one financial figure for a company — type =GIA.GET(company, metric, year) and it
  * fills in on its own, and updates again whenever you change the company, metric, or year.
  * @customfunction
+ * @helpUrl https://goindia-addin.netlify.app/help.html#get
  * @param {string} companyName The company's name, e.g. "Tata Motors".
  * @param {string} metric The financial metric to look up, e.g. "Revenue" or "Diluted EPS".
  * @param {number|string} period The year to look up, e.g. 2026 — or click a cell that already
@@ -611,9 +740,19 @@ if (typeof window !== "undefined") {
  * @param {string} [table] Not needed for a normal formula — used internally by this app.
  * @param {string} [column] Not needed for a normal formula — used internally by this app.
  * @param {string} [periodLiteral] Not needed for a normal formula — used internally by this app.
- * @returns {Promise<number|string>} The value, or a short message explaining why it couldn't be found.
+ * @param {CustomFunctions.StreamingInvocation<number|string>} invocation Supplied by Excel
+ * itself — never typed by hand in a real formula. Lets the cell show FETCHING_PLACEHOLDER
+ * right away instead of Excel's own #BUSY!, then the real value once it's ready.
  */
-async function get(companyName, metric, period, quarter, table, column, periodLiteral) {
+async function get(companyName, metric, period, quarter, table, column, periodLiteral, invocation) {
+    invocation.setResult(FETCHING_PLACEHOLDER);
+    invocation.setResult(await getInner(companyName, metric, period, quarter, table, column, periodLiteral));
+}
+
+// The real lookup — unchanged from before this was split out, just renamed. get() above is
+// now only a thin streaming shim around this; every return value here becomes an
+// invocation.setResult() call there instead, with no other change to the logic itself.
+async function getInner(companyName, metric, period, quarter, table, column, periodLiteral) {
     try {
         // Passed to the batcher RAW, not pre-escaped: resolveCompanies escapes it once when it
         // builds the LIKE, and escaping here too would double up every apostrophe.
@@ -640,7 +779,8 @@ async function get(companyName, metric, period, quarter, table, column, periodLi
         const resolved = await resolveGetArgs(metric, effectivePeriod, quarterNo, table, column, periodLiteral);
         if (resolved.error) return `GET_ERROR: ${resolved.error}`;
         const safeTable = safeIdentifier(resolved.table);
-        if (!safeTable || !/^GIAStock_Data\.dbo\.[A-Za-z_][A-Za-z0-9_]*$/.test(safeTable)) {
+        const isDefaultDatabaseTable = safeTable && /^GIAStock_Data\.dbo\.[A-Za-z_][A-Za-z0-9_]*$/.test(safeTable);
+        if (!isDefaultDatabaseTable) {
             return "GET_ERROR: invalid or disallowed table";
         }
         const candidates = String(resolved.column).split("|").map(safeColumnName).filter(Boolean);
@@ -669,7 +809,335 @@ async function get(companyName, metric, period, quarter, table, column, periodLi
         // "1057219" as a string — returning that AS a string would make Excel treat the cell as
         // text (left-aligned, no numeric formatting applied), not the number it is.
         const value = Number(hit.value);
-        return Number.isFinite(value) ? value : "GET_ERROR: non-numeric value returned";
+        if (Number.isFinite(value)) return value;
+        // A column can also be GENUINELY categorical/textual (e.g. a status flag or remark column)
+        // rather than numeric-looking text. null/undefined/empty string still means "no value"
+        // (the existing error), but anything else that fails to parse as a number is a real string
+        // value, not an error — return it as text instead of rejecting it.
+        if (hit.value === null || hit.value === undefined || hit.value === "") {
+            return "GET_ERROR: non-numeric value returned";
+        }
+        return String(hit.value);
+    } catch (e) {
+        return `GET_ERROR: ${e.message}`;
+    }
+}
+
+// ── ENTITY: the generalized, non-Company counterpart to GET() ─────────────────────────────────
+// GET()/resolveGetArgs/buildBatchSql are all hardcoded to one shape: join through basic_info on
+// fincode. That's fine for companies, but a sector's metric isn't a column at all — it's a ROW in
+// a separate catalog table (thurro_metrics2), with the actual value in a THIRD table
+// (thurro_data2) keyed by that row's own id. Different entity types' tables are built by
+// different people with no enforced shape, and a future one might need more hops than this —
+// so instead of hardcoding a second shape here, entity-registry.json (fetched from S3, same
+// bucket/convention as table-entity-map.json — see ENTITY_REGISTRY.md) describes each entity
+// type as an ordered list of small, single-table queries ("resolve_steps"), each one's result
+// feeding the next. This function has no knowledge of "sector" or "thurro_*" anywhere — it only
+// reads table/column names out of whatever registry entry it's given.
+//
+// Every `{{name}}` placeholder in a step's SQL is a VALUE, substituted by substituteEntityValues
+// below as an escaped, quoted literal (reusing escapeSqlLiteral) — never raw SQL text, regardless
+// of whether the value came from a dropdown, a hand-typed formula, or an LLM. The registry file
+// only ever decides which tables/columns exist in the chain; it can never make a user-supplied
+// string become part of the query's structure.
+//
+// The ONE exception — a metric name that has to become a COLUMN to select (PMS: metric_type
+// "column", same shape GET()'s own `column` override has) — is handled by a dedicated
+// "validate_column" step kind (see runEntitySteps below), never a plain substitution: the
+// candidate is checked against the table's REAL, LIVE columns first (fetchRealTableColumns, the
+// same authoritative INFORMATION_SCHEMA source resolveGetArgs' own templated-table fallback
+// already uses), and only an exact match is ever allowed through. Only once validated does it
+// get substituted — as `{{{tripleBrace}}}`, raw/unquoted, since by then it's a real identifier,
+// not a value — never as the plain `{{name}}` form.
+const ENTITY_REGISTRY_URL = "https://ir-feed.s3.ap-south-1.amazonaws.com/excel-addin-metadata/entity-registry.json";
+// Cache the in-flight promise, not just the resolved value — same reasoning as loadTableSchema's
+// own comment: a REJECTED promise must not stay cached, or one transient S3 blip would
+// permanently break every GIA.ENTITY() call for the rest of the session (the existing .catch()
+// below still resets it immediately on failure, same as before).
+//
+// On TOP of that, re-fetches every 5 minutes even on success — this runtime is long-lived (it
+// can outlive several task-pane reloads, for the whole Excel session — see functions.js's own
+// header comment), so without this, editing entity-registry.json would never be seen by GIA.
+// ENTITY() until Excel itself restarted. Matches taskpane.js's own getEntityRegistry(), same TTL,
+// same reasoning: a plain ~7KB S3 GET, cheap enough to refetch this often.
+let entityRegistryPromise = null;
+let entityRegistryCachedAt = 0;
+const ENTITY_REGISTRY_CACHE_TTL_MS = 5 * 60 * 1000;
+function loadEntityRegistry() {
+    if (!entityRegistryPromise || Date.now() - entityRegistryCachedAt >= ENTITY_REGISTRY_CACHE_TTL_MS) {
+        entityRegistryCachedAt = Date.now();
+        // cache: "no-cache" revalidates against S3 instead of letting the browser serve its own
+        // cached copy (304 when unchanged, so effectively free). This one matters most of the
+        // three: GIA.ENTITY() resolves its steps from here, so a stale copy means live formulas
+        // evaluating against an OLD resolve_steps/SQL definition — silently wrong values rather
+        // than a visible error, and not fixed by reloading the task pane.
+        entityRegistryPromise = fetch(ENTITY_REGISTRY_URL, { cache: "no-cache" }).then((res) => {
+            if (!res.ok) throw new Error(`entity registry fetch returned ${res.status}`);
+            return res.json();
+        });
+        entityRegistryPromise.catch(() => { entityRegistryPromise = null; });
+    }
+    return entityRegistryPromise;
+}
+// Replaces every {{name}} in a step's SQL with an escaped, quoted literal from `values` — the
+// ONE place user-supplied text ever reaches a query, and it only ever lands inside quotes as
+// data, never as table/column syntax. Throws (never silently produces bad SQL) if the step asks
+// for a name nothing has resolved yet, which would be a registry authoring mistake, not a user
+// input problem.
+function substituteEntityValues(sql, values) {
+    // {{{name}}} (triple brace) first — RAW, no quotes, no escaping. Only ever reached for a
+    // name a "validate_column" step already confirmed is a real column on a real table (see
+    // runEntitySteps below); matched before the double-brace pattern so a {{{x}}} isn't torn
+    // apart as "{" + a {{x}} match + "}".
+    const withIdentifiers = sql.replace(/\{\{\{(\w+)\}\}\}/g, (match, name) => {
+        if (!(name in values)) throw new Error(`"${name}" isn't available yet for this step`);
+        return String(values[name]);
+    });
+    return withIdentifiers.replace(/\{\{(\w+)\}\}/g, (match, name) => {
+        if (!(name in values)) throw new Error(`"${name}" isn't available yet for this step`);
+        return `'${escapeSqlLiteral(values[name])}'`;
+    });
+}
+// Walks one entity type's resolve_steps in order — each step's own single-table query, run
+// through the SAME shared runWalletQuery() GET() already uses (so it shares that one global
+// serialization; see runWalletQuery's own comment on why concurrent calls can't be trusted).
+// No batching across cells yet (see ENTITY_REGISTRY.md's own note) — correct, just not optimized
+// for a sheet with many GIA.ENTITY() cells; add batching later if real usage shows it's needed.
+//
+// A step defaults to a plain query (run its "sql", take the first row's first column) unless it
+// declares one of these "kind"s:
+//   - "validate_column" — a metric name that has to become a column to SELECT rather than a
+//     value to compare against (see substituteEntityValues' own comment above for why this can't
+//     be a plain substitution).
+//   - "fetch_json" — fetches a URL an earlier step already resolved (e.g. from a DB column) and
+//     parses it as JSON. The URL is TRUSTED content (it came from our own database, never from a
+//     formula argument directly), but the entry's own "metrics_json_url_prefix" is still checked
+//     as a cheap extra guard against ever fetching somewhere unexpected if that data were ever
+//     wrong — taskpane.js's dtFnLoadDynamicJson checks the SAME field before its own fetch.
+//   - "json_metric_value" — walks a parsed JSON value's nested sections/metrics/data arrays
+//     (Operational: one metrics_json blob per company, with no SQL row per metric at all) to
+//     find the one data point matching a metric name + period, using field names declared on the
+//     ENTRY itself ("json_shape"), never hardcoded here — the exact same "shape lives in the
+//     registry, not in code" rule every other step kind already follows.
+//   - "json_flat_value" — a FLAT, single-level JSON object (Mutual Fund Scheme:
+//     mf_fund_alldatapoints.data, one blob per scheme with ~150 top-level keys, no sections/
+//     periods nesting at all) — looks up ONE already-resolved key name directly as a property.
+//     Parses its own JSON text itself if it hasn't been parsed yet (so a plain SQL step can just
+//     hand this the raw column value straight from the database, no separate "parse" step
+//     needed). Never needs a validate-style step first the way a raw SQL identifier would — a
+//     JS property lookup can't be hijacked into executing anything, unlike pasting text into SQL,
+//     so an unresolvable key just produces a "no value" error rather than any kind of injection
+//     risk.
+//   - "multi_source_value" — IPO: the SAME conceptual metric lives in a DIFFERENT table under a
+//     DIFFERENT column name depending on the entity's own stage (upcoming/live/listed) and
+//     exchange (NSE/BSE). step.sources is an ORDERED list of literal, registry-authored
+//     {table, entity_name_column, where_extra, metric_columns} — tries each in turn, skipping any
+//     that don't even map the requested metric, and uses the first one that actually has a row.
+//     metricName is used ONLY as a JS object-key lookup into metric_columns (same safe pattern
+//     "json_flat_value" already uses) — it never reaches SQL itself; the column name that does
+//     always comes from that map's own value, registry-authored, never from metricName directly.
+//   - "split_compound_metric" — F&O: metricName itself is a compound
+//     "<instrument_name>|<field_key>" string (no spare argument slot exists for "which contract"),
+//     split apart into named values here before anything else runs. Generic, not F&O-specific —
+//     any entity whose metricName needs to carry more than one piece of identity can reuse it.
+//   - "json_dict_path_value" — F&O: walks an OBJECT-nested JSON (a dict keyed by fininstrm_id,
+//     each with its own dict keyed by date) rather than the array-of-named-metrics shape
+//     "json_metric_value" assumes. step.path is literal keys (registry-authored) and/or
+//     already-resolved values, used purely as property lookups — safe the same way
+//     "json_flat_value"'s own key lookup is.
+async function runEntitySteps(entry, seedValues) {
+    const steps = entry.resolve_steps || [];
+    const shape = entry.json_shape || {};
+    const values = Object.assign({}, seedValues);
+    for (const step of steps) {
+        for (const need of step.needs || []) {
+            if (!(need in values)) throw new Error(`step "${step.name}" needs "${need}", which hasn't been resolved yet — check entity-registry.json's step order`);
+        }
+        if (step.kind === "validate_column") {
+            const candidate = String(values[step.column_value] || "");
+            const realColumns = await fetchRealTableColumns(step.table);
+            if (!realColumns.includes(candidate)) {
+                return { error: `"${candidate}" isn't a real column on ${step.table}` };
+            }
+            values[step.produces] = candidate;
+            continue;
+        }
+        if (step.kind === "fetch_json") {
+            const url = String(values[step.url_value] || "");
+            if (!url) return { error: `no URL available for step "${step.name}"` };
+            // entry.metrics_json_url_prefix (not a step-local field) — same value taskpane.js's
+            // own dtFnLoadDynamicJson checks before fetching, so both sides agree on where this
+            // entity's JSON is allowed to live.
+            if (entry.metrics_json_url_prefix && !url.startsWith(entry.metrics_json_url_prefix)) {
+                return { error: `step "${step.name}"'s URL doesn't match the expected location` };
+            }
+            const res = await fetch(url);
+            if (!res.ok) return { error: `fetching JSON for step "${step.name}" returned ${res.status}` };
+            values[step.produces] = await res.json();
+            continue;
+        }
+        if (step.kind === "json_metric_value") {
+            const json = values[step.json_value];
+            const metricNameWanted = String(values[step.metric_name_value] || "");
+            const periodWanted = String(values[step.period_value] || "");
+            const sections = (json && json[shape.sections_field]) || [];
+            let found;
+            for (const section of sections) {
+                for (const metric of (section[shape.metrics_field] || [])) {
+                    if (String(metric[shape.metric_name_field] || "") !== metricNameWanted) continue;
+                    const point = (metric[shape.data_field] || []).find((d) => String(d[shape.period_field] || "") === periodWanted);
+                    if (point) { found = point[shape.value_field]; break; }
+                }
+                if (found !== undefined) break;
+            }
+            if (found === undefined) return { error: `no match at step "${step.name}"` };
+            values[step.produces] = found;
+            continue;
+        }
+        if (step.kind === "json_flat_value") {
+            const raw = values[step.json_value];
+            let obj;
+            try {
+                obj = typeof raw === "string" ? JSON.parse(raw) : raw;
+            } catch (e) {
+                return { error: `step "${step.name}"'s JSON didn't parse: ${e.message}` };
+            }
+            const key = String(values[step.key_value] || "");
+            const found = obj && typeof obj === "object" ? obj[key] : undefined;
+            if (found === undefined || found === null) return { error: `no match at step "${step.name}"` };
+            values[step.produces] = found;
+            continue;
+        }
+        if (step.kind === "multi_source_value") {
+            // IPO: a company's own data lives in a DIFFERENT table depending on its stage
+            // (upcoming/live/listed) and exchange (NSE/BSE), each with differently-NAMED columns
+            // for the same concept ("issue start date" is issueStartDate on NSE, StartDate on
+            // BSE). step.sources is an ORDERED list of { table, entity_name_column, where_extra,
+            // metric_columns } — table/entity_name_column/where_extra are always literal text
+            // written directly in the registry (same "table/column names are never a
+            // placeholder" rule every other step already follows); metric_columns maps the
+            // GENERIC metric label to that one source's real column name. Tries each source in
+            // turn, skipping any that don't even map this metric at all (so an "upcoming"-only
+            // company is never queried for "Listing Date" against a table that could never have
+            // it), and returns the first source that actually has a row. metricName is used ONLY
+            // as a plain JS object-key lookup into that static, registry-authored map — same safe
+            // pattern "json_flat_value" already uses — never concatenated into SQL itself; the
+            // column name that reaches SQL always comes from the map's own value, not from
+            // metricName directly.
+            const metricNameWanted = String(values[step.metric_name_value] || "");
+            let found = false;
+            for (const source of (step.sources || [])) {
+                const realColumn = source.metric_columns && source.metric_columns[metricNameWanted];
+                if (!realColumn) continue; // this source has no column for this metric at all
+                let sqlTemplate = `SELECT ${safeIdentifier(realColumn)} FROM ${source.table} WHERE ${safeIdentifier(source.entity_name_column)} = {{${step.entity_name_value}}}`;
+                if (source.where_extra) sqlTemplate += ` AND (${source.where_extra})`;
+                const sql = substituteEntityValues(sqlTemplate, values);
+                const data = await runWalletQuery(sql, `[GIA.ENTITY] ${step.name}: ${source.table}`);
+                const row = (data.rows || [])[0];
+                if (row && row[0] !== null && row[0] !== undefined) {
+                    values[step.produces] = row[0];
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return { error: `no match at step "${step.name}"` };
+            continue;
+        }
+        if (step.kind === "split_compound_metric") {
+            // F&O: GIA.ENTITY()'s fixed 4-argument shape has no separate slot for "which
+            // contract" — the metricName argument is a compound "<instrument_name>|<field_key>"
+            // string (e.g. "360ONE26NOV840CE|close_price"), split back apart HERE, before any of
+            // the steps that actually need the two halves separately. Generic — reusable by any
+            // future entity whose metricName needs to carry more than one piece of identity, not
+            // hardcoded to F&O's own separator/field names.
+            const raw = String(values[step.value_value] || "");
+            const sep = step.separator || "|";
+            const parts = raw.split(sep).map((s) => s.trim());
+            const names = step.into || [];
+            for (let i = 0; i < names.length; i++) values[names[i]] = parts[i] !== undefined ? parts[i] : "";
+            continue;
+        }
+        if (step.kind === "json_dict_path_value") {
+            // F&O: contracts is a dict keyed by fininstrm_id, each with a "days" dict keyed by
+            // date — OBJECT nesting, not the array-of-named-metrics shape "json_metric_value"
+            // walks. step.path is an ORDERED list of {literal} (a fixed key, written directly in
+            // the registry) or {value} (an already-resolved value, used as a plain property
+            // lookup — safe the same way "json_flat_value"'s own key lookup is: a JS property
+            // access can't be hijacked into anything else just by controlling its content).
+            // Parses its own JSON text itself if it hasn't been parsed yet, same as
+            // "json_flat_value".
+            const raw = values[step.json_value];
+            let cur;
+            try {
+                cur = typeof raw === "string" ? JSON.parse(raw) : raw;
+            } catch (e) {
+                return { error: `step "${step.name}"'s JSON didn't parse: ${e.message}` };
+            }
+            for (const seg of (step.path || [])) {
+                if (cur === null || cur === undefined || typeof cur !== "object") { cur = undefined; break; }
+                const key = Object.prototype.hasOwnProperty.call(seg, "literal") ? seg.literal : String(values[seg.value] || "");
+                cur = cur[key];
+            }
+            if (cur === undefined || cur === null) return { error: `no match at step "${step.name}"` };
+            values[step.produces] = cur;
+            continue;
+        }
+        const sql = substituteEntityValues(step.sql, values);
+        const data = await runWalletQuery(sql, `[GIA.ENTITY] ${step.name}`);
+        const row = (data.rows || [])[0];
+        if (!row || row[0] === null || row[0] === undefined) {
+            return { error: `no match at step "${step.name}"` };
+        }
+        values[step.produces] = row[0];
+    }
+    return { values };
+}
+
+/**
+ * The general-purpose counterpart to GET(), for an entity that isn't a company — e.g. a sector.
+ * Resolution is driven entirely by entity-registry.json; this function has no built-in knowledge
+ * of any specific entity type's tables (see the block comment above).
+ * @customfunction ENTITY
+ * @helpUrl https://goindia-addin.netlify.app/help.html#entity
+ * @param {string} entityType The entity type, e.g. "Sector" — must match entity-registry.json.
+ * @param {string} entityName The entity's own name, e.g. a sector name.
+ * @param {string} metricName The metric's name, exactly as shown in the Formula Picker's metric list for that entity.
+ * @param {string} period The period to look up — pick it from the Formula Picker rather than guessing the format, since it varies by metric.
+ * @param {CustomFunctions.StreamingInvocation<number|string>} invocation Supplied by Excel
+ * itself — never typed by hand in a real formula. Lets the cell show FETCHING_PLACEHOLDER
+ * right away instead of Excel's own #BUSY!, then the real value once it's ready.
+ */
+async function entityGet(entityType, entityName, metricName, period, invocation) {
+    invocation.setResult(FETCHING_PLACEHOLDER);
+    invocation.setResult(await entityGetInner(entityType, entityName, metricName, period));
+}
+
+// The real lookup — unchanged from before this was split out, just renamed. entityGet() above
+// is now only a thin streaming shim around this; every return value here becomes an
+// invocation.setResult() call there instead, with no other change to the logic itself.
+async function entityGetInner(entityType, entityName, metricName, period) {
+    try {
+        if (!entityType) return "GET_ERROR: entity type required";
+        if (!entityName) return "GET_ERROR: entity name required";
+        if (!metricName) return "GET_ERROR: metric name required";
+        if (!period) return "GET_ERROR: period required";
+
+        const registry = await loadEntityRegistry();
+        const entry = (registry.entity_types || []).find((e) => e.entity === entityType);
+        if (!entry) return `GET_ERROR: "${entityType}" isn't a known entity type`;
+        const steps = entry.resolve_steps;
+        if (!Array.isArray(steps) || !steps.length) return `GET_ERROR: "${entityType}" has no resolve_steps defined`;
+
+        const result = await runEntitySteps(entry, { entityName, metricName, period });
+        if (result.error) return `GET_ERROR: ${result.error}`;
+
+        // Whatever the LAST step produced is the answer — read dynamically from its own
+        // "produces" name rather than assuming every registry entry calls it "value".
+        const raw = result.values[steps[steps.length - 1].produces];
+        const value = Number(raw);
+        if (Number.isFinite(value)) return value;
+        if (raw === null || raw === undefined || raw === "") return "GET_ERROR: non-numeric value returned";
+        return String(raw);
     } catch (e) {
         return `GET_ERROR: ${e.message}`;
     }
@@ -679,6 +1147,7 @@ async function get(companyName, metric, period, quarter, table, column, periodLi
  * SPIKE ONLY. No network call — a hardcoded 2D array to prove dynamic-array spilling works at
  * all before GET even needs to.
  * @customfunction
+ * @helpUrl https://goindia-addin.netlify.app/help.html#diagnostic
  * @returns {string[][]} A 3-row x 2-column table.
  */
 function getTable() {

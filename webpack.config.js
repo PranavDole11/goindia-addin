@@ -253,6 +253,14 @@ module.exports = async (env, options) => {
             to: "[name][ext]",
           },
           {
+            // Target for every custom function's @helpUrl (see functions.js) — Excel's own
+            // "Help on this function" link opens this, with a #fragment per function. Same
+            // copy convention as EULA.html/privacy.html just above: a plain static page, not
+            // part of the webpack module graph.
+            from: "help.html",
+            to: "[name][ext]",
+          },
+          {
             from: "index.html",
             to: "[name][ext]",
           },

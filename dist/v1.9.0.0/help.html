@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>GoIndia Stocks Function Help</title>
+</head>
+<body>
+    <h1>GoIndia Stocks Function Help</h1>
+
+    <p>This page is what opens when you click "Help on this function" for a GoIndia Stocks formula in Excel.</p>
+
+    <h2 id="get">GIA.GET(company, metric, period, [quarter])</h2>
+    <p>Looks up one financial figure for a company. Type it with just the company name, the metric, and a year, and it fills in on its own — it updates again whenever you change any of those three.</p>
+    <ul>
+        <li><b>company</b> — the company's name, e.g. "Tata Motors".</li>
+        <li><b>metric</b> — the financial metric to look up, e.g. "Revenue" or "Diluted EPS".</li>
+        <li><b>period</b> — the year to look up, e.g. 2026. You can also click a cell that already has a period like "FY26" or "Q3 FY26" in it.</li>
+        <li><b>quarter</b> (optional) — only for a quarterly figure: the quarter number, 1-4. Leave this out for the full-year figure.</li>
+    </ul>
+    <p>Example: <code>=GIA.GET("Tata Motors", "Revenue", 2026)</code></p>
+
+    <h2 id="diagnostic">PING(), WHOAMI(), RECALCPROBE(), GETTABLE()</h2>
+    <p>These are internal diagnostic functions used during development to verify the add-in's own plumbing. They don't look up any real financial data and aren't meant for everyday use.</p>
+
+    <h2>Need more help?</h2>
+    <p>Contact us at: <a href="mailto:pranav@GoIndiaAdvisors.com">pranav@GoIndiaAdvisors.com</a></p>
+</body>
+</html>
+
+
