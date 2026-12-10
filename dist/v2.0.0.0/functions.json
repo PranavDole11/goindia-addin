@@ -1,0 +1,139 @@
+{
+    "allowCustomDataForDataTypeAny": true,
+    "functions": [
+        {
+            "description": "SPIKE ONLY. Proves the Custom Functions manifest/webpack wiring works at all — no network,\nno async, nothing that could fail for any reason other than \"the plumbing is broken.\"",
+            "helpUrl": "https://goindia-addin.netlify.app/help.html#diagnostic",
+            "id": "PING",
+            "name": "PING",
+            "parameters": [],
+            "result": {
+                "type": "string"
+            }
+        },
+        {
+            "description": "SPIKE ONLY. Reads the SAME localStorage key the task pane's own getWalletIdentity() reads\n(see taskpane.js:1079) to prove — or disprove — that this runtime shares the task pane's\nidentity. Log into the add-in via the task pane FIRST, then type this formula in the same\nExcel session.",
+            "helpUrl": "https://goindia-addin.netlify.app/help.html#diagnostic",
+            "id": "WHOAMI",
+            "name": "WHOAMI",
+            "parameters": [],
+            "result": {
+                "type": "string"
+            }
+        },
+        {
+            "description": "SPIKE ONLY. No network call — a free probe for how often Excel actually re-invokes a plain\nasync custom function. Put it in a cell, then: save+reopen the workbook, edit an unrelated\ncell elsewhere on the sheet, press F9/Ctrl+Alt+F9, and edit `nonce` itself — note which of\nthese actually change the returned timestamp.",
+            "helpUrl": "https://goindia-addin.netlify.app/help.html#diagnostic",
+            "id": "RECALCPROBE",
+            "name": "RECALCPROBE",
+            "parameters": [
+                {
+                    "description": "Any value — changing it is the \"edited input\" trigger specifically.",
+                    "name": "nonce",
+                    "type": "number"
+                }
+            ],
+            "result": {
+                "type": "string"
+            }
+        },
+        {
+            "description": "Looks up one financial figure for a company — type =GIA.GET(company, metric, year) and it\nfills in on its own, and updates again whenever you change the company, metric, or year.",
+            "helpUrl": "https://goindia-addin.netlify.app/help.html#get",
+            "id": "GET",
+            "name": "GET",
+            "options": {
+                "stream": true
+            },
+            "parameters": [
+                {
+                    "description": "The company's name, e.g. \"Tata Motors\".",
+                    "name": "companyName",
+                    "type": "string"
+                },
+                {
+                    "description": "The financial metric to look up, e.g. \"Revenue\" or \"Diluted EPS\".",
+                    "name": "metric",
+                    "type": "string"
+                },
+                {
+                    "description": "The year to look up, e.g. 2026 — or click a cell that already\nhas a period like \"FY26\" or \"Q3 FY26\" in it.",
+                    "name": "period",
+                    "type": "any"
+                },
+                {
+                    "description": "Only for a quarterly figure: the quarter number, 1-4. Leave this out\nfor the full-year figure.",
+                    "name": "quarter",
+                    "optional": true,
+                    "type": "number"
+                },
+                {
+                    "description": "Not needed for a normal formula — used internally by this app.",
+                    "name": "table",
+                    "optional": true,
+                    "type": "string"
+                },
+                {
+                    "description": "Not needed for a normal formula — used internally by this app.",
+                    "name": "column",
+                    "optional": true,
+                    "type": "string"
+                },
+                {
+                    "description": "Not needed for a normal formula — used internally by this app.",
+                    "name": "periodLiteral",
+                    "optional": true,
+                    "type": "string"
+                }
+            ],
+            "result": {
+                "type": "number|string"
+            }
+        },
+        {
+            "description": "The general-purpose counterpart to GET(), for an entity that isn't a company — e.g. a sector.\nResolution is driven entirely by entity-registry.json; this function has no built-in knowledge\nof any specific entity type's tables (see the block comment above).",
+            "helpUrl": "https://goindia-addin.netlify.app/help.html#entity",
+            "id": "ENTITY",
+            "name": "ENTITY",
+            "options": {
+                "stream": true
+            },
+            "parameters": [
+                {
+                    "description": "The entity type, e.g. \"Sector\" — must match entity-registry.json.",
+                    "name": "entityType",
+                    "type": "string"
+                },
+                {
+                    "description": "The entity's own name, e.g. a sector name.",
+                    "name": "entityName",
+                    "type": "string"
+                },
+                {
+                    "description": "The metric's name, exactly as shown in the Formula Picker's metric list for that entity.",
+                    "name": "metricName",
+                    "type": "string"
+                },
+                {
+                    "description": "The period to look up — pick it from the Formula Picker rather than guessing the format, since it varies by metric.",
+                    "name": "period",
+                    "type": "string"
+                }
+            ],
+            "result": {
+                "type": "number|string"
+            }
+        },
+        {
+            "description": "SPIKE ONLY. No network call — a hardcoded 2D array to prove dynamic-array spilling works at\nall before GET even needs to.",
+            "helpUrl": "https://goindia-addin.netlify.app/help.html#diagnostic",
+            "id": "GETTABLE",
+            "name": "GETTABLE",
+            "parameters": [],
+            "result": {
+                "dimensionality": "matrix",
+                "type": "string"
+            }
+        }
+    ]
+}

@@ -1,0 +1,743 @@
+{
+  "_formula_picker_v4_axes": {
+    "_comment": "DOCUMENTATION ONLY — the add-in reads 'entity_types' below, never this key. Describes every entity's own 'formula_picker_v4' object, which is what the Formula Picker's multi-axis UI is driven by. The frontend has NO per-entity branches: it renders a card/popup per axis straight from these declarations, so an entity that needs different rules (only one metric at a time, no period dimension, an entity axis that isn't separately pickable, ...) is a registry edit here, never a code change.",
+    "enabled": "true = this entity uses the multi-axis Formula Picker. false (or the whole object missing) = it stays on the old one-formula-at-a-time flow, and 'axes' is then ignored.",
+    "axes": "One entry per axis: 'entities', 'metrics', 'periods'. Any axis left out falls back to { mode: 'select', max: null }.",
+    "axes.*.mode": "'select' = a real pickable axis: its own card, its own popup, a checklist. 'coupled' = NOT separately pickable; its value rides along with each ticked METRIC instead (metric_type 'row', where one pick list already pairs entity+metric — see Sector). 'none' = this entity has no such dimension at all; the axis is hidden and contributes nothing.",
+    "axes.*.max": "How many values the axis may hold at once. null = unlimited (normal multi-select, with 'Select all'). 1 = exactly one, so ticking a different value REPLACES the current one and 'Select all' is hidden. Any other number caps it the same way.",
+    "axes.*.grouped": "true = this axis's pick list is 2-layered: each item's own section (a sector name, a dashboard section) becomes a sub-header above its items. Falls back to a flat list when the items carry no section of their own, so it is safe to declare either way.",
+    "_2d_rule": "Excel is a flat grid, so at most 2 axes can be multi-valued at once. That is enforced generically from the declarations above (an axis is locked once the OTHER selectable axes already hold 2 multi-valued axes between them) — an entity with only 2 selectable axes therefore never locks at all, with no special-casing needed.",
+    "_where_values_come_from": "Deliberately NOT declared here — it is already implied by 'metric_type' plus the 'ui_queries' each entity declares (list_entities / list_all_metrics / list_available_metrics / list_periods_for_entity / list_periods_for_metric / get_metrics_json_url_for_entity). These axis declarations only ever describe how many of each the USER may pick and how the picker should present them."
+  },
+  "_comment": "Source of truth for GIA.ENTITY()'s non-Company entity types. Hand-edited, never bundled by webpack (see ENTITY_REGISTRY.md) — the add-in fetches the live copy at excel-addin-metadata/entity-registry.json in the same S3 bucket as table-entity-map.json. Every {{name}} placeholder in a 'sql' string is substituted by the resolver itself (escaped + quoted) at eval time; the SQL text here only ever decides table/column SHAPE, never carries user data.",
+  "entity_types": [
+    {
+      "entity": "Sector",
+      "metric_type": "row",
+      "formula_picker_v4": {
+        "enabled": true,
+        "_comment": "entities.mode \"coupled\": metric_type \"row\" already pairs each sector WITH its metric in one pick list, so there is no independently selectable entity axis — no Companies card, no Companies popup. The sector half of whichever metrics are ticked is what lands in each formula's entityName argument (one grid row per ticked sector-metric pair). That leaves exactly 2 free axes (metrics, periods), both freely multi-select, which a 2D grid can show without ever locking. metrics.grouped: the pick list is 2-layered — sector header, its metrics beneath it.",
+        "axes": {
+          "entities": { "mode": "coupled" },
+          "metrics": { "mode": "select", "max": null, "grouped": true },
+          "periods": { "mode": "select", "max": null }
+        }
+      },
+      "resolve_steps": [
+        {
+          "name": "resolve_entity",
+          "sql": "SELECT id FROM GIS.dbo.thurro_sectors WHERE sector_name = {{entityName}}",
+          "needs": ["entityName"],
+          "produces": "entityId"
+        },
+        {
+          "name": "resolve_metric",
+          "sql": "SELECT id FROM GIS.dbo.thurro_metrics2 WHERE sector_id = {{entityId}} AND (metric_name + ' | ' + category) = {{metricName}}",
+          "needs": ["entityId", "metricName"],
+          "produces": "metricId"
+        },
+        {
+          "name": "fetch_value",
+          "sql": "SELECT value FROM GIS.dbo.thurro_data2 WHERE metric_id = {{metricId}} AND data_date = {{period}}",
+          "needs": ["metricId", "period"],
+          "produces": "value"
+        }
+      ],
+      "ui_queries": {
+        "list_all_metrics": {
+          "sql": "SELECT m.id, s.sector_name, (m.metric_name + ' | ' + m.category) AS label FROM GIS.dbo.thurro_metrics2 m JOIN GIS.dbo.thurro_sectors s ON s.id = m.sector_id ORDER BY s.sector_name, label"
+        },
+        "list_periods_for_metric": {
+          "sql": "SELECT DISTINCT data_date FROM GIS.dbo.thurro_data2 WHERE metric_id = {{metricId}} ORDER BY data_date DESC",
+          "needs": ["metricId"]
+        }
+      }
+    },
+    {
+      "entity": "PMS",
+      "_comment": "metric_type \"column\": unlike Sector, the metric here is one of a small, FIXED set of real columns on apmi_pms_extra (every PMS provider shares the same columns) — so 'available_metrics' is a plain curated list, not a query, and resolving one needs the live-schema-validated 'validate_column' step (see runEntitySteps in functions.js) rather than a row lookup. id/pms_id/pms_name/scraped_at are deliberately left out of available_metrics: they're identifiers/metadata, not metrics.",
+      "metric_type": "column",
+      "formula_picker_v4": {
+        "enabled": true,
+        "axes": {
+          "entities": { "mode": "select", "max": null },
+          "metrics": { "mode": "select", "max": null },
+          "periods": { "mode": "select", "max": null }
+        }
+      },
+      "available_metrics": [
+        { "column": "total_clients", "label": "Total Clients" },
+        { "column": "domestic_aum", "label": "Domestic AUM" },
+        { "column": "foreign_aum", "label": "Foreign AUM" },
+        { "column": "total_aum", "label": "Total AUM" },
+        { "column": "net_flow_month", "label": "Net Flow (Month)" },
+        { "column": "net_flow_fytd", "label": "Net Flow (FYTD)" }
+      ],
+      "resolve_steps": [
+        {
+          "name": "resolve_entity",
+          "sql": "SELECT id FROM GIS.dbo.apmi_pms_providers WHERE pms_name = {{entityName}}",
+          "needs": ["entityName"],
+          "produces": "entityId"
+        },
+        {
+          "name": "resolve_metric_column",
+          "kind": "validate_column",
+          "table": "GIS.dbo.apmi_pms_extra",
+          "column_value": "metricName",
+          "produces": "metricColumn"
+        },
+        {
+          "name": "fetch_value",
+          "sql": "SELECT {{{metricColumn}}} FROM GIS.dbo.apmi_pms_extra WHERE pms_id = {{entityId}} AND (CAST(data_year AS VARCHAR(4)) + '-' + RIGHT('0' + CAST(data_month AS VARCHAR(2)), 2)) = {{period}}",
+          "needs": ["entityId", "metricColumn", "period"],
+          "produces": "value"
+        }
+      ],
+      "filter": {
+        "_comment": "Entity filtering (\"top 10 PMS by domestic_aum\", \"domestic_aum > 5000cr\"). Every value here is transcribed from this entity's own fetch_value/list_entities SQL above — change them together. numeric_metrics is the subset of available_metrics that can be compared with >/</BETWEEN; anything omitted is text and is not offered as a filter.",
+        "table": "GIS.dbo.apmi_pms_extra",
+        "entity_key": {
+          "column": "pms_id",
+          "kind": "id"
+        },
+        "entity_name": {
+          "table": "GIS.dbo.apmi_pms_providers",
+          "key_column": "id",
+          "name_column": "pms_name",
+          "where": "n.is_active = 'true'",
+          "_comment_where": "Qualified with the 'n' alias dtFnV4BuildFilterSql's own JOIN gives this table — transcribed from list_entities' own unaliased, single-table WHERE is_active = 'true', which is only safe unaliased there because that query never joins anything. Left bare here, the PMS filter screen returned a live 400 from the backend (generic 'isn't valid SQL' detail, no specifics) the moment a condition was applied — an unqualified column becomes ambiguous (or simply wrong-table) once this table is joined to apmi_pms_extra under alias t1, exactly the way Bulk/Block Deals' OWN entity_name.where (a literal self-join, so definitely ambiguous) already needed this same fix."
+        },
+        "period_expr": "(CAST(data_year AS VARCHAR(4)) + '-' + RIGHT('0' + CAST(data_month AS VARCHAR(2)), 2))",
+        "period_expr_template": "(CAST({a}.data_year AS VARCHAR(4)) + '-' + RIGHT('0' + CAST({a}.data_month AS VARCHAR(2)), 2))",
+        "_comment_period_expr_template": "The SAME expression as period_expr, with every bare column qualified by a {a} alias placeholder. Required for per-condition period pinning/averaging, which emits correlated subqueries over THIS SAME TABLE under a different alias -- there, a bare 'data_year' binds to the innermost scope by accident rather than by intent, and on an entity whose entity_name.table is the same table (see Bulk/Block Deals) it is outright ambiguous and fails with SQL error 209. dtFnV4FilterPeriodExpr(f, alias) falls back to period_expr when this is absent, so an older cached copy of this registry still screens on a single period; only averaging needs the template.",
+        "numeric_metrics": [
+          "total_clients",
+          "domestic_aum",
+          "foreign_aum",
+          "total_aum",
+          "net_flow_month",
+          "net_flow_fytd"
+        ]
+      },
+      "ui_queries": {
+        "list_entities": {
+          "sql": "SELECT id, pms_name FROM GIS.dbo.apmi_pms_providers WHERE is_active = 'true' ORDER BY pms_name"
+        },
+        "list_periods_for_entity": {
+          "sql": "SELECT DISTINCT (CAST(data_year AS VARCHAR(4)) + '-' + RIGHT('0' + CAST(data_month AS VARCHAR(2)), 2)) AS period FROM GIS.dbo.apmi_pms_extra WHERE pms_id = {{entityId}} ORDER BY period DESC",
+          "needs": ["entityId"]
+        }
+      }
+    },
+    {
+      "entity": "MTF",
+      "_comment": "metric_type \"column\": same shape as PMS — mtf_daily has a small FIXED set of real metric columns. Entity resolution skips basic_info/fincode entirely (unlike every other entity type) and matches directly against mtf_daily's OWN company_name_raw column instead: every row carries that label whether or not fincode happens to be populated (fincode is NULL for some companies — confirmed live), so matching on company_name_raw works uniformly for both cases without two separate resolution paths. mtf_id/symbol_raw/unmapped_symbol_raw/source_file/loaded_at/exchange deliberately left out of available_metrics: identifiers/metadata, not metrics.",
+      "metric_type": "column",
+      "formula_picker_v4": {
+        "enabled": true,
+        "axes": {
+          "entities": { "mode": "select", "max": null },
+          "metrics": { "mode": "select", "max": null },
+          "periods": { "mode": "select", "max": null }
+        }
+      },
+      "available_metrics": [
+        { "column": "qty_financed", "label": "Quantity Financed" },
+        { "column": "amount_financed_inr", "label": "Amount Financed (INR)" }
+      ],
+      "resolve_steps": [
+        {
+          "name": "resolve_metric_column",
+          "kind": "validate_column",
+          "table": "GIS.dbo.mtf_daily",
+          "column_value": "metricName",
+          "produces": "metricColumn"
+        },
+        {
+          "name": "fetch_value",
+          "sql": "SELECT {{{metricColumn}}} FROM GIS.dbo.mtf_daily WHERE company_name_raw = {{entityName}} AND CONVERT(VARCHAR(10), trade_date, 23) = {{period}}",
+          "needs": ["entityName", "metricColumn", "period"],
+          "produces": "value"
+        }
+      ],
+      "filter": {
+        "_comment": "Entity filtering. The entity IS the name here (company_name_raw sits on the metric table itself), so entity_name is null — no join is needed to label a row.",
+        "table": "GIS.dbo.mtf_daily",
+        "entity_key": {
+          "column": "company_name_raw",
+          "kind": "name"
+        },
+        "entity_name": null,
+        "period_expr": "CONVERT(VARCHAR(10), trade_date, 23)",
+        "period_expr_template": "CONVERT(VARCHAR(10), {a}.trade_date, 23)",
+        "_comment_period_expr_template": "See the PMS filter block's own note -- same expression, {a} alias placeholder, needed for period pinning/averaging subqueries.",
+        "numeric_metrics": [
+          "qty_financed",
+          "amount_financed_inr"
+        ]
+      },
+      "ui_queries": {
+        "list_entities": {
+          "sql": "SELECT DISTINCT company_name_raw AS id, company_name_raw AS name FROM GIS.dbo.mtf_daily WHERE company_name_raw IS NOT NULL AND company_name_raw <> '' ORDER BY company_name_raw"
+        },
+        "list_periods_for_entity": {
+          "sql": "SELECT DISTINCT CONVERT(VARCHAR(10), trade_date, 23) AS period FROM GIS.dbo.mtf_daily WHERE company_name_raw = {{entityId}} ORDER BY period DESC",
+          "needs": ["entityId"]
+        }
+      }
+    },
+    {
+      "entity": "Bulk/Block Deals",
+      "_comment": "metric_type \"column\": same shape as PMS/MTF — bulk_block_record is one row per DEAL (not one row per company), with a small FIXED set of real deal-detail columns. Period here is the deal's own calendar date (UPD_TIME, already a plain 'YYYY-MM-DD' string per its own schema doc — no CONVERT needed, unlike MTF's trade_date), never a fiscal year/quarter — this table has no such concept. Entity resolution uses this table's OWN FINCODE/Company_Name columns directly (both present on every row per its schema doc) rather than basic_info, same single-table convention MTF uses for its own fallback case. Multiple distinct deals can share the same company+date; fetch_value's TOP 1 just takes one of them — same ambiguity GET()'s own batching already tolerated when this lived there (see GET_ERROR comment history) — moved out of GIA.GET() entirely (see functions.js's isDefaultDatabaseTable — GET() is financial metrics/companies only now) and into here instead. id/FINCODE/DateInserted deliberately left out of available_metrics: identifiers/metadata, not metrics (matches taskpane.js's own TABLE_COLUMN_CURATION for this same table).",
+      "metric_type": "column",
+      "formula_picker_v4": {
+        "enabled": true,
+        "axes": {
+          "entities": { "mode": "select", "max": null },
+          "metrics": { "mode": "select", "max": null },
+          "periods": { "mode": "select", "max": null }
+        }
+      },
+      "available_metrics": [
+        { "column": "BULKBLOCK", "label": "Bulk/Block" },
+        { "column": "DEALTYPE", "label": "Deal Type" },
+        { "column": "STK_EXCHANGE", "label": "Exchange" },
+        { "column": "CLIENTNAME", "label": "Client Name" },
+        { "column": "sector", "label": "Sector" },
+        { "column": "VOLUME", "label": "Volume" },
+        { "column": "TRADEPRICE", "label": "Trade Price" },
+        { "column": "VALUE", "label": "Deal Value (Cr)" },
+        { "column": "mcap", "label": "Market Cap (Cr)" }
+      ],
+      "resolve_steps": [
+        {
+          "name": "resolve_entity",
+          "sql": "SELECT TOP 1 FINCODE FROM GIAStock.dbo.bulk_block_record WHERE Company_Name = {{entityName}}",
+          "needs": ["entityName"],
+          "produces": "entityId"
+        },
+        {
+          "name": "resolve_metric_column",
+          "kind": "validate_column",
+          "table": "GIAStock.dbo.bulk_block_record",
+          "column_value": "metricName",
+          "produces": "metricColumn"
+        },
+        {
+          "name": "fetch_value",
+          "sql": "SELECT TOP 1 {{{metricColumn}}} FROM GIAStock.dbo.bulk_block_record WHERE FINCODE = {{entityId}} AND UPD_TIME = {{period}}",
+          "needs": ["entityId", "metricColumn", "period"],
+          "produces": "value"
+        }
+      ],
+      "filter": {
+        "_comment": "Entity filtering. Only the 4 numeric columns are screenable; BULKBLOCK/DEALTYPE/STK_EXCHANGE/CLIENTNAME/sector are text. The name lives on the SAME table as the metrics, so entity_name.table repeats it rather than joining elsewhere.",
+        "table": "GIAStock.dbo.bulk_block_record",
+        "entity_key": {
+          "column": "FINCODE",
+          "kind": "id"
+        },
+        "entity_name": {
+          "table": "GIAStock.dbo.bulk_block_record",
+          "key_column": "FINCODE",
+          "name_column": "Company_Name",
+          "where": "n.Company_Name IS NOT NULL AND n.Company_Name <> ''",
+          "_comment_where": "Qualified with the 'n' alias — this entity_name.table is the SAME table as filter.table itself (a self-join, see this filter's own top _comment), so an unqualified Company_Name here is ambiguous between t1 and n on EVERY query, not just sometimes (see PMS's entity_name.where for the live-confirmed version of this exact bug)."
+        },
+        "period_expr": "UPD_TIME",
+        "period_expr_template": "{a}.UPD_TIME",
+        "_comment_period_expr_template": "THIS ONE IS A LIVE BUG FIX, not just groundwork. entity_name.table above is the SAME table as filter.table (a self-join), so the unqualified period_expr 'UPD_TIME' is ambiguous between t1 and n on EVERY Bulk/Block Deals screen -- confirmed live against the real server: \"Ambiguous column name 'UPD_TIME'. (209)\". Every filter on this entity failed 100% of the time until dtFnV4BuildFilterSql started routing through dtFnV4FilterPeriodExpr(f, 't1').",
+        "numeric_metrics": [
+          "VOLUME",
+          "TRADEPRICE",
+          "VALUE",
+          "mcap"
+        ]
+      },
+      "ui_queries": {
+        "list_entities": {
+          "sql": "SELECT DISTINCT FINCODE, Company_Name FROM GIAStock.dbo.bulk_block_record WHERE Company_Name IS NOT NULL AND Company_Name <> '' ORDER BY Company_Name"
+        },
+        "list_periods_for_entity": {
+          "sql": "SELECT DISTINCT UPD_TIME AS period FROM GIAStock.dbo.bulk_block_record WHERE FINCODE = {{entityId}} ORDER BY period DESC",
+          "needs": ["entityId"]
+        }
+      }
+    },
+    {
+      "entity": "Mutual Fund Scheme",
+      "_comment": "metric_type \"column\", but with TWO things different from PMS/MTF/Bulk-Block Deals: (1) the metric catalog is LIVE-QUERIED (ui_queries.list_available_metrics against mf_general_name_mapping, GIS's own authoritative human-name -> JSON-key lookup table) rather than a hand-curated available_metrics array — that table is purpose-built for exactly this ('removes the need to hardcode JSON paths' per its own schema doc), so there's no guessing at real field names/labels and no maintenance burden here when a field is added upstream. access_type = 'VALUE' excludes every ARRAY-shaped field (fund managers, benchmarks, holdings, country exposure, ...) that can't be a single Excel cell anyway. (2) the actual metric values live in ONE already-stored JSON blob per scheme (mf_fund_alldatapoints.data) rather than a fetched URL or real SQL columns — see the new 'json_flat_value' step kind in functions.js. There's no real per-scheme HISTORY in this table (one row per scheme_isin, continuously refreshed) — 'period' is still required for formula-shape consistency with every other entity type, but list_periods_for_entity just surfaces that one row's own DateInserted as the single available choice; the fetch step below never actually filters by it. Entity resolution goes through mf_scheme_details_mstar (the real scheme registry, with a real name column) rather than mf_fund_alldatapoints itself, which has NO name column at all — the scheme's display name only exists inside its own JSON blob (ironic, but confirmed live).",
+      "metric_type": "column",
+      "formula_picker_v4": {
+        "enabled": true,
+        "axes": {
+          "entities": { "mode": "select", "max": null },
+          "metrics": { "mode": "select", "max": null },
+          "periods": { "mode": "select", "max": null }
+        }
+      },
+      "resolve_steps": [
+        {
+          "name": "resolve_entity",
+          "sql": "SELECT TOP 1 [FSCBI-ISIN] FROM GIS.dbo.mf_scheme_details_mstar WHERE [FSCBI-FundName] = {{entityName}}",
+          "needs": ["entityName"],
+          "produces": "schemeIsin"
+        },
+        {
+          "name": "get_json_text",
+          "sql": "SELECT data FROM GIS.dbo.mf_fund_alldatapoints WHERE scheme_isin = {{schemeIsin}}",
+          "needs": ["schemeIsin"],
+          "produces": "rawJson"
+        },
+        {
+          "name": "resolve_metric_key",
+          "sql": "SELECT json_root FROM GIS.dbo.mf_general_name_mapping WHERE general_name = {{metricName}} AND access_type = 'VALUE'",
+          "needs": ["metricName"],
+          "produces": "jsonKey"
+        },
+        {
+          "name": "extract_value",
+          "kind": "json_flat_value",
+          "json_value": "rawJson",
+          "key_value": "jsonKey",
+          "needs": ["rawJson", "jsonKey"],
+          "produces": "value"
+        }
+      ],
+      "ui_queries": {
+        "list_entities": {
+          "_comment": "Filtered to schemes that actually HAVE a row in mf_fund_alldatapoints — same filtering principle Upcoming Results' own list_entities uses (joining only to companies with an actual upcoming result_dates row). mf_scheme_details_mstar alone has ~14,148 registered schemes but only ~2,288 of those actually have ingested data (live-confirmed) — without this filter, 84% of what's searchable here would always fail at get_json_text (zero rows) for every metric, not due to any bug, just data that was never ingested for that scheme.",
+          "sql": "SELECT s.[FSCBI-ISIN], s.[FSCBI-FundName] FROM GIS.dbo.mf_scheme_details_mstar s WHERE s.[FSCBI-ISIN] IN (SELECT DISTINCT scheme_isin FROM GIS.dbo.mf_fund_alldatapoints) ORDER BY s.[FSCBI-FundName]"
+        },
+        "list_available_metrics": {
+          "_comment": "Only this one query is \"live\" instead of a static available_metrics array — see this entity's own top-level _comment for why.",
+          "sql": "SELECT general_name FROM GIS.dbo.mf_general_name_mapping WHERE access_type = 'VALUE' ORDER BY general_name"
+        },
+        "list_periods_for_entity": {
+          "sql": "SELECT DISTINCT CONVERT(VARCHAR(10), DateInserted, 23) AS period FROM GIS.dbo.mf_fund_alldatapoints WHERE scheme_isin = {{entityId}} ORDER BY period DESC",
+          "needs": ["entityId"]
+        }
+      }
+    },
+    {
+      "entity": "Earnings Calls",
+      "_comment": "metric_type \"column\" — replaces the old (wrong) \"Earnings Calendar\" entity, which actually exposed result_instant_detailed's financial-STATEMENT columns (Sales/EBITDA/etc.), duplicating Company Financials under a confusing name. This is genuinely about the Calendar section's \"Earnings Calls\" tab: scheduled results-call events, from GIAStock.dbo.earning_calendar_master directly (company_name/symbol/sector/calendar_id/year1/quarter all live on this one table — no basic_info join needed). THIS IS THE SIMPLE, SQL-only version: the real page's \"is the call live right now\" / corrected call time/quarter comes from a Python merge against GIS.dbo.earnings_audio_recordings inside a FastAPI endpoint (GISAPI/routers/earnings_calendar.py) — logic this registry's SQL-only resolve_steps can't run, so live/streamable/corrected-time are deliberately NOT exposed here. year1/quarter are the calendar's own values, which the product's own backend notes can occasionally be wrong (it deliberately filters by date only, never by quarter, for exactly this reason) — treat them as approximate, not authoritative. 'period' is the scheduled earning_datetime itself, ordered ASCENDING (soonest first) — the OPPOSITE of every other entity's 'most recent first' convention — deliberate, since every row here is a FUTURE date and 'latest' should mean 'the next upcoming call', not 'the furthest-out one'.",
+      "metric_type": "column",
+      "formula_picker_v4": {
+        "enabled": true,
+        "axes": {
+          "entities": { "mode": "select", "max": null },
+          "metrics": { "mode": "select", "max": null },
+          "periods": { "mode": "select", "max": null }
+        }
+      },
+      "available_metrics": [
+        { "column": "symbol", "label": "Symbol" },
+        { "column": "sector", "label": "Sector" },
+        { "column": "calendar_id", "label": "Calendar ID" },
+        { "column": "year1", "label": "Year" },
+        { "column": "quarter", "label": "Quarter" }
+      ],
+      "resolve_steps": [
+        {
+          "name": "resolve_entity",
+          "sql": "SELECT TOP 1 fincode FROM GIAStock.dbo.earning_calendar_master WHERE company_name = {{entityName}}",
+          "needs": ["entityName"],
+          "produces": "entityId"
+        },
+        {
+          "name": "resolve_metric_column",
+          "kind": "validate_column",
+          "table": "GIAStock.dbo.earning_calendar_master",
+          "column_value": "metricName",
+          "produces": "metricColumn"
+        },
+        {
+          "name": "fetch_value",
+          "sql": "SELECT TOP 1 {{{metricColumn}}} FROM GIAStock.dbo.earning_calendar_master WHERE fincode = {{entityId}} AND CONVERT(VARCHAR(19), earning_datetime, 120) = {{period}}",
+          "needs": ["entityId", "metricColumn", "period"],
+          "produces": "value"
+        }
+      ],
+      "ui_queries": {
+        "list_entities": {
+          "sql": "SELECT DISTINCT fincode, company_name FROM GIAStock.dbo.earning_calendar_master WHERE earning_datetime >= CAST(GETDATE() AS DATE) ORDER BY company_name"
+        },
+        "list_periods_for_entity": {
+          "sql": "SELECT DISTINCT CONVERT(VARCHAR(19), earning_datetime, 120) AS period FROM GIAStock.dbo.earning_calendar_master WHERE fincode = {{entityId}} AND earning_datetime >= CAST(GETDATE() AS DATE) ORDER BY period ASC",
+          "needs": ["entityId"]
+        }
+      }
+    },
+    {
+      "entity": "Upcoming Results",
+      "_comment": "metric_type \"column\" — the Calendar section's other tab: announced-but-not-yet-reported results DATES (not the figures themselves — those are Company Financials once actually reported), from GIS.dbo.result_dates joined to basic_info for the company name/Sector. A rescheduled result adds a SECOND result_dates row for the same (fincode, year_quarter) — every query here keeps only the newest via ROW_NUMBER() OVER (PARTITION BY fincode, year_quarter ORDER BY DateInserted DESC, id DESC) = 1, mirroring the product's own backend logic exactly, so a reschedule can never surface a stale date. Company name uses COALESCE(s_name, CompName), same as the product's own query, not plain CompName. 'period' is year_quarter (e.g. 20272 = CY2027 Q2) — a company can have more than one upcoming quarter scheduled at once. Like Earnings Calls, 'latest' here means the SOONEST upcoming result: periods are ordered by their own result date ASCENDING, not the usual most-recent-first.",
+      "metric_type": "column",
+      "formula_picker_v4": {
+        "enabled": true,
+        "axes": {
+          "entities": { "mode": "select", "max": null },
+          "metrics": { "mode": "select", "max": null },
+          "periods": { "mode": "select", "max": null }
+        }
+      },
+      "available_metrics": [
+        { "column": "date", "label": "Result Date" },
+        { "column": "Sector", "label": "Sector" }
+      ],
+      "resolve_steps": [
+        {
+          "name": "resolve_entity",
+          "sql": "SELECT TOP 1 fincode FROM GIAStock_Data.dbo.basic_info WHERE isdefault = 'yes' AND COALESCE(s_name, CompName) = {{entityName}}",
+          "needs": ["entityName"],
+          "produces": "entityId"
+        },
+        {
+          "name": "resolve_metric_column",
+          "kind": "validate_column",
+          "table": "GIS.dbo.result_dates",
+          "column_value": "metricName",
+          "produces": "metricColumn"
+        },
+        {
+          "name": "fetch_value",
+          "sql": "SELECT TOP 1 {{{metricColumn}}} FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY fincode, year_quarter ORDER BY DateInserted DESC, id DESC) AS rn FROM GIS.dbo.result_dates WHERE fincode = {{entityId}} AND year_quarter = {{period}}) t WHERE rn = 1",
+          "needs": ["entityId", "metricColumn", "period"],
+          "produces": "value"
+        }
+      ],
+      "ui_queries": {
+        "list_entities": {
+          "sql": "SELECT DISTINCT r.fincode, COALESCE(b.s_name, b.CompName) AS name FROM GIS.dbo.result_dates r JOIN GIAStock_Data.dbo.basic_info b ON b.fincode = r.fincode AND b.isdefault = 'yes' WHERE r.date >= CAST(GETDATE() AS DATE) AND r.fincode IS NOT NULL ORDER BY name"
+        },
+        "list_periods_for_entity": {
+          "sql": "SELECT year_quarter AS period FROM (SELECT year_quarter, date, ROW_NUMBER() OVER (PARTITION BY fincode, year_quarter ORDER BY DateInserted DESC, id DESC) AS rn FROM GIS.dbo.result_dates WHERE fincode = {{entityId}} AND date >= CAST(GETDATE() AS DATE)) t WHERE rn = 1 ORDER BY date ASC",
+          "needs": ["entityId"]
+        }
+      }
+    },
+    {
+      "entity": "IPO",
+      "_comment": "metric_type \"column\", but resolution uses a NEW step kind (\"multi_source_value\", see functions.js) instead of a single table/column pair: a company's IPO data lives in a DIFFERENT GoIndiaStock table depending on its stage (IPO_upcoming -> IPO_active -> ipo_past for NSE; BSE_live_Issues -> BSE_Past_Issues for BSE) and the SAME conceptual metric has a DIFFERENT real column name per source (e.g. \"Issue Start Date\" is issueStartDate on NSE, StartDate on BSE) — ported directly from this app's own currentIpoDetails/upcomingIpoDetails/pastIpoDetails API routes (Python, GoIndiaStock DB), including their exact BSE filter conditions (TypeOfIssue='IPO', Stock='bse' OR NULL, in_nse_flag IS NULL OR 0). Tries sources in the ORDER listed, first one with both the metric AND a matching row wins — an upcoming company correctly gets \"no match\" for \"Listing Date\" (no source maps that metric before the company even has a row in either past table) rather than querying tables it could never be found in. No per-stage entity resolution step is needed (unlike PMS's own id lookup) — each source matches directly on its own name column (company or SecurityName), same direct-match convention MTF/Bulk-Block Deals already use. There's no real period dimension (an IPO happens once) — period is still required for formula-shape consistency, so list_periods_for_entity always returns the single literal 'Latest' rather than querying anything; no resolve_steps ever reference it. BSE_live_Issues returned no live rows when this was built (no BSE IPO currently open) — its own metric_columns are inferred from BSE_Past_Issues' identical column set (same vendor feed, confirmed via the Python's own WHERE clause referencing the SAME column names on both tables), not independently verified against a live BSE_live_Issues row — worth confirming once a live BSE IPO actually exists. \"Status\" (computed as a literal 'Live'/'Upcoming' string in the Python for NSE, a real column only on BSE) is deliberately left out of available_metrics — this step kind only maps to real columns, never a literal constant, and a dedicated status metric wasn't worth a new kind for this first pass.",
+      "metric_type": "column",
+      "formula_picker_v4": {
+        "enabled": true,
+        "_comment": "periods.max 1 is declared rather than left to fall out of the data: list_periods_for_entity here always returns the single literal 'Latest', so the period axis can only ever hold one value anyway — saying so up front means the frontend hides this axis's \"Select all\" and swaps rather than adds, instead of offering choices that don't exist.",
+        "axes": {
+          "entities": { "mode": "select", "max": null },
+          "metrics": { "mode": "select", "max": null },
+          "periods": { "mode": "select", "max": 1 }
+        }
+      },
+      "available_metrics": [
+        { "column": "Symbol", "label": "Symbol" },
+        { "column": "Issue Start Date", "label": "Issue Start Date" },
+        { "column": "Issue End Date", "label": "Issue End Date" },
+        { "column": "Issue Price", "label": "Issue Price" },
+        { "column": "Issue Size", "label": "Issue Size" },
+        { "column": "Series", "label": "Series" },
+        { "column": "No. of Shares Bid", "label": "No. of Shares Bid" },
+        { "column": "No. of Shares Offered", "label": "No. of Shares Offered" },
+        { "column": "Subscription (x Times)", "label": "Subscription (x Times)" },
+        { "column": "Face Value", "label": "Face Value" },
+        { "column": "Issue Type", "label": "Issue Type" },
+        { "column": "BSE Code", "label": "BSE Code" },
+        { "column": "Price Range", "label": "Price Range" },
+        { "column": "Listing Date", "label": "Listing Date" },
+        { "column": "Security Type", "label": "Security Type" },
+        { "column": "Fincode", "label": "Fincode" }
+      ],
+      "resolve_steps": [
+        {
+          "name": "resolve_value",
+          "kind": "multi_source_value",
+          "entity_name_value": "entityName",
+          "metric_name_value": "metricName",
+          "needs": ["entityName", "metricName"],
+          "produces": "value",
+          "sources": [
+            {
+              "key": "upcoming",
+              "stage": "pre_listing",
+              "table": "GoIndiaStock.dbo.IPO_upcoming",
+              "entity_name_column": "company",
+              "metric_columns": {
+                "Symbol": "symbol", "Issue Start Date": "issueStartDate", "Issue End Date": "issueEndDate",
+                "Issue Size": "issueSize", "Issue Price": "issuePrice", "Series": "series",
+                "No. of Shares Bid": "noOfsharesBid", "No. of Shares Offered": "noOfSharesOffered", "Subscription (x Times)": "noOfTime"
+              }
+            },
+            {
+              "key": "active",
+              "stage": "pre_listing",
+              "table": "GoIndiaStock.dbo.IPO_active",
+              "entity_name_column": "company",
+              "metric_columns": {
+                "Symbol": "symbol", "Issue Start Date": "issueStartDate", "Issue End Date": "issueEndDate",
+                "Issue Size": "issueSize", "Issue Price": "issuePrice", "Series": "series",
+                "No. of Shares Bid": "noOfsharesBid", "No. of Shares Offered": "noOfSharesOffered", "Subscription (x Times)": "noOfTime"
+              }
+            },
+            {
+              "key": "bse_live",
+              "stage": "pre_listing",
+              "table": "GoIndiaStock.dbo.BSE_live_Issues",
+              "entity_name_column": "SecurityName",
+              "where_extra": "TypeOfIssue = 'IPO' AND (Stock = 'bse' OR Stock IS NULL) AND (in_nse_flag IS NULL OR in_nse_flag = 0)",
+              "metric_columns": {
+                "Symbol": "Symbol", "Issue Start Date": "StartDate", "Issue End Date": "EndDate",
+                "Issue Price": "OfferPrice", "Face Value": "FaceValue", "Issue Type": "TypeOfIssue", "BSE Code": "BSECode"
+              }
+            },
+            {
+              "key": "past_nse",
+              "stage": "post_listing",
+              "table": "GoIndiaStock.dbo.ipo_past",
+              "entity_name_column": "company",
+              "metric_columns": {
+                "Symbol": "symbol", "Issue Start Date": "ipoStartDate", "Issue End Date": "ipoEndDate",
+                "Issue Price": "issuePrice", "Price Range": "priceRange", "Listing Date": "listingDate",
+                "Security Type": "securityType", "Fincode": "Fincode"
+              }
+            },
+            {
+              "key": "past_bse",
+              "stage": "post_listing",
+              "table": "GoIndiaStock.dbo.BSE_Past_Issues",
+              "entity_name_column": "SecurityName",
+              "where_extra": "TypeOfIssue = 'IPO' AND (Stock = 'bse' OR Stock IS NULL) AND (in_nse_flag IS NULL OR in_nse_flag = 0)",
+              "metric_columns": {
+                "Symbol": "Symbol", "Issue Start Date": "StartDate", "Issue End Date": "EndDate",
+                "Issue Price": "OfferPrice", "Face Value": "FaceValue", "Issue Type": "TypeOfIssue", "BSE Code": "BSECode", "Fincode": "Fincode"
+              }
+            }
+          ]
+        }
+      ],
+      "ui_queries": {
+        "list_entities": {
+          "_comment": "UNION across every stage/exchange table, same BSE filter conditions the Python itself uses — this is the ONLY place all 5 tables are queried together; resolve_steps above never runs more than one of them per formula eval.",
+          "sql": "SELECT company AS id, company AS name FROM GoIndiaStock.dbo.IPO_upcoming WHERE company IS NOT NULL AND company <> '' UNION SELECT company AS id, company AS name FROM GoIndiaStock.dbo.IPO_active WHERE company IS NOT NULL AND company <> '' UNION SELECT SecurityName AS id, SecurityName AS name FROM GoIndiaStock.dbo.BSE_live_Issues WHERE SecurityName IS NOT NULL AND SecurityName <> '' AND TypeOfIssue = 'IPO' AND (Stock = 'bse' OR Stock IS NULL) AND (in_nse_flag IS NULL OR in_nse_flag = 0) UNION SELECT company AS id, company AS name FROM GoIndiaStock.dbo.ipo_past WHERE company IS NOT NULL AND company <> '' UNION SELECT SecurityName AS id, SecurityName AS name FROM GoIndiaStock.dbo.BSE_Past_Issues WHERE SecurityName IS NOT NULL AND SecurityName <> '' AND TypeOfIssue = 'IPO' AND (Stock = 'bse' OR Stock IS NULL) AND (in_nse_flag IS NULL OR in_nse_flag = 0) ORDER BY name"
+        },
+        "list_periods_for_entity": {
+          "_comment": "Always exactly one literal choice — an IPO has no real period dimension, see this entity's own top-level _comment.",
+          "sql": "SELECT 'Latest' AS period"
+        }
+      }
+    },
+    {
+      "entity": "FII/DII Activity",
+      "_comment": "metric_type \"column\" — Provisional_Data is market-WIDE daily FII/FPI vs DII buy/sell activity, not per-company data at all. The \"entity\" here is the Category column itself (only two real values, 'FII/FPI'/'DII') — matched directly against this one table, same no-separate-instances-table convention MTF/Bulk-Block Deals already use (no basic_info join, no dedicated master table — Category IS the entity name). Report_Date is a real DATETIME (confirmed from a live sample, '...T00:00:00.000Z'), truncated to a plain 'YYYY-MM-DD' string the same way MTF's own trade_date already is, for the same reason (the time component is always midnight — there's no finer-than-daily grain to preserve).",
+      "metric_type": "column",
+      "formula_picker_v4": {
+        "enabled": true,
+        "axes": {
+          "entities": { "mode": "select", "max": null },
+          "metrics": { "mode": "select", "max": null },
+          "periods": { "mode": "select", "max": null }
+        }
+      },
+      "available_metrics": [
+        { "column": "Buy_Value", "label": "Buy Value" },
+        { "column": "Sell_Value", "label": "Sell Value" },
+        { "column": "Net_Value", "label": "Net Value" }
+      ],
+      "resolve_steps": [
+        {
+          "name": "resolve_metric_column",
+          "kind": "validate_column",
+          "table": "GoIndiaStock.dbo.Provisional_Data",
+          "column_value": "metricName",
+          "produces": "metricColumn"
+        },
+        {
+          "name": "fetch_value",
+          "sql": "SELECT TOP 1 [{{{metricColumn}}}] FROM GoIndiaStock.dbo.Provisional_Data WHERE Category = {{entityName}} AND CONVERT(VARCHAR(10), Report_Date, 23) = {{period}}",
+          "needs": ["entityName", "metricColumn", "period"],
+          "produces": "value"
+        }
+      ],
+      "filter": {
+        "_comment": "Entity filtering. Category is both the key and the display name. Note this entity has only a handful of categories, so filtering is of limited use — included for completeness because the shape is identical.",
+        "table": "GoIndiaStock.dbo.Provisional_Data",
+        "entity_key": {
+          "column": "Category",
+          "kind": "name"
+        },
+        "entity_name": null,
+        "period_expr": "CONVERT(VARCHAR(10), Report_Date, 23)",
+        "period_expr_template": "CONVERT(VARCHAR(10), {a}.Report_Date, 23)",
+        "_comment_period_expr_template": "See the PMS filter block's own note -- same expression, {a} alias placeholder, needed for period pinning/averaging subqueries.",
+        "numeric_metrics": [
+          "Buy_Value",
+          "Sell_Value",
+          "Net_Value"
+        ]
+      },
+      "ui_queries": {
+        "list_entities": {
+          "sql": "SELECT DISTINCT Category AS id, Category AS name FROM GoIndiaStock.dbo.Provisional_Data WHERE Category IS NOT NULL AND Category <> '' ORDER BY Category"
+        },
+        "list_periods_for_entity": {
+          "sql": "SELECT DISTINCT CONVERT(VARCHAR(10), Report_Date, 23) AS period FROM GoIndiaStock.dbo.Provisional_Data WHERE Category = {{entityId}} ORDER BY period DESC",
+          "needs": ["entityId"]
+        }
+      }
+    },
+    {
+      "entity": "F&O",
+      "_comment": "metric_type \"dynamic\", but a genuinely different sub-shape from Operational: entity = TICKER, not one company-JSON blob — one ticker has MANY expiry-scoped JSON blobs (one fo_bhavcopy_s3_index row per ticker+expiry+exchange), all fetched together (see taskpane.js's dtFnLoadDynamicJsonList, keyed off 'list_json_urls_for_entity' — plural, not the singular 'get_metrics_json_url_for_entity' every other 'dynamic' entity declares). Within each blob, 'contracts' is a dict keyed by fininstrm_id (not an array of named metrics), each with a flat, FIXED set of day-level fields (open_price, close_price, open_interest, ...) under 'days' (also a dict, keyed by date) — declared once as json_shape.fields and applied uniformly to every contract, since the field set never varies per contract (see dtFnBuildFlatFieldMetricItems). GIA.ENTITY()'s fixed 4-argument shape has no separate slot for 'which contract', so metricName is a compound '<instrument_name>|<field_key>' string (e.g. '360ONE26NOV840CE|close_price') — functions.js's new 'split_compound_metric' step splits it back apart, then 'json_dict_path_value' (new, for OBJECT-keyed nesting rather than json_metric_value's array-of-named-metrics shape) walks contracts[fininstrmId].days[period][fieldKey]. entityName (the ticker) rides along for a human-readable formula but resolve_steps never actually use it — the compound metricName alone fully determines the contract via fo_instrument_master.instrument_name, which also uniquely identifies a contract regardless of segment (EQ/COM) or instrument type (STO/STF/FUO/COF/COO/IDF/IDO — options/futures on stocks, commodities, and indices all share this one table). Full price/OI history only ever exists in S3 — fo_daily_snapshot is a 2-trade-date ROLLING WINDOW, not real history (confirmed from the scraper's own retention logic) — so, same as Operational, periods can only be discovered by fetching the JSON itself, never via a SQL list_periods_for_entity.",
+      "metric_type": "dynamic",
+      "formula_picker_v4": {
+        "enabled": true,
+        "_comment": "Brought into the v4 multi-axis flow. entities.max 1 is NOT just a style choice — dtFnV4GetAxisCandidates's own \"dynamic\" metrics branch scopes the whole metric list to state.entities[0] only (same reason Operational is capped at 1), so a second ticked ticker would silently keep showing the FIRST ticker's own contracts, which would be wrong, not just inconvenient. metrics.grouped mirrors Operational's own flag, but groups by this shape's own sectionLabel (\"<expiry_date> · <instrument_name>\", set in dtFnBuildFlatFieldMetricItems) instead of Operational's operational_sections — dtFnV4CurrentMetricSections reads item.sectionLabel generically either way. periods, same as Operational, ride along inside each metric item's own periodsFromJson rather than a SQL list.",
+        "axes": {
+          "entities": { "mode": "select", "max": 1 },
+          "metrics": { "mode": "select", "max": null, "grouped": true },
+          "periods": { "mode": "select", "max": null }
+        }
+      },
+      "json_shape": {
+        "contracts_field": "contracts",
+        "days_field": "days",
+        "instrument_name_field": "instrument_name",
+        "fields": [
+          { "field": "open_price", "label": "Open Price" },
+          { "field": "high_price", "label": "High Price" },
+          { "field": "low_price", "label": "Low Price" },
+          { "field": "close_price", "label": "Close Price" },
+          { "field": "last_price", "label": "Last Price" },
+          { "field": "prev_close_price", "label": "Previous Close" },
+          { "field": "settlement_price", "label": "Settlement Price" },
+          { "field": "underlying_price", "label": "Underlying Price" },
+          { "field": "open_interest", "label": "Open Interest" },
+          { "field": "change_in_open_interest", "label": "Change in OI" },
+          { "field": "total_traded_volume", "label": "Total Traded Volume" },
+          { "field": "total_traded_value", "label": "Total Traded Value" },
+          { "field": "total_trades_executed", "label": "Total Trades Executed" }
+        ]
+      },
+      "metrics_json_url_prefix": "https://ir-feed.s3.ap-south-1.amazonaws.com/fo-bhavcopy/",
+      "resolve_steps": [
+        {
+          "name": "split_metric",
+          "kind": "split_compound_metric",
+          "value_value": "metricName",
+          "separator": "|",
+          "into": ["instrumentName", "fieldKey"],
+          "needs": ["metricName"]
+        },
+        {
+          "name": "get_json_url",
+          "sql": "SELECT TOP 1 s.s3_key FROM GIS.dbo.fo_instrument_master i JOIN GIS.dbo.fo_bhavcopy_s3_index s ON s.segment = i.segment AND s.ticker_symbol = i.ticker_symbol AND s.expiry_date = i.expiry_date AND s.exchange = i.exchange WHERE i.instrument_name = {{instrumentName}}",
+          "needs": ["instrumentName"],
+          "produces": "metricsJsonUrl"
+        },
+        {
+          "name": "resolve_fininstrm_id",
+          "_comment": "instrument_name is NOT actually unique — live-confirmed ~2,171 of 208,885 contracts (~1%) have TWO rows sharing one instrument_name but different fininstrm_id values (same segment/ticker/expiry/exchange, so get_json_url's own JOIN above always resolves the SAME blob either way — only WHICH dict key inside it is ambiguous). Each duplicate holds a different, overlapping slice of real daily history rather than one being garbage, so an unordered TOP 1 would pick between them non-deterministically. ORDER BY first_seen_date ASC prefers the one with the EARLIER first-seen date (live-confirmed: the two duplicates' last_seen_date always tied, but first_seen_date differed, and the earlier one had the fuller back-history) — a reasonable heuristic for 'most complete,' not a certainty; revisit if it turns out wrong for some case.",
+          "sql": "SELECT TOP 1 fininstrm_id FROM GIS.dbo.fo_instrument_master WHERE instrument_name = {{instrumentName}} ORDER BY first_seen_date ASC",
+          "needs": ["instrumentName"],
+          "produces": "fininstrmId"
+        },
+        {
+          "name": "fetch_json",
+          "kind": "fetch_json",
+          "url_value": "metricsJsonUrl",
+          "produces": "blob"
+        },
+        {
+          "name": "extract_value",
+          "kind": "json_dict_path_value",
+          "json_value": "blob",
+          "path": [
+            { "literal": "contracts" },
+            { "value": "fininstrmId" },
+            { "literal": "days" },
+            { "value": "period" },
+            { "value": "fieldKey" }
+          ],
+          "needs": ["blob", "fininstrmId", "period", "fieldKey"],
+          "produces": "value"
+        }
+      ],
+      "ui_queries": {
+        "list_entities": {
+          "_comment": "Both columns MUST be aliased. The ticker is its own id AND its own display name here (same convention MTF/FII-DII use), but selecting it twice unaliased produced two output columns with the SAME name, which makes the trailing ORDER BY ticker_symbol ambiguous — SQL Server rejects the whole statement, so this query returned a 400 and the F&O group silently loaded as empty from the day it was added. Confirmed live: unaliased 400s, aliased returns 410 tickers.",
+          "sql": "SELECT DISTINCT ticker_symbol AS id, ticker_symbol AS name FROM GIS.dbo.fo_instrument_master ORDER BY id"
+        },
+        "list_json_urls_for_entity": {
+          "_comment": "Plural, unlike every other 'dynamic' entity's singular get_metrics_json_url_for_entity — one ticker has MANY expiry-scoped blobs, all fetched to build its combined Metric field list.",
+          "sql": "SELECT expiry_date, s3_key FROM GIS.dbo.fo_bhavcopy_s3_index WHERE ticker_symbol = {{entityId}} ORDER BY expiry_date DESC",
+          "needs": ["entityId"]
+        }
+      }
+    },
+    {
+      "entity": "Operational",
+      "_comment": "metric_type \"dynamic\": entity-FIRST, unlike row/column. There's no cross-company metrics catalog to list ahead of time — operational2_dashboard has one metrics_json URL per company, and a company's own metric list only exists once that JSON is fetched and parsed. So the Formula Picker shows companies (list_entities) as a FINAL Line Item pick — the metric itself is picked afterward, in its own field, scoped to that one company's JSON (see #fnDynamicMetricField/dtFnLoadDynamicMetricItems in taskpane.js). Periods come straight out of that same JSON per metric — no separate period query exists or is needed.",
+      "metric_type": "dynamic",
+      "formula_picker_v4": {
+        "enabled": true,
+        "max_entities": 1,
+        "_comment_max_entities": "SUPERSEDED by axes.entities.max below, and ignored by the current frontend — kept only so an OLDER deployed build, which reads this field and knows nothing about 'axes', still caps this entity at one company. Safe to delete once no old build is in the wild.",
+        "_comment": "entities.max 1 is the ENTIRE encoding of 'one company only' — metric names only exist once that one company's own JSON is fetched (metric_type \"dynamic\"), so the entity axis is capped at one and ticking a different company REPLACES it (and re-scopes the metric list) rather than adding to it. metrics and periods are the two freely multi-select axes. metrics.grouped: that JSON's own operational_sections become sub-headers in the pick list. periods come straight out of each ticked metric's own data array, so a (metric, period) cell a given metric has no data for renders blank rather than a formula.",
+        "axes": {
+          "entities": { "mode": "select", "max": 1 },
+          "metrics": { "mode": "select", "max": null, "grouped": true },
+          "periods": { "mode": "select", "max": null }
+        }
+      },
+      "json_shape": {
+        "sections_field": "operational_sections",
+        "section_name_field": "section_name",
+        "metrics_field": "metrics",
+        "metric_name_field": "metric_name",
+        "data_field": "data",
+        "period_field": "period",
+        "value_field": "value"
+      },
+      "metrics_json_url_prefix": "https://ir-feed.s3.ap-south-1.amazonaws.com/operational/",
+      "resolve_steps": [
+        {
+          "name": "resolve_entity",
+          "sql": "SELECT fincode FROM GIAStock_Data.dbo.basic_info WHERE CompName = {{entityName}} AND isdefault = 'yes'",
+          "needs": ["entityName"],
+          "produces": "fincode"
+        },
+        {
+          "name": "get_json_url",
+          "sql": "SELECT metrics_json FROM GIS.dbo.operational2_dashboard WHERE fincode = {{fincode}}",
+          "needs": ["fincode"],
+          "produces": "metricsJsonUrl"
+        },
+        {
+          "name": "fetch_json",
+          "kind": "fetch_json",
+          "url_value": "metricsJsonUrl",
+          "produces": "metricsJson"
+        },
+        {
+          "name": "extract_value",
+          "kind": "json_metric_value",
+          "json_value": "metricsJson",
+          "metric_name_value": "metricName",
+          "period_value": "period",
+          "needs": ["metricsJson", "metricName", "period"],
+          "produces": "value"
+        }
+      ],
+      "ui_queries": {
+        "list_entities": {
+          "sql": "SELECT b.fincode, b.CompName FROM GIS.dbo.operational2_dashboard o JOIN GIAStock_Data.dbo.basic_info b ON b.fincode = o.fincode WHERE b.isdefault = 'yes' ORDER BY b.CompName"
+        },
+        "get_metrics_json_url_for_entity": {
+          "_comment": "Takes entityId (the fincode already known from list_entities' own result — see the dynamic-entity item built in taskpane.js), not entityName — avoids re-matching a company by name text a second time when the exact row is already in hand.",
+          "sql": "SELECT metrics_json FROM GIS.dbo.operational2_dashboard WHERE fincode = {{entityId}}",
+          "needs": ["entityId"]
+        }
+      }
+    }
+  ]
+}

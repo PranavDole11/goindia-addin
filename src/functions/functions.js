@@ -931,11 +931,15 @@ function substituteEntityValues(sql, values) {
 //   - "multi_source_value" — IPO: the SAME conceptual metric lives in a DIFFERENT table under a
 //     DIFFERENT column name depending on the entity's own stage (upcoming/live/listed) and
 //     exchange (NSE/BSE). step.sources is an ORDERED list of literal, registry-authored
-//     {table, entity_name_column, where_extra, metric_columns} — tries each in turn, skipping any
-//     that don't even map the requested metric, and uses the first one that actually has a row.
-//     metricName is used ONLY as a JS object-key lookup into metric_columns (same safe pattern
-//     "json_flat_value" already uses) — it never reaches SQL itself; the column name that does
-//     always comes from that map's own value, registry-authored, never from metricName directly.
+//     {table, entity_name_column, where_extra, metric_columns, stage} — tries each in turn,
+//     skipping any that don't even map the requested metric, and uses the first one that actually
+//     has a row. metricName is used ONLY as a JS object-key lookup into metric_columns (same safe
+//     pattern "json_flat_value" already uses) — it never reaches SQL itself; the column name that
+//     does always comes from that map's own value, registry-authored, never from metricName
+//     directly. A metric mapped ONLY by "pre_listing" sources (never by any "post_listing" one) is
+//     a genuine, permanent data-coverage gap once an IPO lists (the feed itself stops carrying
+//     it) — that case gets a plain, human-readable message instead of the generic "no match at
+//     step" error; see the { plain: true } return below.
 //   - "split_compound_metric" — F&O: metricName itself is a compound
 //     "<instrument_name>|<field_key>" string (no spare argument slot exists for "which contract"),
 //     split apart into named values here before anything else runs. Generic, not F&O-specific —
@@ -1026,9 +1030,13 @@ async function runEntitySteps(entry, seedValues) {
             // metricName directly.
             const metricNameWanted = String(values[step.metric_name_value] || "");
             let found = false;
+            let mappedByPostListingSource = false;
+            let mappedByPreListingSourceOnly = false;
             for (const source of (step.sources || [])) {
                 const realColumn = source.metric_columns && source.metric_columns[metricNameWanted];
                 if (!realColumn) continue; // this source has no column for this metric at all
+                if (source.stage === "post_listing") mappedByPostListingSource = true;
+                else mappedByPreListingSourceOnly = true;
                 let sqlTemplate = `SELECT ${safeIdentifier(realColumn)} FROM ${source.table} WHERE ${safeIdentifier(source.entity_name_column)} = {{${step.entity_name_value}}}`;
                 if (source.where_extra) sqlTemplate += ` AND (${source.where_extra})`;
                 const sql = substituteEntityValues(sqlTemplate, values);
@@ -1040,7 +1048,20 @@ async function runEntitySteps(entry, seedValues) {
                     break;
                 }
             }
-            if (!found) return { error: `no match at step "${step.name}"` };
+            if (!found) {
+                // A metric mapped only by pre-listing sources (step.sources' own "stage" field,
+                // registry-authored) was never going to be found for a company that's already
+                // listed — the feed simply stops carrying it once an IPO moves to the historical
+                // archive. That's a data-coverage gap, not a lookup mistake, so it gets a plain,
+                // end-user-facing explanation instead of the generic "no match at step" GET_ERROR.
+                if (mappedByPreListingSourceOnly && !mappedByPostListingSource) {
+                    return {
+                        error: `"${metricNameWanted}" is only tracked while an IPO is upcoming or currently open — it isn't retained once the IPO lists and moves into the historical archive.`,
+                        plain: true,
+                    };
+                }
+                return { error: `no match at step "${step.name}"` };
+            }
             continue;
         }
         if (step.kind === "split_compound_metric") {
@@ -1129,7 +1150,10 @@ async function entityGetInner(entityType, entityName, metricName, period) {
         if (!Array.isArray(steps) || !steps.length) return `GET_ERROR: "${entityType}" has no resolve_steps defined`;
 
         const result = await runEntitySteps(entry, { entityName, metricName, period });
-        if (result.error) return `GET_ERROR: ${result.error}`;
+        // "plain" (set only by multi_source_value's data-coverage-gap case) is a known,
+        // end-user-facing condition rather than a developer/argument mistake, so it's shown as-is
+        // instead of wrapped in the GET_ERROR: prefix those other cases use.
+        if (result.error) return result.plain ? result.error : `GET_ERROR: ${result.error}`;
 
         // Whatever the LAST step produced is the answer — read dynamically from its own
         // "produces" name rather than assuming every registry entry calls it "value".

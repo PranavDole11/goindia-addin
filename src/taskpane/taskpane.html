@@ -999,171 +999,251 @@
                 <div id="downloadTableSection" style="display:none;">
                     <div class="fb-box">
                         <div class="fb-header">
-                            <!-- No tabs/mode-switcher here by design — Formula Picker, TableGPT
-                                 and Excel Table Outline all live below as one surface, never behind
-                                 a landing page. The info icon that used to live here moved down to
-                                 the Excel Table Outline card (#dtExcelOutlineCard) instead — see its
-                                 own comment. -->
+                            <!-- No tabs/mode-switcher here by design — Formula Picker and TableGPT
+                                 both live below as one surface, never behind a landing page. -->
                             <span class="fb-header-title">
                                 <!-- Renamed "Data Wizard" (was "Formula Wizard") — the italic "f" +
                                      red star glyph icon removed by request, plain text title only
-                                     now. (Formula Picker's own panel title icon,
-                                     .fb-panel-title-icon, is unrelated and unaffected — a DIFFERENT,
-                                     still-"formula"-specific feature within this same Data Wizard
-                                     view, just a plain "f" with no star.) -->
+                                     now. (Formula Picker's own panel title/icon row used to be a
+                                     separate, still-"formula"-specific element further down this
+                                     same Data Wizard view — removed outright by request too, see
+                                     #dtFormulaModePanel's own HTML comment.) -->
                                 <span>Data Wizard</span>
                             </span>
                         </div>
 
                         <div id="dtDownloadBody">
-                            <!-- ── Wizard page router ──────────────────────────────────────────────
-                                 Each of the three input methods now owns a FULL page of its own
-                                 (#dtWizardFormulaGptPage/#dtWizardSkeletonPage/
-                                 #dtWizardFormulaPickerPage), reached by clicking its entry row on
-                                 #dtWizardMainPage below, with a "← Back" button at the top of each to
-                                 return. Replaces the earlier design where the three shared one page
-                                 and collapsed each other to hand over space — see showWizardPage in
-                                 taskpane.js, the entire "router": exactly one of these four siblings
-                                 is ever display:flex at a time, the rest display:none. All four share
-                                 the same .dt-wizard-page base (flex:1 column, see CSS) so whichever is
-                                 active fills #dtDownloadBody the same way #dtWizardTopSection used to. -->
-
-                            <!-- Click preview of what "select headers in your sheet" means — see
-                                 hooking it up in taskpane.js (search "dtQueryHintPreview").
-                                 position:fixed (not absolute) deliberately: #dtQueryHint sits near
-                                 the TOP of .fb-box, which clips overflow, and this needs to visibly
-                                 grow past that edge the way a dropdown/popover would — the same
-                                 escape-the-clipped-card technique #dtLoadingOverlay used to, back when
-                                 that existed, just without covering the whole window. Its top/left are
-                                 set in JS from dtQueryHint's own live position rather than fixed in
-                                 CSS, so it still lines up correctly if the window is resized between
-                                 opens. The <video> starts with no "src" — the clip is ~14MB, fetched
-                                 only the first time this is actually opened, never eagerly on page
-                                 load. autoplay+loop+muted+playsinline makes it behave like the GIF it
-                                 replaces (plays immediately, loops forever, no controls UI); muted is
-                                 required for autoplay to be allowed at all. play()/pause() are driven
-                                 from JS on open/close instead of relying on autoplay alone, so it
-                                 actually restarts from the beginning each time it's reopened rather
-                                 than continuing a loop that kept running invisibly in the background. -->
-                            <div class="dt-query-hint-preview" id="dtQueryHintPreview" role="tooltip">
-                                <div class="dt-query-hint-preview-caption">Select a table skeleton in Excel, then press Download</div>
-                                <video id="dtQueryHintPreviewImg" aria-label="Selecting a hand-built table skeleton directly in the sheet, then pressing Download" muted loop playsinline preload="none"></video>
-                            </div>
-
-                            <!-- ══ Main page — three static entry rows, none of them live/interactive
-                                 themselves any more (no composer, no metric field) — clicking ANYWHERE
-                                 on a row navigates to that method's own page. -->
-                            <div id="dtWizardMainPage" class="dt-wizard-page">
-                                <div class="dt-wizard-page-head">
-                                    <h3 class="dt-wizard-page-heading">Add data to your sheet</h3>
-                                    <p class="dt-wizard-page-subtext">Three ways to get the same result. Pick any one.</p>
-                                </div>
-
-                                <div class="dt-wizard-group-label-row">
-                                    <div class="dt-wizard-group-label">Show or tell us what you need</div>
-                                </div>
-                                <div class="dt-wizard-card" id="dtWizardAiCard">
-                                    <!-- The REAL TableGPT teaser (renamed from "TableGPT") —
-                                         icon/title/desc (click opens), the live composer
-                                         (focus/type/Send opens too) and its footer (live selection +
-                                         New chat/history) all live HERE, on the main page, by
-                                         request — not a plain static label row. Interacting with ANY
-                                         of it reparents this WHOLE #dtTextModePanel node into
-                                         #dtWizardFormulaGptPage (below #dtChatDock, per "composer at
-                                         the bottom") and shows that page — see dockChatPanel in
-                                         taskpane.js, which also adds .dt-chat-docked here to hide
-                                         the open-area chrome once moved (the full page shows the
-                                         real chat's own thread name instead, in its own toolbar — no
-                                         separate "TableGPT" page header of its own). undockChatPanel
-                                         (that page's own Back button) moves it right back to its
-                                         slot here, unchanged. -->
-                                    <div id="dtTextModePanel">
-                                        <div class="dt-teaser-open-area" id="dtTeaserOpenArea" role="button" tabindex="0" aria-label="Open TableGPT">
-                                            <div class="dt-teaser-head">
-                                                <span class="dt-teaser-icon" aria-hidden="true">✦</span>
-                                                <span class="dt-teaser-title">TableGPT</span>
-                                            </div>
-                                            <p class="dt-teaser-desc">Tell the AI what you'd like to add, edit, or refresh.</p>
-                                        </div>
-                                        <div class="dt-composer-box">
-                                            <div class="dt-composer-row">
-                                                <input type="text" id="dtQuery" class="dt-composer-input" placeholder="e.g. Add Reliance EBITDA for FY24" autocomplete="off">
-                                                <!-- Same plain "➤" glyph #chatSend uses in DataGPT. -->
-                                                <button type="button" class="dt-composer-send" id="dtDownload" title="Send">➤</button>
-                                            </div>
-                                            <div class="dt-composer-footer">
-                                                <div class="dt-composer-selection" id="dtComposerSelection" style="display:none;">
-                                                    <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"></rect><line x1="9" y1="3" x2="9" y2="21"></line><line x1="3" y1="9" x2="21" y2="9"></line></svg>
-                                                    <span id="dtComposerSelectionText"></span>
+                            <!-- Formula Picker is this view's only permanent content now — no
+                                 page router, no Back button; the panel below is a direct, permanent
+                                 child here, never reparented. TableGPT has its own teaser entry point
+                                 below it (#dtTableGptFab/#dtTextModePanelHome, further down) that
+                                 opens the real bubble on top of this, independent of it — see
+                                 openTableGptBubble in taskpane.js. -->
+                            <div class="dt-wizard-card" id="dtWizardFormulaCard">
+                                <!-- Formula: company/metric/period -> a hand-typeable
+                                     =GIA.GET(company, metric, period) formula inserted into the selected
+                                     cell. GET() resolves metric->table/column and the period's literal
+                                     stored value itself (see functions.js) — this panel only ever
+                                     constructs and writes the formula text, same as the old standalone
+                                     Functions view it replaces. -->
+                                <div id="dtFormulaModePanel" class="fb-body">
+                                    <!-- Entity-type pill — the panel's own literal top-left corner
+                                         (the "Formula Picker" title row that used to sit here was
+                                         removed outright by request — the panel header above already
+                                         says "Data Wizard", and this row's own icon/label are
+                                         self-explanatory enough without it). Lives OUTSIDE #dtV4Panel
+                                         so it stays first in the DOM — #dtV4Panel (now just the
+                                         tabulate sandbox) isn't shown until after this row either way.
+                                         The table-view toggle that used to share this row with the
+                                         pill (switching between this and a now-removed checklist
+                                         builder) went with that checklist — the sandbox is the only
+                                         builder surface now, so there is nothing left to switch
+                                         between. -->
+                                    <!-- Pane-only launch card. The builder itself now lives in a
+                                         wide Office DIALOG (a real pop-up window) because a task
+                                         pane is ~320-450px and there is no API to widen one, while
+                                         a row x column table builder needs real width. So in the
+                                         PANE this card is all that shows: the toprow and #dtV4Panel
+                                         below are hidden by dtFnV4ApplyTierVisibility. In the
+                                         DIALOG the reverse holds — this card is hidden by
+                                         body[data-mode="tablebuilder"] CSS and the builder shows
+                                         exactly as it always did.
+                                         The one exception is a dialog that FAILS to open (a blocked
+                                         pop-up on Excel for the web, most likely): the launcher then
+                                         reveals the in-pane builder and says so, because cramped
+                                         beats unusable. -->
+                                    <!-- Shown ONLY in the pop-up, and only for an entity type the
+                                         multi-axis flow doesn't support (F&O today). That entity
+                                         falls back to the legacy single-formula picker, which
+                                         writes to the CURRENT SELECTION — and a dialog has no
+                                         selection, nor any way to call Excel. Rather than offer a
+                                         picker whose Insert cannot work, say where it does. -->
+                                    <div class="dt-v4-launchcard" id="dtV4DialogUnsupported" style="display:none;">
+                                        <div class="dt-v4-launchcard-title">Not available in this window</div>
+                                        <div class="dt-v4-launchcard-sub">This entity type uses the single-formula picker, which inserts into the cell you have selected. Close this window and use the Table Builder panel in the task pane for it.</div>
+                                    </div>
+                                    <div class="dt-v4-launchcard" id="dtV4LaunchCard" style="display:none;">
+                                        <div class="dt-v4-launchcard-title">Table Builder</div>
+                                        <div class="dt-v4-launchcard-sub">Pick entities, metrics and periods across a full-width grid, then insert live formulas straight into your sheet.</div>
+                                        <button type="button" class="dt-v4-launchcard-btn" id="dtV4LaunchBtn">
+                                            <span class="dt-v4-launchcard-btn-icon" aria-hidden="true">⤢</span>
+                                            Open Table Builder
+                                        </button>
+                                        <div class="fb-status" id="dtV4LaunchStatus" style="display:none;"></div>
+                                    </div>
+                                    <!-- TableGPT's entry point, reverted to the teaser style: an "OR"
+                                         divider under the launch card above, then the DETAILED teaser
+                                         (title + subtitle + a composer-look box, matching the design
+                                         this is reverting to exactly) — none of it is itself
+                                         functional, clicking anywhere on the card opens the real
+                                         bubble (the same #chatPanel/__goiaChatBridge DataGPT's own
+                                         standalone chat already uses, with its own "tablebuilder"
+                                         thread context — see openTableGptBubble in taskpane.js).
+                                         Lives INSIDE .dt-wizard-card/#dtFormulaModePanel (the white
+                                         area), not after it, so it never reads as sitting outside the
+                                         Data Wizard card the way a sibling of this would. The OUTER
+                                         div keeps the id openTableGptBubble/closeTableGptBubble
+                                         already show/hide as a pair; the INNER card (title+sub+box)
+                                         is the actual click target. -->
+                                    <div id="dtTableGptFab">
+                                        <div class="dt-wizard-divider"><span>OR</span></div>
+                                        <div class="dt-tablegpt-teaser" id="dtTableGptTeaserBtn" role="button" tabindex="0" title="Ask TableGPT">
+                                            <div class="dt-tablegpt-teaser-title"><span aria-hidden="true">✦</span> TableGPT</div>
+                                            <div class="dt-tablegpt-teaser-sub">Tell the AI what you'd like to add, edit, or refresh.</div>
+                                            <div class="dt-composer-box dt-composer-teaser">
+                                                <div class="dt-composer-row">
+                                                    <span class="dt-composer-input dt-composer-teaser-input">e.g. Add Reliance EBITDA for FY24</span>
+                                                    <span class="dt-composer-send" aria-hidden="true">➤</span>
                                                 </div>
-                                                <!-- #chatThreadNewBtn ("New chat") AND #chatThreadBtn
-                                                     (history) are both reparented here ONCE, at setup,
-                                                     and stay here for the life of this page — see
-                                                     taskpane.js, near dockChatPanel's own declaration. -->
-                                                <span class="dt-composer-toolbar-slot" id="dtComposerToolbarSlot"></span>
                                             </div>
                                         </div>
-                                        <div class="fb-status" id="dtStatus" style="display:none;"></div>
                                     </div>
-                                </div>
-
-                                <!-- Excel Table Outline entry — its own separate container now (was
-                                     sharing #dtWizardAiCard's card with TableGPT above, split apart
-                                     by request). Click anywhere on the row (except "See how") navigates
-                                     to #dtWizardSkeletonPage (see dtExcelOutlineCardEl's own click
-                                     handler in taskpane.js); "See how" instead opens the explainer
-                                     modal (#dtExcelOutlineModalBackdrop — lives as a sibling of the
-                                     wizard pages near the end of #dtDownloadBody now, not nested in
-                                     here — see its own comment for why), with stopPropagation so it
-                                     doesn't also navigate. -->
-                                <div class="dt-wizard-card" id="dtWizardExcelCard">
-                                    <div id="dtExcelOutlineCard">
-                                        <span class="dt-excel-icon" aria-hidden="true">
-                                            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"></rect><path d="M8 3v18M3 9h18M3 15h18"></path></svg>
-                                        </span>
-                                        <span class="dt-excel-text">
-                                            <span class="dt-excel-head-row">
-                                                <span class="dt-excel-title">Lay your table out in Excel</span>
-                                                <!-- No longer a visible icon — the WHOLE row is clickable
-                                                     now (see dtExcelOutlineCardEl's own click handler in
-                                                     taskpane.js), so a separate "i" button is redundant.
-                                                     Kept in the DOM, invisible+non-interactive (see
-                                                     .dt-query-hint's own CSS), rather than removed outright:
-                                                     this exact element is still part of the big init guard
-                                                     further up in taskpane.js — deleting it would silently
-                                                     break that. -->
-                                                <button type="button" class="dt-query-hint" id="dtQueryHint" aria-hidden="true" tabindex="-1"></button>
-                                            </span>
-                                            <span class="dt-excel-desc">Jot down companies, metrics and periods in the sheet, then select them.</span>
-                                        </span>
-                                        <span class="dt-excel-chevron" id="dtExcelSeeHow">See how <span class="dt-excel-chevron-arrow" aria-hidden="true">&rarr;</span></span>
+                                    <div class="dt-v4-panel-toprow">
+                                        <button type="button" class="dt-v4-entity-pill" id="dtV4EntityPillBtn">
+                                            <span class="dt-v4-entity-mark" aria-hidden="true">▦</span>
+                                            <span class="dt-v4-entity-pill-name" id="dtV4EntityPillName">Company Financials</span>
+                                            <span class="dt-v4-entity-pill-chev" aria-hidden="true">›</span>
+                                        </button>
+                                        <!-- Moved up here from the action row below the table (by request) —
+                                             top-right, sharing this row with the entity-type pill at top-left.
+                                             Still the exact same button/id/handler, just relocated. -->
+                                        <button type="button" class="dt-v4-btn-ghost dt-v4-toprow-clearbtn" id="dtV4GridClearBtn" title="Clear the current companies, metrics, and period and start a new table">Clear table</button>
                                     </div>
-                                </div>
-
-                                <div class="dt-wizard-group-label-row dt-wizard-group-label-row-spaced">
-                                    <div class="dt-wizard-group-label">Build your formula</div>
-                                </div>
-                                <div class="dt-wizard-card" id="dtWizardFormulaCard">
-                                    <!-- The REAL Formula Picker form lives HERE by request, not a
-                                         static label row — its own progressive disclosure already
-                                         shows just the metric field until something's picked, which
-                                         IS the "teaser" shape naturally. Focusing the metric field
-                                         reparents this WHOLE #dtFormulaModePanel node into
-                                         #dtWizardFormulaPickerCard (on #dtWizardFormulaPickerPage)
-                                         and shows that page — see the metric input's own "focus"
-                                         listener in taskpane.js. Its own Back button moves it right
-                                         back here, state untouched. -->
-                                    <!-- Formula: company/metric/period -> a hand-typeable
-                                         =GIA.GET(company, metric, period) formula inserted into the selected
-                                         cell. GET() resolves metric->table/column and the period's literal
-                                         stored value itself (see functions.js) — this panel only ever
-                                         constructs and writes the formula text, same as the old standalone
-                                         Functions view it replaces. -->
-                                    <div id="dtFormulaModePanel" class="fb-body">
-                                        <div class="fb-panel-title-row">
-                                            <span class="fb-panel-title-icon" aria-hidden="true">f</span>
-                                            <span class="fb-panel-title">Formula Picker</span>
+                                        <!-- The tabulate sandbox — used by Company Financials and EVERY
+                                             entity-registry.json entry whose formula_picker_v4.enabled is
+                                             true (so all but F&O today). Shown INSTEAD of
+                                             #dtFormulaLegacyFields below; toggled by
+                                             dtFnV4ApplyTierVisibility. This is now the ONE builder surface —
+                                             the dropdown checklist (axis cards, chip row, config/preview
+                                             sections, and their own view-switch toggle) that used to sit
+                                             alongside it has been removed. -->
+                                        <div id="dtV4Panel" style="display:none;">
+                                            <!-- The filter panel's own period-add/NL-parse error messages
+                                                 still write here (see dtFnV4AddFilterCondPeriod/
+                                                 dtFnV4HandleAddCondNlSubmit in taskpane.js) — independent of
+                                                 the sandbox below, which has its own dtV4GridStatusEl. -->
+                                            <div class="fb-status" id="dtV4StatusEl" style="display:none;"></div>
+                                            <!-- Table-creation sandbox. #dtV4SimTable's own innerHTML is
+                                                 fully rebuilt on every dtFnV4RenderCellGridMode() call.
+                                                 Excel is a flat grid, so at most two axes can be
+                                                 multi-valued at once (see dtFnV4State.gridFixedAxis) —
+                                                 exactly one of Companies/Metrics/Period is always the
+                                                 single fixed pill below, the other two are typed into the
+                                                 grid's rows/columns. -->
+                                            <div id="dtV4GridModeBody" style="display:none;">
+                                                <!-- WHICH axis is the single/fixed one, as three explicit
+                                                     tabs — its OWN row, right-aligned, above everything
+                                                     else (by request). An arrow used to do this job and
+                                                     gave no clue what clicking it would do; a selected tab
+                                                     names the current shape outright. Hovering any tab
+                                                     shows a worked example of the table that choice
+                                                     produces (#dtV4AxisTabPreview) for as long as the
+                                                     pointer stays on it — see dtFnV4RenderAxisTabs. Hidden
+                                                     entirely for an entity whose entities axis is "coupled"
+                                                     (Sector): it then has only TWO axes, metrics and
+                                                     periods, so both are grid axes and there is no third
+                                                     one left to fix — see dtFnV4GridEntitiesCoupled. -->
+                                                <div class="dt-v4-axistabsrow" id="dtV4GridAxisTabsRow">
+                                                    <div class="dt-v4-axistabwrap">
+                                                        <div class="dt-v4-axistabs" id="dtV4GridAxisTabs" role="tablist"></div>
+                                                        <div class="dt-v4-axistab-preview" id="dtV4AxisTabPreview" style="display:none;"></div>
+                                                    </div>
+                                                </div>
+                                                <!-- Shown only when the fixed pill just below (see its own
+                                                     comment) is Period AND no metric has been typed into the
+                                                     grid yet — Period's own candidate list depends on which
+                                                     metric(s) are picked (dtFnV4GetAxisCandidates' "periods"
+                                                     branch scopes by the grid's own metrics), so with none yet
+                                                     there is nothing real to offer. Sits right above that pill,
+                                                     so it reads as a note about why IT is locked rather than an
+                                                     error under something already shown. See
+                                                     dtFnV4RenderGridFixedLockHint in taskpane.js. -->
+                                                <div class="dt-v4-grid-fixlock" id="dtV4GridFixLockHint" style="display:none;">
+                                                    <span>Add a metric to choose a period</span>
+                                                </div>
+                                                <!-- Range setter (left) + the fixed axis's own VALUE picker
+                                                     (right), sharing one row directly above the table — by
+                                                     request, so the table's own top-right corner always has
+                                                     a dropdown sitting just above it. The Range side always
+                                                     shows; the pill side is shown only when the fixed axis is
+                                                     Companies or Metrics — with Period fixed, the period is
+                                                     picked per metric from the chip under each metric header
+                                                     instead (one shared period by default, see
+                                                     dtFnV4GridPeriodForMetric), so a second picker for the
+                                                     same thing would be two ways to do one job. Toggled in
+                                                     dtFnV4RenderCellGridMode. -->
+                                                <div class="dt-v4-grid-pillrow" id="dtV4GridPillRow">
+                                                    <span class="dt-v4-grid-insertat">
+                                                        <span>Range</span>
+                                                        <input type="text" class="dt-v4-rangeinline-input" id="dtV4GridStartCellInput" placeholder="B2" title="Starting cell">
+                                                        <span class="dt-v4-rangesep">:</span>
+                                                        <span class="dt-v4-rangeinline" id="dtV4GridEndCellDisplay" title="End cell (computed)"></span>
+                                                    </span>
+                                                    <div class="dt-v4-grid-periodwrap" id="dtV4GridFixedPillWrap">
+                                                        <button type="button" class="dt-v4-grid-periodpill" id="dtV4GridFixedPill">
+                                                            <span id="dtV4GridFixedPillText">Period</span>
+                                                            <span class="dt-v4-grid-periodpill-chev" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg></span>
+                                                        </button>
+                                                        <div class="dt-v4-grid-periodpop" id="dtV4GridFixedPop" style="display:none;"></div>
+                                                    </div>
+                                                </div>
+                                                <!-- One metric's own period list, opened from the chip under
+                                                     that metric's header/row label. position:fixed for the
+                                                     same reason .dt-v4-acpop is — #dtV4GridWrap scrolls, and
+                                                     an absolutely-positioned popover inside it gets clipped.
+                                                     See dtFnV4OpenMetricPeriodPop. -->
+                                                <div class="dt-v4-acpop dt-v4-mperiodpop" id="dtV4MetricPeriodPop" style="display:none;"></div>
+                                                <!-- The table itself — no more flanking cycle arrows (by
+                                                     request, now that the axis tabs above cover switching). -->
+                                                <div class="dt-v4-gridwrap" id="dtV4GridWrap">
+                                                    <table class="dt-v4-simtable" id="dtV4SimTable"></table>
+                                                    <div class="dt-v4-acpop" id="dtV4GridAcPop" style="display:none;"></div>
+                                                </div>
+                                                <!-- Every company a filter matched, ticked or un-ticked, over
+                                                     the first N that were written straight into the grid's own
+                                                     rows. A filter can match hundreds; putting all of them in
+                                                     the grid would be unusable (it re-renders every cell on
+                                                     each keystroke), and showing only the first N with no way
+                                                     to see or change the rest would hide the result. Ticks
+                                                     here are the source of truth for the rows — see
+                                                     dtFnV4RenderMatchPop in taskpane.js. -->
+                                                <div class="dt-v4-matchpop-backdrop" id="dtV4MatchPopBackdrop" style="display:none;">
+                                                    <div class="dt-v4-matchpop" id="dtV4MatchPop" role="dialog" aria-modal="true" aria-labelledby="dtV4MatchPopTitle">
+                                                        <div class="dt-v4-matchpop-head">
+                                                            <span id="dtV4MatchPopTitle">Matching companies</span>
+                                                            <button type="button" class="dt-v4-matchpop-x" id="dtV4MatchPopCloseBtn" aria-label="Close">&times;</button>
+                                                        </div>
+                                                        <!-- Company-only (see dtFnV4RenderMatchPop) — index membership has no
+                                                             registry equivalent, same gate dtFnV4GridFilterRowHtml uses. Once
+                                                             companies are already matched, this is the ONLY way to change the
+                                                             index: the standalone index-filter pop-up is reached from the
+                                                             companies dropdown only while nothing has been matched yet. -->
+                                                        <div class="dt-v4-matchpop-indexrow" id="dtV4MatchPopIndexRow"></div>
+                                                        <input type="text" class="dt-v4-matchpop-search" id="dtV4MatchPopSearch" placeholder="Filter this list…" autocomplete="off">
+                                                        <div class="dt-v4-matchpop-tools" id="dtV4MatchPopTools"></div>
+                                                        <ul class="dt-v4-matchpop-list" id="dtV4MatchPopList"></ul>
+                                                        <div class="dt-v4-matchpop-foot">
+                                                            <button type="button" class="dt-v4-btn-primary" id="dtV4MatchPopDoneBtn">Use these rows</button>
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                                <div class="fb-status" id="dtV4GridStatusEl" style="display:none;"></div>
+                                                <!-- "Copy formula list" moved here from the now-removed checklist
+                                                     builder — cheap to keep, since the sandbox already builds the
+                                                     same grid Insert writes (see dtV4CopyListBtnEl in taskpane.js).
+                                                     "Clear table" moved OUT of this row — now top-right, next to
+                                                     the entity pill (see .dt-v4-panel-toprow above). -->
+                                                <div class="dt-v4-actionrow">
+                                                    <button type="button" class="dt-v4-btn-ghost" id="dtV4CopyListBtn">Copy formula list</button>
+                                                    <button type="button" class="dt-v4-btn-primary" id="dtV4GridInsertBtn">Insert table</button>
+                                                </div>
+                                            </div>
                                         </div>
+                                        <!-- Everything below is the PRE-v4 flow — shown only for an
+                                             entity type whose own formula_picker_v4.enabled is false.
+                                             F&O was the last one on this flow; now every entity type
+                                             declares enabled: true — see dtFnV4ApplyTierVisibility. -->
+                                        <div id="dtFormulaLegacyFields">
                                         <!-- The one-line description ("Build your table using company,
                                              metric, period and a formula.") was removed by request —
                                              the name "Formula Picker" (shown right above, and again on
@@ -1180,24 +1260,24 @@
                                              choice is even needed. See dtFnOnMetricChange in taskpane.js. -->
                                         <div class="fb-field">
                                             <label class="fb-label">Line Item</label>
-                                            <!-- A search box + custom list, not a native <select> — a plain
-                                                 <select>'s native popup tries to center the CURRENTLY
-                                                 SELECTED option under the control, and with ~700 metrics in
-                                                 one flat alphabetical list that routinely put most of the
-                                                 popup ABOVE this field, overlapping it, inside this short
-                                                 task-pane viewport (confirmed live). A first pass replaced
-                                                 it with a plain non-typeable button, which dropped the
-                                                 native select's own type-ahead-to-jump behavior with
-                                                 nothing standing in for it (confirmed live — reported as
-                                                 "typing into the metric dropdown isn't working"); this is
-                                                 .fn-suggest-list's own pattern instead (already used for
-                                                 company search below) — a real text input that filters the
-                                                 ~700 metrics AS you type, same as that company box already
-                                                 does against a live search API, just filtered locally here
-                                                 since the whole list is already in hand. -->
+                                            <!-- A button-like field that OPENS A POPUP (dtFnOpenMetricModal in
+                                                 taskpane.js) rather than an inline dropdown — with ~700 Company
+                                                 metrics plus every non-Company entity type's own items, a flat
+                                                 or single-level-grouped list got crowded; the popup instead
+                                                 picks the entity type via a plain dropdown (defaulting to
+                                                 "Company"), then lists that one entity type's own items below a
+                                                 search box (see #fnMetricModalBackdrop below). Clicking/
+                                                 focusing this input blurs it immediately and opens the popup —
+                                                 all actual typing happens in the popup's own search box instead. -->
                                             <div class="fn-field-wrap">
-                                                <input type="text" class="fb-input" id="fnMetricInput" placeholder="Search line item, or click to browse…" autocomplete="off">
-                                                <ul class="fn-suggest-list fn-metric-list" id="fnMetricList" style="display:none;"></ul>
+                                                <input type="text" class="fb-input" id="fnMetricInput" placeholder="Click to choose a line item…" autocomplete="off" readonly>
+                                                <!-- Shown only once a metric is actually PICKED (dtFnSelectedMetric
+                                                     non-empty) — never while just typing to search, since the
+                                                     input already reverts unconfirmed typed text back to the real
+                                                     selection on blur (see the outside-click handler in
+                                                     taskpane.js), so "clear" only ever needs to mean "clear my
+                                                     actual pick." Works whether the popup is open or closed. -->
+                                                <button type="button" class="fn-clear-btn" id="fnMetricClearBtn" style="display:none;" aria-label="Clear line item" title="Clear">✕</button>
                                             </div>
                                         </div>
                                         <div class="fb-field" id="fnEntityField" style="display:none;">
@@ -1278,6 +1358,51 @@
                                                 </div>
                                             </div>
                                         </div>
+                                        <!-- For a "column"-type non-Company entity (PMS today — see
+                                             entity-registry.json's metric_type) the picked Line Item is a
+                                             GENERIC metric concept, same as Company's own metrics — it still
+                                             needs a specific instance (WHICH PMS provider) picked separately,
+                                             same role #fnCompanyInput plays for Company. Label text is set to
+                                             the entity type ("PMS") by dtFnOnMetricChange. Plain search-only,
+                                             no click-a-cell capture like the Company field has — out of scope
+                                             for this first pass (see dtFnSelectedEntry.kind in taskpane.js). -->
+                                        <div class="fb-field" id="fnEntityNameField" style="display:none;">
+                                            <label class="fb-label" id="fnEntityNameLabel">Entity</label>
+                                            <div class="fn-field-wrap">
+                                                <input type="text" class="fb-input" id="fnEntityNameInput" placeholder="Search..." autocomplete="off">
+                                                <ul class="fn-suggest-list" id="fnEntityNameList" style="display:none;"></ul>
+                                            </div>
+                                        </div>
+                                        <!-- For a "dynamic"-type entity (Operational today) the Line Item
+                                             pick is the ENTITY itself (e.g. "Operational: Reliance Industries
+                                             Ltd.") — there's no cross-entity metrics catalog to fold into that
+                                             same searchable list, since a company's own metric names only
+                                             exist once its own JSON is fetched and parsed. So the metric is
+                                             picked here, in its OWN searchable field, scoped to whichever
+                                             company the Line Item field already named — keeps the big Line
+                                             Item list itself searchable by company name only, instead of
+                                             mixing in however many metrics each company's JSON happens to
+                                             carry. Same suggestion-list pattern as #fnEntityNameField just
+                                             above. See dtFnSelectedEntry.kind === "dynamic-entity" in
+                                             taskpane.js. -->
+                                        <div class="fb-field" id="fnDynamicMetricField" style="display:none;">
+                                            <label class="fb-label" id="fnDynamicMetricLabel">Metric</label>
+                                            <div class="fn-field-wrap">
+                                                <input type="text" class="fb-input" id="fnDynamicMetricInput" placeholder="Loading metrics…" autocomplete="off">
+                                                <ul class="fn-suggest-list" id="fnDynamicMetricList" style="display:none;"></ul>
+                                            </div>
+                                        </div>
+                                        <!-- Shown INSTEAD of #fnPeriodField for any non-Company entity
+                                             (Sector, PMS, ...) — a real, live period list, never a fiscal
+                                             year/quarter pair, since the real text format (daily/monthly/
+                                             quarterly/yearly) varies by entity/metric and is never known
+                                             ahead of time. For Sector this is scoped by the resolved metric
+                                             (list_periods_for_metric); for PMS by the resolved entity
+                                             (list_periods_for_entity) — see dtFnOnMetricChange in taskpane.js. -->
+                                        <div class="fb-field" id="fnEntityPeriodField" style="display:none;">
+                                            <label class="fb-label">Period</label>
+                                            <select class="fb-input" id="fnEntityPeriodSelect"></select>
+                                        </div>
                                         <!-- Live preview of what Insert will actually write — recomputed on
                                              every Company/Metric/Period change (see dtFnUpdateFormulaPreview
                                              in taskpane.js), not just shown after the fact. readonly, not
@@ -1290,112 +1415,79 @@
                                         </div>
                                         <div class="fb-status" id="fnStatus" style="display:none;"></div>
                                         <button type="button" class="fb-submit" id="fnInsertBtn" style="display:none;">Insert formula</button>
+                                        </div>
+                                        <!-- DELIBERATELY OUTSIDE #dtFormulaLegacyFields, though it is the
+                                             legacy flow that introduced it: this one modal shell is now
+                                             SHARED with the v4 flow, and dtFnV4ApplyTierVisibility sets that
+                                             wrapper to display:none for Tier 1. A display:none ancestor hides
+                                             its whole subtree no matter what the child's own display says, so
+                                             while it lived in there the v4 modal opened completely invisibly —
+                                             handlers ran, style.display became "flex", nothing appeared and
+                                             nothing logged. Keep it a direct child of #dtFormulaModePanel: it
+                                             is position:fixed so its place in the tree costs nothing visually,
+                                             and staying inside the panel means it still travels with the node
+                                             when openFormulaPickerPage reparents it. -->
+                                        <!-- Line Item picker popup — see dtFnOpenMetricModal/dtFnRenderMetricModal
+                                             in taskpane.js. Top to bottom: the entity-type dropdown
+                                             (#fnMetricModalEntitySelect, defaults to "Company" on a fresh
+                                             open) plus the close button, a plain divider, the search box, then
+                                             that one entity type's own items as a flat (optionally
+                                             grey-sub-headed — see dtFnRenderMetricModalItems) list below it.
+                                             Closed by the X button, clicking the dark backdrop outside the
+                                             panel, or Escape. -->
+                                        <div class="fn-metric-modal-backdrop" id="fnMetricModalBackdrop" style="display:none;">
+                                            <div class="fn-metric-modal" id="fnMetricModal">
+                                                <div class="fn-metric-modal-top-row">
+                                                    <select class="fb-input" id="fnMetricModalEntitySelect"></select>
+                                                    <!-- Shown INSTEAD of the <select> above whenever this shared
+                                                         modal is in a v4 view (entity-type picker / axis
+                                                         checklist / override panel / export sub-view) — see
+                                                         dtFnV4OpenModal/dtFnV4RenderModalBody in taskpane.js. -->
+                                                    <span class="dt-v4-modal-title" id="dtV4ModalTitleEl" style="display:none;"></span>
+                                                    <button type="button" class="fn-metric-modal-close" id="fnMetricModalCloseBtn" aria-label="Close">&times;</button>
+                                                </div>
+                                                <div class="fn-metric-modal-divider"></div>
+                                                <input type="text" class="fb-input" id="fnMetricModalSearchInput" placeholder="Search metrics…" autocomplete="off">
+                                                <ul class="fn-metric-modal-items" id="fnMetricModalItems"></ul>
+                                                <!-- Shown only for v4 views (see dtFnV4RenderModalBody) — the legacy
+                                                     flow closes on picking an item, so it never needs a footer. -->
+                                                <div class="dt-v4-modal-foot" id="dtV4ModalFoot" style="display:none;">
+                                                    <button type="button" class="dt-v4-btn-primary" id="dtV4ModalDoneBtn">Done</button>
+                                                </div>
+                                            </div>
+                                        </div>
                                     </div>
+                                </div>
+
+                            <!-- #dtTextModePanel (TableGPT's own dedicated composer, kept separate
+                                 from DataGPT's by request) rests here, hidden, until
+                                 openTableGptBubble reparents it into #chatPanel itself, right after
+                                 #chatStream; closeTableGptBubble moves it right back. -->
+                            <div id="dtTextModePanelHome" style="display:none;">
+                                <div id="dtTextModePanel">
+                                    <div class="dt-composer-box">
+                                        <div class="dt-composer-row">
+                                            <input type="text" id="dtQuery" class="dt-composer-input" placeholder="e.g. Add Reliance EBITDA for FY24" autocomplete="off">
+                                            <!-- Same plain "➤" glyph #chatSend uses in DataGPT. -->
+                                            <button type="button" class="dt-composer-send" id="dtDownload" title="Send">➤</button>
+                                        </div>
+                                        <div class="dt-composer-footer">
+                                            <div class="dt-composer-selection" id="dtComposerSelection" style="display:none;">
+                                                <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"></rect><line x1="9" y1="3" x2="9" y2="21"></line><line x1="3" y1="9" x2="21" y2="9"></line></svg>
+                                                <span id="dtComposerSelectionText"></span>
+                                            </div>
+                                            <!-- #chatThreadNewBtn ("New chat") AND #chatThreadBtn
+                                                 (history) are both reparented here ONCE, at setup,
+                                                 and stay here for the life of this page — see
+                                                 taskpane.js, near openTableGptBubble's own
+                                                 declaration. -->
+                                            <span class="dt-composer-toolbar-slot" id="dtComposerToolbarSlot"></span>
+                                        </div>
+                                    </div>
+                                    <div class="fb-status" id="dtStatus" style="display:none;"></div>
                                 </div>
                             </div>
 
-                            <!-- ══ TableGPT page — no separate header of its own: the Back button
-                                 lives in the SAME row as the chat's own thread-name title, inside
-                                 #chatDockedToolbar (#chatDockedCloseBtn, relabeled "← Back" — see its
-                                 own HTML comment near #chatPanel further down), right at the top of
-                                 #dtChatDock. Below that: the chat STREAM, then the composer at the
-                                 bottom — reversed from the old docked layout per request. #dtChatDock
-                                 is where DataGPT's real #chatPanel gets reparented into (see
-                                 dockChatPanel in taskpane.js) — #chatPanel itself stays FLAT here (no
-                                 border/radius/shadow — see its own .dt-docked CSS), only the composer
-                                 box below it keeps its own floating/shadowed card look (unchanged,
-                                 see .dt-composer-box). #dtTextModePanel (the composer) is NOT static
-                                 markup here — it's reparented in from #dtWizardAiCard on the main
-                                 page whenever this page opens, appended after #dtChatDock, and moved
-                                 right back out on Back. -->
-                            <div id="dtWizardFormulaGptPage" class="dt-wizard-page" style="display:none;">
-                                <div id="dtChatDock" style="display:none;"></div>
-                            </div>
-
-                            <!-- ══ Skeleton page — back button, a static instruction line (always
-                                 shown — this is the "before a selection exists" state), then the same
-                                 detection/preview pane as before, just not shared with anything else.
-                                 The poll that detects a qualifying grid selection
-                                 (checkGridSelectionOnce in taskpane.js) runs regardless of which page
-                                 is active, so nothing about detection itself changes here. -->
-                            <div id="dtWizardSkeletonPage" class="dt-wizard-page" style="display:none;">
-                                <div class="dt-wizard-page-header">
-                                    <button type="button" class="dt-wizard-back-btn" id="dtSkeletonBackBtn">&larr; Back</button>
-                                    <!-- Same "See how" trigger as the main-page card (#dtExcelSeeHow) —
-                                         a separate id since this is a second, independent element, but
-                                         both open the SAME shared modal (openExcelOutlineModal in
-                                         taskpane.js), so a user who navigated straight here (or just
-                                         wants a refresher without leaving the page) doesn't have to
-                                         go back to the main page to see the instructions again. -->
-                                    <span class="dt-excel-chevron" id="dtSkeletonSeeHow" style="margin-left:auto;">See how <span class="dt-excel-chevron-arrow" aria-hidden="true">&rarr;</span></span>
-                                </div>
-                                <p class="dt-wizard-page-hint">Build a skeleton in your sheet — company names, metric headers and periods — then select it. It'll show up here.</p>
-                                <div id="dtSkeletonPreviewPane">
-                                    <!-- Status text for the loading/couldn't-resolve states; once
-                                         resolved into a real table shape this is hidden and the table
-                                         below takes over instead. -->
-                                    <div class="dt-skeleton-preview" id="dtSkeletonPreview" style="display:none;">
-                                        <span id="dtSkeletonPreviewText"></span>
-                                    </div>
-                                    <div class="dt-skeleton-preview-table" id="dtSkeletonPreviewTable" style="display:none;"></div>
-                                    <!-- A skeleton selected directly in the sheet needs no AI involvement
-                                         — this inserts straight from the preview above, on its own,
-                                         without opening TableGPT's chat at all (see
-                                         insertSkeletonFormulaGrid in taskpane.js). Shown/hidden by
-                                         setInsertReady. Relabeled "Create Table" (was "Insert Formula")
-                                         to match this page's own framing. -->
-                                    <button type="button" class="fb-submit" id="dtSkeletonInsertBtn" style="display:none;">Create Table</button>
-                                    <div class="fb-status" id="dtSkeletonInsertStatus" style="display:none;"></div>
-                                </div>
-                            </div>
-
-                            <!-- ══ Formula Picker page — back button, then an empty card that
-                                 #dtFormulaModePanel gets reparented into from #dtWizardFormulaCard on
-                                 the main page (see the metric input's "focus" listener in
-                                 taskpane.js), always fully expanded there (no more compacting a
-                                 teaser/excel row for its sake — nothing shares this page with it). -->
-                            <div id="dtWizardFormulaPickerPage" class="dt-wizard-page" style="display:none;">
-                                <!-- Back + name live INSIDE the card itself now (first child, same
-                                     16px inset as #dtFormulaModePanel's own .fb-body below it once
-                                     reparented in), not a separate header strip above it. No icon
-                                     here, by request (it stays on the main-page teaser's own
-                                     .fb-panel-title-row, which is hidden once #dtFormulaModePanel is
-                                     reparented into this same card — see that selector's own CSS). -->
-                                <div class="dt-wizard-card" id="dtWizardFormulaPickerCard">
-                                    <div class="dt-wizard-page-header">
-                                        <button type="button" class="dt-wizard-back-btn" id="dtFormulaPickerBackBtn">&larr; Back</button>
-                                        <span class="dt-wizard-page-title">Formula Picker</span>
-                                    </div>
-                                </div>
-                            </div>
-
-                            <!-- Click/tap modal — its own independent lazy <video> (see
-                                 openExcelOutlineModal in taskpane.js). A sibling of all four wizard
-                                 pages (not nested inside any one of them, e.g. #dtWizardMainPage's
-                                 own #dtWizardExcelCard, where it used to live) — showWizardPage only
-                                 ever toggles display on the four #dtWizard*Page elements themselves,
-                                 so anything nested INSIDE one of them is display:none, and therefore
-                                 invisible regardless of its own style, whenever that page isn't the
-                                 active one. Reported live: opened fine from the main page's "See how"
-                                 (#dtExcelSeeHow, still inside #dtWizardMainPage) but did nothing
-                                 visible from the Skeleton page's own copy (#dtSkeletonSeeHow) for
-                                 exactly that reason. Living here instead, it now stays reachable (and
-                                 visible — it's position:fixed;inset:0 regardless of where in the DOM
-                                 it sits) no matter which wizard page is currently showing. -->
-                            <div class="dt-excel-modal-backdrop" id="dtExcelOutlineModalBackdrop" style="display:none;">
-                                <div class="dt-excel-modal" role="dialog" aria-modal="true" aria-labelledby="dtExcelModalTitle">
-                                    <div class="dt-excel-modal-head">
-                                        <span id="dtExcelModalTitle">Build from table outline</span>
-                                        <button type="button" class="dt-excel-modal-close" id="dtExcelOutlineModalClose" aria-label="Close">&times;</button>
-                                    </div>
-                                    <video id="dtExcelOutlineModalVideo" muted loop playsinline preload="none"></video>
-                                    <ul class="dt-excel-modal-steps">
-                                        <li><strong>Create a skeleton</strong> — company names, metric headers and periods in plain cells.</li>
-                                        <li><strong>Select</strong> the full range you just built.</li>
-                                        <li><strong>Click Download</strong> (the composer's send button) to fill it in.</li>
-                                    </ul>
-                                </div>
-                            </div>
                         </div>
                     </div>
                 </div>
@@ -1621,13 +1713,6 @@
                     .fb-box-overflow-visible { overflow: visible; }
                     .fb-header-self-rounded { border-radius: 10.5px 10.5px 0 0; }
                     .fb-body { padding: 16px; display: flex; flex-direction: column; gap: 14px; }
-                    /* Formula Picker's own heading — negative top margin on the row it sits in (via
-                       .fb-body's own `gap`) isn't needed since this is just the panel's first flex
-                       child like any other .fb-field. */
-                    .fb-panel-title-row { display: flex; align-items: center; gap: 6px; }
-                    /* Italic serif "f" glyph-as-icon — math-notation f(x), not a drawn icon. */
-                    .fb-panel-title-icon { font-family: Georgia, "Times New Roman", serif; font-style: italic; font-weight: 700; font-size: 13px; color: #173760; line-height: 1; }
-                    .fb-panel-title { font-size: 12px; font-weight: 700; color: #173760; }
                     .fb-panel-desc { font-size: 10px; color: #6b7686; margin: -2px 0 2px; }
                     .fb-field { display: flex; flex-direction: column; gap: 6px; }
                     .fb-label { font-size: 10.5px; font-weight: 700; color: #173760; }
@@ -1638,6 +1723,10 @@
                         box-sizing: border-box; width: 100%;
                     }
                     .fb-input:focus, .fb-textarea:focus { border-color: #2f6fd0; }
+                    /* #fnDynamicMetricInput while that company's own JSON is still loading (see
+                       dtFnOnMetricChange's "dynamic-entity" branch) — the only text input in this
+                       panel that's ever actually disabled, so no existing rule covers it. */
+                    .fb-input:disabled { background: #f5f7fa; color: #9aa5b1; cursor: default; }
                     .fb-textarea { resize: vertical; min-height: 90px; line-height: 1.5; }
                     .fb-footer { padding: 14px 16px; border-top: 1px solid #eee; }
                     .fb-submit {
@@ -1718,10 +1807,872 @@
                     .fn-suggest-item:hover { background: #f0f5ff; }
                     .fn-suggest-item.active { background: #eef3fb; font-weight: 700; }
                     .fn-suggest-empty { padding: 7px 10px; font-size: 11px; color: #9aa5b1; cursor: default; }
-                    /* 708 metrics is a lot to scroll a flat (unfiltered) list for — a taller
-                       viewport than the company list's 180px (which only ever shows a handful of
-                       search matches) earns its keep here specifically. */
-                    .fn-metric-list { max-height: 260px; }
+                    /* Line Item picker popup (see dtFnOpenMetricModal/dtFnRenderMetricModal in
+                       taskpane.js) — a centered-overlay popup, bigger/taller for a scrollable list
+                       of items. */
+                    .fn-metric-modal-backdrop {
+                        position: fixed; inset: 0; z-index: 1400; display: flex; align-items: center; justify-content: center;
+                        background: rgba(15,23,35,0.55); padding: 20px; box-sizing: border-box;
+                    }
+                    .fn-metric-modal {
+                        background: #fff; border-radius: 12px; max-width: 480px; width: 100%;
+                        height: 760px; max-height: 92vh;
+                        box-shadow: 0 12px 36px rgba(0,0,0,0.22); padding: 16px; box-sizing: border-box;
+                        display: flex; flex-direction: column; gap: 10px;
+                    }
+                    /* Entity-type dropdown (#fnMetricModalEntitySelect, defaults to "Company" —
+                       see dtFnOpenMetricModal) styled as its own rounded pill, clearly SEPARATE
+                       from the close button next to it (a standalone grey circle) rather than two
+                       same-size controls sitting flush together — easy to mistake for one control
+                       otherwise. No title row above it. */
+                    .fn-metric-modal-top-row { display: flex; align-items: center; gap: 8px; }
+                    .fn-metric-modal-top-row select.fb-input {
+                        flex: 1; min-width: 0; padding: 7px 10px; border-radius: 9px;
+                        font-size: 11.5px; font-weight: 700; color: #173760;
+                    }
+                    .fn-metric-modal-close {
+                        flex-shrink: 0; width: 26px; height: 26px; display: flex; align-items: center; justify-content: center;
+                        background: #f0f1f3; border: none; border-radius: 50%; box-shadow: none; margin: 0; padding: 0;
+                        font-size: 13px; line-height: 1; color: #6b7686; cursor: pointer;
+                    }
+                    .fn-metric-modal-close:hover { background: #e3e5e9; color: #173760; }
+                    /* Plain visual break between the entity-type dropdown and the search+list area
+                       below it — not a field, nothing to click. */
+                    .fn-metric-modal-divider { height: 1px; background: #eef1f5; flex-shrink: 0; }
+                    /* Magnifying-glass icon, CSS-only (an inline SVG data URI, no icon font/library
+                       — consistent with this panel's existing "no icon dependencies" convention) —
+                       left padding on the input itself makes room so typed text never sits under it. */
+                    #fnMetricModalSearchInput {
+                        padding-left: 30px;
+                        background-repeat: no-repeat; background-position: 10px center; background-size: 14px 14px;
+                        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238891a0' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cline x1='21' y1='21' x2='16.65' y2='16.65'/%3E%3C/svg%3E");
+                    }
+                    /* min-height:0 (NOT a px value) is what lets this list actually scroll INSIDE
+                       the fixed-height modal instead of pushing past its own edges — a flex child
+                       needs that to shrink below its content's natural size at all. */
+                    .fn-metric-modal-items { list-style: none; margin: 0; padding: 0 4px; overflow-y: auto; flex: 1; min-height: 0; }
+                    /* Reads larger/more spaced than the same .fn-suggest-item class elsewhere (the
+                       compact Company/Entity-Name/Dynamic-Metric search lists) — scoped to this one
+                       list only, so those stay exactly as compact as they already were. Hairline
+                       dividers instead of a hover-only boundary — with Sector alone at ~869 rows, a
+                       dense, clearly-separated list reads better than relying on hover state to show
+                       row boundaries (see dtFnRenderMetricModalItems's own 2-line item rendering). */
+                    .fn-metric-modal-items .fn-suggest-item {
+                        padding: 11px 10px; font-size: 12.5px;
+                        display: flex; flex-direction: column; gap: 2px;
+                        border-bottom: 1px solid #f0f2f5;
+                    }
+                    .fn-metric-modal-items .fn-suggest-item:last-child { border-bottom: none; }
+                    /* An item whose own "display" text carries a "|"-delimited qualifier (Sector's
+                       own metric_name + category, e.g. "AUM Debt | PMS" or "... | AIF | Category I")
+                       splits it onto its own smaller, muted second line instead of letting the whole
+                       pipe-separated string wrap as one run — purely a render-time split on
+                       whatever's in `display`, no entity-specific data needed (see
+                       dtFnRenderMetricModalItems). An item with no "|" at all just never gets this
+                       second span. */
+                    .fn-metric-modal-item-name { font-weight: 400; color: #1f2937; }
+                    .fn-metric-modal-item-qualifier { font-size: 10px; font-weight: 700; letter-spacing: 0.03em; text-transform: uppercase; color: #9aa5b1; }
+                    /* One-time, LLM-generated metric description (see getMetricDescriptions /
+                       tools/generate-metric-descriptions.py) — plain sentence case, unlike the
+                       qualifier's uppercase tag styling above, since this is prose, not a label.
+                       Smaller than the item name so it reads as secondary/reference text, never
+                       competing with it. Omitted entirely for an item with no description (see
+                       dtFnRenderMetricModalItems) rather than reserving empty space for it. */
+                    .fn-metric-modal-item-desc { font-size: 10px; font-weight: 400; line-height: 1.35; color: #9aa5b1; }
+
+                    /* ══ v4 Tier-1 multi-axis flow (dtV4* in taskpane.js) ══ — built from
+                       DESIGN_SYSTEM.md's own tokens (navy #173760, accent-blue #2f6fd0, danger
+                       #b80000, Arial, 8px/10-12px radii), not the UX prototype's own styling. */
+                    .dt-v4-modal-title { font-size: 13.5px; font-weight: 800; color: #1c3e66; flex: 1; }
+                    /* Entity-type pill row, ABOVE the "Formula Picker" title — the view-switch
+                       toggle that used to share this row went with the checklist it switched to. */
+                    /* flex-wrap, now that this row holds two pickers (the entity-type pill AND
+                       the fixed-axis pill+arrows) rather than one — on a narrow task pane (the
+                       pop-up dialog has room to spare, but the pane itself can be ~320px) the
+                       second one wraps to its own line instead of overflowing or clipping. */
+                    .dt-v4-panel-toprow { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+
+                    /* ── Table Builder pop-out ───────────────────────────────────────────── */
+                    /* Pane-only launch card (shown by dtFnV4ApplyTierVisibility, never in the
+                       dialog — see the data-mode rules below). */
+                    .dt-v4-launchcard { display: flex; flex-direction: column; gap: 8px; padding: 14px 12px; }
+                    .dt-v4-launchcard-title { font-size: 14px; font-weight: 700; color: #0b2545; }
+                    .dt-v4-launchcard-sub { font-size: 11.5px; line-height: 1.45; color: #5a6b80; }
+                    .dt-v4-launchcard-btn {
+                        display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+                        padding: 10px 14px; border: 0; border-radius: 7px; cursor: pointer;
+                        background: #0b2545; color: #fff; font-size: 12.5px; font-weight: 650;
+                    }
+                    .dt-v4-launchcard-btn:hover { background: #123a6b; }
+                    .dt-v4-launchcard-btn-icon { font-size: 14px; line-height: 1; }
+
+                    /* In the DIALOG: the launch card must never appear (it would offer to open a
+                       dialog from inside a dialog, which Office refuses outright). */
+                    body[data-mode="tablebuilder"] #dtV4LaunchCard { display: none !important; }
+                    /* TableGPT stays a task-pane feature by design — the pop-up is the self-serve
+                       builder only — so its docked entry point is suppressed here. */
+                    body[data-mode="tablebuilder"] #dtTableGptFab { display: none !important; }
+                    /* Section F: a pop-up sized at 80% of screen is ~2000px on a 2560px monitor,
+                       which would stretch the filter condition rows and axis cards absurdly wide.
+                       Centre the panel in a readable column and let only the grid preview's own
+                       table use whatever is left. */
+                    body[data-mode="tablebuilder"] #dtFormulaModePanel {
+                        /* box-sizing is NOT border-box by default on this page — there is no
+                           universal `* { box-sizing }` reset here, only per-element ones (see
+                           .dropdown-toggle). This panel already carries `padding: 12px 16px`, so
+                           `width: 100%` under the content-box model makes it 32px WIDER than its
+                           parent, and .fb-box's `overflow: hidden` then clips that overhang
+                           instead of scrolling it — the right-hand edge of every row inside
+                           (the view toggle, the ✕ buttons, the action row) disappears off the
+                           side of the window. Pinned explicitly rather than relying on a reset
+                           that does not exist. */
+                        box-sizing: border-box;
+                        max-width: 900px; margin: 0 auto; width: 100%;
+                    }
+
+                    /* Compact toggle switch + its own status label, side by side now (label first,
+                       switch after — was stacked label-under-switch). The pair sits inside its OWN
+                       bounded card (border+background+padding) so it reads as one even,
+                       self-contained control rather than two floating elements — nudged left of
+                       this row's true right edge (see its own margin) rather than flush against
+                       it, since sitting right at the edge read as floating awkwardly directly
+                       above the tinted config box's own corner. */
+                    /* The dropdown/tabulate view-switch toggle, "Configure"'s own toprow, the
+                       collapsed chip row and its "✎ Edit" chip all lived here — removed along
+                       with the config section/chip box they belonged to; the tabulate sandbox is
+                       the only surface now. */
+                    /* Data-source pill — a standalone control, sitting directly above the
+                       sandbox — so width:fit-content is needed here (not just flex-shrink:0) to
+                       keep it sized to its own content as a block-level flex container rather
+                       than stretching to the panel's full width the way a plain block element
+                       would. */
+                    .dt-v4-entity-pill {
+                        display: flex; align-items: center; gap: 7px; flex-shrink: 0; width: fit-content;
+                        background: #fff; border: 1px solid #e5eaf1; border-radius: 9px;
+                        padding: 6px 10px 6px 6px; cursor: pointer; font-family: inherit;
+                        margin-bottom: 9px;
+                    }
+                    .dt-v4-entity-pill:hover { border-color: #9aafd0; }
+                    .dt-v4-entity-mark {
+                        width: 21px; height: 21px; border-radius: 6px; background: #edf2fa; color: #1d4775;
+                        display: flex; align-items: center; justify-content: center; font-size: 11px; flex-shrink: 0;
+                    }
+                    .dt-v4-entity-pill-name { font-size: 11.5px; font-weight: 700; color: #233c5b; white-space: nowrap; }
+                    .dt-v4-entity-pill-chev { font-size: 11px; color: #8b97a7; }
+                    /* The live summary pill, the per-axis cards and the checklist's own preview
+                       caption all lived here — removed along with the config/preview sections.
+                       .dt-v4-rangeinline-input/.dt-v4-rangesep/.dt-v4-rangeinline below are the
+                       ONE piece of this the sandbox's own "Range" row still uses. */
+                    /* The editable start-cell input + the computed (read-only) end-cell badge,
+                       inline with the "Preview" caption text above the grid — text-transform/
+                       letter-spacing reset back to normal since those are numbers/cell refs, not
+                       more caption text, and would otherwise inherit the all-caps/spaced style.
+                       Styled to look like what they actually are: the input (the one REAL,
+                       editable field) gets a visible border + dark text so it reads as live, not
+                       disabled; the badge (purely computed, never typeable) gets a flat grey
+                       fill, the opposite treatment — these two were identically styled before,
+                       which backwards is exactly how it read: an empty input showing its own
+                       light-grey placeholder text looked "disabled" next to the badge's own
+                       always-real, always-dark text looking "active". */
+                    .dt-v4-rangeinline-input {
+                        font: inherit; font-size: 10px; font-weight: 800; color: #173760; background: #fff;
+                        border: 1.3px solid #b9cadd; border-radius: 6px; padding: 2px 6px; width: 38px;
+                        text-align: center; text-transform: none; letter-spacing: 0;
+                    }
+                    .dt-v4-rangeinline-input:focus { outline: none; border-color: #2f6fd0; box-shadow: 0 0 0 2px rgba(47,111,208,.15); }
+                    .dt-v4-rangesep { color: #8b97a7; font-weight: 700; text-transform: none; }
+                    .dt-v4-rangeinline {
+                        font-size: 10px; font-weight: 700; color: #6b7686; background: #f2f5f9;
+                        border: 1px solid #e6ebf2; border-radius: 6px; padding: 2px 6px;
+                        text-transform: none; letter-spacing: 0;
+                    }
+                    .dt-v4-actionrow { display: flex; gap: 8px; margin-top: 8px; }
+                    .dt-v4-btn-ghost, .dt-v4-btn-primary {
+                        flex: 1; height: 34px; border-radius: 9px; border: none; font-size: 10px;
+                        font-weight: 700; cursor: pointer; font-family: inherit;
+                    }
+                    .dt-v4-btn-ghost { background: #edf1f6; color: #334a65; }
+                    .dt-v4-btn-ghost:hover { background: #e3e9f1; }
+                    .dt-v4-btn-primary { background: linear-gradient(110deg, #0f2847, #1d4775); color: #fff; box-shadow: 0 5px 12px rgba(23,56,95,.16); }
+                    .dt-v4-btn-primary:disabled { opacity: .55; cursor: default; box-shadow: none; }
+                    /* .dt-v4-startcell-row/.dt-v4-grid-preview/.dt-v4-grid-more lived here — the
+                       checklist's own preview table and single-formula box, removed along with
+                       the checklist. The sandbox's own table uses .dt-v4-simtable instead. */
+
+                    /* ══ Table-creation sandbox (#dtV4GridModeBody) ══ — built from the same
+                       DESIGN_SYSTEM.md tokens as the rest of this panel (navy/accent-blue/Arial),
+                       not the reference prototype's own Inter/red-accent styling. */
+                    /* "Clear table" in the top row now (next to the entity pill), not the bottom
+                       action row — a plain .dt-v4-btn-ghost there assumes it's sharing a FULL-WIDTH
+                       row with siblings (flex:1, 34px tall); here it sits next to a compact pill,
+                       so both are overridden back down to that pill's own scale. */
+                    .dt-v4-toprow-clearbtn { flex: 0 0 auto; height: auto; padding: 7px 12px; border-radius: 9px; }
+                    /* Range (left) + the fixed axis's own VALUE picker (right), sharing one row
+                       directly above the table (by request) — see #dtV4GridPillRow's own HTML
+                       comment. No more inset for flanking arrows: the table has none any more
+                       (see .dt-v4-axistabsrow's own comment), so both rows now simply span the
+                       table's own full width. */
+                    .dt-v4-grid-pillrow { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 7px; }
+                    /* ── Which-axis-is-fixed tabs (dtFnV4RenderAxisTabs) ───────────────────
+                       Its OWN row, right-aligned, directly above the Range/pill row above —
+                       see #dtV4GridAxisTabsRow's own HTML comment. Replaces the guesswork the two
+                       cycle arrows used to give (removed outright by request, now that a selected
+                       tab already names the axis the table holds exactly ONE of). */
+                    .dt-v4-axistabsrow { display: flex; justify-content: flex-end; margin-bottom: 7px; }
+                    /* position:relative because the hover preview anchors off this wrapper. */
+                    .dt-v4-axistabwrap { position: relative; flex-shrink: 0; }
+                    .dt-v4-axistabs {
+                        display: inline-flex; align-items: stretch;
+                        background: #fff; border: 1px solid #e5eaf1; border-radius: 9px;
+                        overflow: hidden;
+                    }
+                    .dt-v4-axistab {
+                        margin: 0; padding: 6px 13px; border: none; background: #fff;
+                        font-family: inherit; font-size: 10.5px; font-weight: 800; color: #6b7a8d;
+                        cursor: pointer; white-space: nowrap;
+                        border-left: 1px solid #eef1f5;
+                        /* Overrides the page-wide `button` rule's own border-radius/box-shadow —
+                           without this each tab rounded and shadowed itself independently, reading
+                           as three separate floating buttons rather than one seamless strip (the
+                           container's own border-radius/overflow:hidden above is what should be
+                           doing that job, once and only at the strip's own two ends). */
+                        border-radius: 0; box-shadow: none;
+                    }
+                    .dt-v4-axistab:first-child { border-left: none; }
+                    .dt-v4-axistab:hover { background: #f2f6fc; color: #1c3e66; }
+                    .dt-v4-axistab.sel { background: #12325a; color: #fff; }
+                    .dt-v4-axistab.sel:hover { background: #1a4274; color: #fff; }
+                    /* The worked example shown while a tab is hovered. pointer-events:none on
+                       purpose — it is a depiction, not a target, and letting the pointer land on
+                       it would mean "leaving" the tab (mouseout) the moment it appeared. */
+                    .dt-v4-axistab-preview {
+                        position: absolute; top: calc(100% + 6px); right: 0; z-index: 45;
+                        width: 240px; pointer-events: none; text-align: left;
+                        background: #fff; border: 1px solid #e5eaf1; border-radius: 10px;
+                        box-shadow: 0 10px 26px rgba(20,40,70,.18); padding: 9px 10px;
+                    }
+                    .dt-v4-axistab-preview-head {
+                        font-size: 9.5px; font-weight: 800; color: #1c3e66; margin-bottom: 2px;
+                    }
+                    .dt-v4-axistab-preview-sub { font-size: 8.5px; color: #8b97a7; margin-bottom: 7px; }
+                    .dt-v4-axistab-preview-foot { font-size: 9px; color: #8b97a7; margin-top: 7px; line-height: 1.35; }
+                    .dt-v4-axistab-minitable { width: 100%; border-collapse: collapse; table-layout: fixed; }
+                    .dt-v4-axistab-minitable th, .dt-v4-axistab-minitable td {
+                        border: 1px solid #eef1f5; height: 16px; padding: 0 4px;
+                        font-size: 7.5px; font-weight: 700; color: #1c3e66; text-align: left;
+                        overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+                    }
+                    .dt-v4-axistab-minitable th { background: #f6f9fc; }
+                    .dt-v4-axistab-minitable th.corner { background: #12325a; }
+                    .dt-v4-axistab-minitable td.rl { background: #fbfcfe; color: #44556b; }
+                    .dt-v4-axistab-minitable td.v { background: #fff; }
+                    /* The formula cells are deliberately wordless — the shape is the point, and
+                       sample formula text at this size would only read as noise. */
+                    .dt-v4-axistab-minitable td.v::after {
+                        content: ""; display: block; height: 3px; margin: 0 2px;
+                        border-radius: 2px; background: #e7edf6;
+                    }
+                    /* Shown instead of relying on the (empty, unhelpful) popover alone when Period
+                       is the fixed axis and no metric has been typed into the grid yet — see
+                       dtFnV4RenderGridFixedLockHint in taskpane.js. Sits right above the pill row
+                       (right-aligned, pulled close to it) rather than below it, so it reads as a
+                       note about the row that follows, not an error under something already shown. */
+                    .dt-v4-grid-fixlock {
+                        display: flex; align-items: center; justify-content: flex-end; gap: 5px;
+                        font-size: 10px; font-weight: 700; color: #9aa7b8; margin-bottom: 3px;
+                    }
+                    /* position:relative stays on the wrapper, since the popover below anchors off
+                       this element's own box. */
+                    .dt-v4-grid-periodwrap { position: relative; flex-shrink: 0; }
+                    .dt-v4-grid-periodpill {
+                        display: inline-flex; align-items: center; gap: 6px;
+                        background: #fff; border: 1px solid #e5eaf1; border-radius: 999px;
+                        padding: 6px 11px; font-size: 10.5px; font-weight: 800; color: #1c3e66;
+                        cursor: pointer; font-family: inherit;
+                    }
+                    .dt-v4-grid-periodpill:hover { border-color: #9aafd0; }
+                    .dt-v4-grid-periodpill-chev { display: inline-flex; color: #8b97a7; }
+                    /* Set by dtFnV4RenderGridFixedLockHint alongside #dtV4GridFixLockHint's own
+                       visibility — dims the pill's text rather than disabling the control outright
+                       (opening it still works; it just has nothing real to show yet). */
+                    .dt-v4-grid-periodpill.locked #dtV4GridFixedPillText { color: #9aa7b8; }
+                    /* Wider than before (130px) and scrollable now — the list can hold a long
+                       metric/company catalog, not just a handful of periods. */
+                    .dt-v4-grid-periodpop {
+                        position: absolute; top: 34px; right: 0; z-index: 6; width: 190px;
+                        background: #fff; border: 1px solid #e5eaf1; border-radius: 10px;
+                        box-shadow: 0 10px 24px rgba(20,40,70,.18); overflow: hidden;
+                    }
+                    .dt-v4-grid-fixed-search {
+                        display: block; width: 100%; box-sizing: border-box; border: none;
+                        border-bottom: 1px solid #eef1f5; padding: 7px 11px; font: inherit;
+                        font-size: 10.5px; color: #1c3e66; outline: none;
+                    }
+                    #dtV4GridFixedList { max-height: 180px; overflow-y: auto; }
+                    .dt-v4-grid-periodpop .prow {
+                        font-size: 10.5px; font-weight: 700; color: #1c3e66; padding: 8px 11px;
+                        border-top: 1px solid #f2f4f7; cursor: pointer;
+                    }
+                    .dt-v4-grid-periodpop .prow:first-child { border-top: none; }
+                    .dt-v4-grid-periodpop .prow:hover { background: #f6f9fc; }
+                    .dt-v4-grid-periodpop .prow.sel { color: #1d4775; background: #eef4fc; }
+                    /* ── A metric's own period (dtFnV4MetricPeriodChipHtml) ────────────────
+                       One chip under each metric's name while Period is the fixed axis. The
+                       SHARED case is the norm, so it is styled quietly; only a metric broken away
+                       from the shared period is marked (pinned + amber), since that is the thing
+                       a reader needs to spot. .has-mperiod lets just these cells grow past the
+                       table's shared fixed row height. */
+                    .dt-v4-simtable th.metric.has-mperiod,
+                    .dt-v4-simtable td.entity.has-mperiod {
+                        height: auto; white-space: normal; padding: 5px 6px; vertical-align: top;
+                    }
+                    .dt-v4-cellname { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+                    .dt-v4-mperiod {
+                        display: inline-flex; align-items: center; gap: 3px; margin-top: 3px;
+                        background: #f2f5f9; border: 1px solid #e3eaf4; border-radius: 999px;
+                        padding: 1px 6px; font-size: 8px; font-weight: 700; color: #44556b;
+                        cursor: pointer; white-space: nowrap; max-width: 100%;
+                    }
+                    .dt-v4-mperiod:hover { background: #e7eef8; border-color: #c3d2e5; }
+                    .dt-v4-mperiod.over { background: #fff2e6; border-color: #f0c395; color: #a85b10; }
+                    .dt-v4-mperiod.over:hover { background: #ffe8d3; border-color: #e3ad73; }
+                    /* Nothing picked yet anywhere in the table — dashed, like the grid's own
+                       "+ add" slots, since this is the thing still waiting to be filled in. */
+                    .dt-v4-mperiod.empty { background: #fff; border-style: dashed; color: #9aa7b8; }
+                    .dt-v4-mperiod-pin { font-size: 7px; line-height: 1; }
+                    .dt-v4-mperiod-text { overflow: hidden; text-overflow: ellipsis; }
+                    .dt-v4-mperiod-chev { font-size: 7px; line-height: 1; opacity: .7; }
+                    /* Rides on .dt-v4-acpop (position:fixed, same card) — only the width and the
+                       reset row differ from a cell-editor dropdown. */
+                    .dt-v4-mperiodpop { min-width: 210px; max-width: 240px; }
+                    .dt-v4-mperiodpop-search {
+                        display: block; width: 100%; box-sizing: border-box; border: none;
+                        border-top: 1px solid #f2f4f7; border-bottom: 1px solid #eef1f5;
+                        padding: 7px 9px; font: inherit; font-size: 10px; color: #1c3e66; outline: none;
+                    }
+                    #dtV4MetricPeriodList { max-height: 200px; overflow-y: auto; }
+                    .dt-v4-mperiodpop .acrow.sel { background: #eef4fc; color: #1d4775; }
+                    .dt-v4-mperiodpop-reset { color: #1d4775; font-weight: 700; }
+                    .dt-v4-mperiodpop-empty { color: #8b97a7; font-weight: 600; cursor: default; }
+                    .dt-v4-gridwrap { position: relative; border: 1px solid #e5eaf1; border-radius: 11px; overflow: auto; margin-bottom: 10px; }
+                    /* The "Range" start/end-cell setter — the LEFT side of .dt-v4-grid-pillrow, the
+                       fixed-axis pill its right side (by request: Range + the single-dimension
+                       picker share one row directly above the table). No longer shares
+                       .dt-v4-preview-cap's all-caps caption styling, so its own font weight/color
+                       are set directly here. */
+                    .dt-v4-grid-insertat {
+                        display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+                        font-size: 9px; font-weight: 700; letter-spacing: .09em; text-transform: uppercase; color: #8793a3;
+                    }
+                    .dt-v4-simtable { width: 100%; border-collapse: collapse; table-layout: fixed; }
+                    .dt-v4-simtable th, .dt-v4-simtable td { border: 1px solid #eef1f5; padding: 0; height: 32px; }
+                    /* The ONLY swap rows/columns control (see dtV4SimTableEl's own click delegation
+                       in taskpane.js, which routes a click on .corner to dtFnV4SwapGridAxes) — a
+                       separate "Swap rows/columns" chip used to sit below the table too, removed
+                       by request since it duplicated this exact control. Labeled ("Swap" stacked
+                       under the icon, same treatment as the add-slots) rather than a bare glyph. */
+                    .dt-v4-simtable .corner {
+                        background: #0f2847; color: #fff; cursor: pointer;
+                        display: flex; align-items: center; justify-content: center; text-align: center;
+                    }
+                    .dt-v4-simtable .corner:hover { background: #173760; }
+                    .dt-v4-cornerslot { display: inline-flex; flex-direction: column; align-items: center; gap: 1px; }
+                    .dt-v4-cornericon { font-size: 12px; line-height: 1; }
+                    .dt-v4-cornerlabel {
+                        font-size: 7.5px; font-weight: 800; text-transform: uppercase;
+                        letter-spacing: .03em; line-height: 1; opacity: .85;
+                    }
+                    .dt-v4-simtable th.metric {
+                        background: #fff; color: #1c3e66; font-size: 9.5px; font-weight: 800;
+                        padding: 0 6px; text-align: left; cursor: pointer; white-space: nowrap;
+                        overflow: hidden; text-overflow: ellipsis;
+                    }
+                    .dt-v4-simtable th.metric:hover { background: #f6f9fc; }
+                    .dt-v4-simtable th.metric.editing,
+                    .dt-v4-simtable td.entity.editing { background: #eef4fc; box-shadow: inset 0 0 0 1.5px #1d4775; padding: 0; }
+                    /* A small dashed circle "+" with its axis name underneath (e.g. "Companies"/
+                       "Metrics") — a bare "+" alone gave no indication of what a given slot adds
+                       (needing a hover on the `title` tooltip just to find out), which read as
+                       "otherwise the user will not know what they are swapping". The label is the
+                       primary cue now, so the circle itself stays small rather than competing with
+                       it for space in an already-narrow cell. */
+                    .dt-v4-simtable th.metric.add, .dt-v4-simtable td.add {
+                        background: #fafbfd; text-align: center; cursor: pointer;
+                    }
+                    .dt-v4-simtable th.metric.add:hover, .dt-v4-simtable td.add:hover { background: #f2f5f9; }
+                    .dt-v4-addslot { display: inline-flex; flex-direction: column; align-items: center; gap: 2px; }
+                    .dt-v4-addcircle {
+                        display: inline-flex; align-items: center; justify-content: center;
+                        width: 13px; height: 13px; border: 1.5px dashed #c3d2e5; border-radius: 999px;
+                        color: #9aa7b8; font-size: 9px; font-weight: 700; line-height: 1;
+                    }
+                    .dt-v4-addlabel {
+                        font-size: 8px; font-weight: 800; color: #9aa7b8; text-transform: uppercase;
+                        letter-spacing: .04em; line-height: 1; white-space: nowrap;
+                    }
+                    .dt-v4-simtable th.metric.add:hover .dt-v4-addcircle,
+                    .dt-v4-simtable td.add:hover .dt-v4-addcircle { border-color: #9aafd0; color: #8ba0bc; }
+                    .dt-v4-simtable th.metric.add:hover .dt-v4-addlabel,
+                    .dt-v4-simtable td.add:hover .dt-v4-addlabel { color: #8ba0bc; }
+                    .dt-v4-simtable td.entity {
+                        background: #fff; color: #1c3e66; font-size: 9.5px; font-weight: 800;
+                        padding: 0 6px; text-align: left; cursor: pointer; white-space: nowrap;
+                        overflow: hidden; text-overflow: ellipsis;
+                    }
+                    .dt-v4-simtable td.entity:hover { background: #f6f9fc; }
+                    .dt-v4-simtable td.formula {
+                        font-family: Consolas, Monaco, monospace; font-size: 7.5px; color: #6b4fa0;
+                        padding: 3px 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+                    }
+                    .dt-v4-simtable td.empty { background: #fcfdfe; }
+                    .dt-v4-gridcellinput {
+                        width: 100%; height: 100%; border: none; outline: none; background: transparent;
+                        font: inherit; font-size: 9.5px; font-weight: 800; color: #1c3e66; padding: 0 6px;
+                    }
+                    /* Shared by every grid axis's own inline-edit autocomplete (entities/metrics/
+                       periods, whichever is currently a row/column — see dtFnV4RenderGridAcPop).
+                       position:fixed (not absolute), with its top/left set from the editing
+                       cell's real getBoundingClientRect() in JS — #dtV4GridWrap (its nearest
+                       non-fixed ancestor) has its own overflow:auto scrollbar for a tall grid, and
+                       an absolutely-positioned popover there gets clipped/scrolled along with the
+                       table itself, so a cell near the bottom of the visible scroll window pushed
+                       its own popover below the visible area entirely — confirmed live ("having
+                       to scroll down within the table to view the dropdown"). Fixed positioning
+                       escapes that scroll/clip context the same way the old hint-preview tooltip
+                       used to, for the identical reason. */
+                    .dt-v4-acpop {
+                        /* Was a fixed 160px with overflow:hidden and a 6-row cap — sized for a
+                           ~350px task pane, and adequate while the list only ever appeared AFTER
+                           you had typed enough to narrow it. These lists now open UNTYPED (see
+                           dtFnV4StartGridEdit) and the builder runs in a wide pop-up, so the box
+                           has to be browsable: wider, and scrolling rather than clipping.
+                           min/max-width rather than a fixed width so a long company name stays
+                           readable without the popover running off a narrow pane. */
+                        position: fixed; z-index: 50; min-width: 220px; max-width: 340px;
+                        background: #fff; border: 1px solid #e5eaf1;
+                        border-radius: 9px; box-shadow: 0 10px 24px rgba(20,40,70,.18);
+                        max-height: 260px; overflow-y: auto; overflow-x: hidden;
+                    }
+                    .dt-v4-acpop .ach { font-size: 8px; font-weight: 800; color: #8b97a7; text-transform: uppercase; letter-spacing: .04em; padding: 7px 9px 4px; }
+                    .dt-v4-acpop .acrow { font-size: 10px; font-weight: 600; color: #1c3e66; padding: 7px 9px; border-top: 1px solid #f2f4f7; cursor: pointer; }
+                    .dt-v4-acpop .acrow b { color: #1d4775; }
+                    .dt-v4-acpop .acrow:hover { background: #f6f9fc; }
+                    /* The pinned "Filter…" row at the top of a COMPANIES dropdown — the single
+                       entry point into the filter panel now that it no longer lives on a chip row
+                       above the checklist. position:sticky so it stays reachable while scrolling a
+                       long candidate list (the popover scrolls — see .dt-v4-acpop above). */
+                    .dt-v4-acfilter {
+                        position: sticky; top: 0; z-index: 1;
+                        display: flex; align-items: center; gap: 6px;
+                        font-size: 10px; font-weight: 700; color: #1d4775;
+                        padding: 7px 9px; cursor: pointer;
+                        background: #f6f9fc; border-bottom: 1px solid #e5eaf1;
+                    }
+                    .dt-v4-acfilter:hover { background: #eef4fb; }
+                    .dt-v4-acfilter svg { width: 11px; height: 11px; flex: none; }
+                    .dt-v4-acfilter .dt-v4-filters-count {
+                        margin-left: auto; background: #1d4775; color: #fff;
+                        border-radius: 7px; padding: 0 5px; font-size: 9px; line-height: 14px;
+                    }
+
+                    /* ── Matching-companies pop-up (dtFnV4RenderMatchPop) ──────────────────
+                       Absolutely positioned over the builder rather than using the shared modal:
+                       the shared one is checklist machinery, and this has to outlive it. */
+                    .dt-v4-matchpop-backdrop {
+                        position: fixed; inset: 0; z-index: 60;
+                        background: rgba(20, 40, 70, .28);
+                        display: flex; align-items: center; justify-content: center; padding: 20px;
+                    }
+                    .dt-v4-matchpop {
+                        box-sizing: border-box;
+                        width: 100%; max-width: 440px; max-height: 80vh;
+                        display: flex; flex-direction: column;
+                        background: #fff; border-radius: 12px;
+                        box-shadow: 0 18px 44px rgba(20, 40, 70, .28);
+                    }
+                    .dt-v4-matchpop-head {
+                        display: flex; align-items: center; justify-content: space-between;
+                        padding: 12px 14px 8px; font-size: 12px; font-weight: 800; color: #12325a;
+                    }
+                    .dt-v4-matchpop-x {
+                        border: none; background: none; cursor: pointer;
+                        font-size: 18px; line-height: 1; color: #8b97a7; padding: 0 2px;
+                    }
+                    .dt-v4-matchpop-x:hover { color: #12325a; }
+                    .dt-v4-matchpop-indexrow {
+                        display: flex; align-items: center; gap: 6px; padding: 0 14px 8px;
+                    }
+                    .dt-v4-matchpop-indexrow:empty { display: none; }
+                    .dt-v4-matchpop-search {
+                        box-sizing: border-box; margin: 0 14px 8px; padding: 7px 9px;
+                        border: 1px solid #e5eaf1; border-radius: 8px; font-size: 11px; outline: none;
+                    }
+                    .dt-v4-matchpop-search:focus { border-color: #1d4775; }
+                    .dt-v4-matchpop-tools {
+                        display: flex; align-items: center; justify-content: space-between;
+                        padding: 0 14px 6px; font-size: 10px; font-weight: 700; color: #6b7a8d;
+                    }
+                    .dt-v4-matchpop-tools .dt-v4-checklist-selectall { color: #1d4775; cursor: pointer; }
+                    .dt-v4-matchpop-tools .dt-v4-checklist-selectall:hover { text-decoration: underline; }
+                    .dt-v4-matchpop-list {
+                        flex: 1 1 auto; overflow-y: auto; margin: 0; padding: 0 6px 6px; list-style: none;
+                    }
+                    .dt-v4-matchpop-foot {
+                        display: flex; align-items: center; justify-content: flex-end; gap: 10px;
+                        padding: 10px 14px 12px; border-top: 1px solid #f2f4f7;
+                    }
+                    /* The last filter apply's "Filter companies [N of M]" indicator — its OWN
+                       dedicated cell next to the corner (see filterColHtml/filterRowHtml in
+                       dtFnV4RenderCellGridMode), not shared with any real company's own label.
+                       "Below Swap" when entities is the rows axis (a whole extra row), "to the
+                       right of Swap" when it's the columns axis (a whole extra column). Taller
+                       than the shared fixed row height so the button and the count can stack. The
+                       WHOLE cell is one click target (opens the matching-companies pop-up, which
+                       now carries the index filter too — see dtFnV4RenderMatchPop) rather than two
+                       separate hotspots inside it. */
+                    .dt-v4-simtable th.metric.filtercell,
+                    .dt-v4-simtable td.entity.filtercell,
+                    .dt-v4-simtable td.filtersummary {
+                        height: auto; white-space: normal; padding: 5px 6px; cursor: pointer;
+                        background: #fbfcfe;
+                    }
+                    .dt-v4-simtable th.metric.filtercell:hover,
+                    .dt-v4-simtable td.entity.filtercell:hover,
+                    .dt-v4-simtable td.filtersummary:hover { background: #f2f6fc; }
+                    /* Spread across the data columns of its own row, so the sentence has room to
+                       be read — not stacked inside the one narrow label cell beside it. */
+                    .dt-v4-simtable td.filtersummary { vertical-align: middle; }
+                    .dt-v4-simtable td.filtersummary .dt-v4-cellfilter-count { white-space: normal; }
+                    .dt-v4-cellfilter { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; pointer-events: none; }
+                    .dt-v4-cellfilter-btn {
+                        display: inline-flex; align-items: center; gap: 3px;
+                        font-size: 9px; color: #1d4775; font-weight: 800; white-space: nowrap;
+                    }
+                    .dt-v4-cellfilter-btn svg { width: 10px; height: 10px; flex: none; }
+                    .dt-v4-cellfilter-count {
+                        font-size: 8px; font-weight: 600; color: #6b7a8d;
+                        white-space: normal; line-height: 1.3;
+                    }
+
+                    /* Bottom-sheet treatment for the SHARED modal, applied only while a v4 view
+                       owns it (dtFnV4OpenModal adds .dt-v4-sheet, every close path removes it) —
+                       the legacy flow keeps the centered dialog it already had. */
+                    .fn-metric-modal-backdrop.dt-v4-sheet { align-items: flex-end; padding: 0; }
+                    .fn-metric-modal-backdrop.dt-v4-sheet .fn-metric-modal {
+                        max-width: none; width: 100%; height: auto; max-height: 88%;
+                        border-radius: 20px 20px 0 0; box-shadow: 0 -12px 42px rgba(10,24,43,.2);
+                        padding: 11px; gap: 7px;
+                    }
+                    /* Shared modal-shell elements, shrunk ONLY while v4 owns the sheet (.dt-v4-sheet)
+                       — the legacy single-pick flow (Sector/Operational/F&O) keeps the original
+                       sizing these rules override, since .fn-metric-modal etc. are scoped bare
+                       above and these take precedence by specificity + source order. */
+                    .fn-metric-modal-backdrop.dt-v4-sheet .fn-metric-modal-top-row { gap: 6px; }
+                    .fn-metric-modal-backdrop.dt-v4-sheet .dt-v4-modal-title { font-size: 11.5px; }
+                    .fn-metric-modal-backdrop.dt-v4-sheet .fn-metric-modal-close {
+                        width: 20px; height: 20px; font-size: 11px;
+                    }
+                    .fn-metric-modal-backdrop.dt-v4-sheet #fnMetricModalSearchInput {
+                        padding-top: 6px; padding-bottom: 6px; font-size: 11px;
+                    }
+                    .fn-metric-modal-backdrop.dt-v4-sheet .fn-metric-modal-items .fn-suggest-item {
+                        padding: 7px 8px; font-size: 10.5px; gap: 1px;
+                    }
+                    .fn-metric-modal-backdrop.dt-v4-sheet .fn-metric-modal-item-qualifier,
+                    .fn-metric-modal-backdrop.dt-v4-sheet .fn-metric-modal-item-desc { font-size: 9px; }
+                    .fn-metric-modal-backdrop.dt-v4-sheet .fn-metric-modal-section-header {
+                        padding: 7px 6px 7px 13px; margin-top: 7px; font-size: 9px;
+                    }
+                    .fn-metric-modal-backdrop.dt-v4-sheet .fn-metric-modal-section-header::before {
+                        width: 2px; height: 11px;
+                    }
+                    /* Pop-up treatment for the two FILTER panels only (indexFilter/filterMetric —
+                       see dtFnV4OpenModal) — a centered rounded card, same shape as the matching-
+                       companies pop-up, overriding the bottom-sheet positioning above. Layered on
+                       top of .dt-v4-sheet (higher specificity + later in source), so the compact
+                       sizing rules above still apply; only the backdrop alignment and the modal's
+                       own shape change. */
+                    .fn-metric-modal-backdrop.dt-v4-sheet.dt-v4-popup-style {
+                        align-items: center; justify-content: center; padding: 20px;
+                    }
+                    .fn-metric-modal-backdrop.dt-v4-sheet.dt-v4-popup-style .fn-metric-modal {
+                        max-width: 440px; width: 100%; height: auto; max-height: 80vh;
+                        border-radius: 12px; box-shadow: 0 18px 44px rgba(20,40,70,.28);
+                        padding: 11px; gap: 7px;
+                    }
+                    .dt-v4-modal-foot { flex-shrink: 0; padding-top: 9px; border-top: 1px solid #f0f1f3; }
+                    .dt-v4-modal-foot .dt-v4-btn-primary { width: 100%; height: 36px; font-size: 10.5px; }
+
+                    /* Data-source picker rows — a real list inside the sheet, replacing the
+                       <select> that used to sit inside the popup (a dropdown nested in a popup is
+                       an awkward affordance, and it hid the per-type item counts). */
+                    .dt-v4-entity-tile {
+                        display: flex; align-items: center; gap: 8px; padding: 7px 9px;
+                        border: 1.5px solid #eaebee; border-radius: 9px; margin-bottom: 5px;
+                        cursor: pointer; list-style: none;
+                    }
+                    .dt-v4-entity-tile:hover { background: #f6f7fb; border-color: #c3d2e5; }
+                    .dt-v4-entity-tile.sel { background: #f2f6fb; border-color: #1d4775; }
+                    .dt-v4-entity-tile-mark {
+                        width: 22px; height: 22px; border-radius: 7px; background: #edf2fa; color: #1d4775;
+                        display: flex; align-items: center; justify-content: center; font-size: 10px; flex-shrink: 0;
+                    }
+                    .dt-v4-entity-tile-name { font-size: 10.5px; font-weight: 700; color: #1c1c1e; flex: 1; min-width: 0; }
+                    .dt-v4-entity-tile-count { font-size: 9px; font-weight: 700; color: #6b7686; background: #f2f5f9; border-radius: 999px; padding: 2px 6px; }
+                    .dt-v4-entity-tile-check { color: #173760; font-size: 11px; font-weight: 800; visibility: hidden; }
+                    .dt-v4-entity-tile.sel .dt-v4-entity-tile-check { visibility: visible; }
+
+                    /* Index + metric filter chips, INSIDE the Filters panel itself
+                       (dtFnV4RenderFilterMetricModalBody) — the chip row and status line that
+                       used to sit ABOVE the checklist's own Companies list
+                       (.dt-v4-index-filter-row/.dt-v4-filter-chips-row/.dt-v4-filter-status-line/
+                       .dt-v4-filters-btn) went with that list; the one entry point into this
+                       panel is now the pinned row inside the sandbox's own companies dropdown
+                       (.dt-v4-acfilter, see .dt-v4-acpop's own CSS), and the result status is the
+                       sandbox's own dtV4GridStatusEl. */
+                    .dt-v4-index-chip {
+                        display: inline-flex; align-items: center; gap: 4px; font-size: 9.5px; font-weight: 700;
+                        color: #1d4775; background: #edf2f8; border-radius: 999px; padding: 4px 9px; cursor: pointer;
+                    }
+                    .dt-v4-index-chip:hover { background: #e1eaf7; }
+                    /* "+ Choose an index"'s dashed-border look, inside the Filters panel — same
+                       dashed convention .dt-v4-editchip already uses elsewhere in this panel. */
+                    .dt-v4-index-chip-dashed { color: #2f6fd0; background: #fff; border: 1.5px dashed #c3d2e5; }
+                    .dt-v4-index-chip-dashed:hover { background: #f1f5fb; border-color: #9aafd0; }
+                    /* Applied (not just "add this") state — green, matching the reference mockup's
+                       own "NIFTY 50 ×"/"2 filters ×" chips, read-to-edit/×-to-clear same as any
+                       other applied filter. */
+                    .dt-v4-index-chip.applied { color: #1f7a3d; background: #e3f5e8; }
+                    .dt-v4-index-chip.applied:hover { background: #d5efdc; }
+                    .dt-v4-index-clear { color: #b80000; font-weight: 700; font-size: 10px; cursor: pointer; padding: 2px 4px; }
+                    .dt-v4-index-clear:hover { color: #8a0000; }
+                    /* The count of active filters, shown only once at least one is set. */
+                    .dt-v4-filters-count {
+                        display: inline-flex; align-items: center; justify-content: center;
+                        min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px;
+                        background: #1f7a3d; color: #fff; font-size: 9px; font-weight: 800;
+                    }
+                    /* Section headings inside the Filters panel ("Index" / "Conditions"), so the
+                       two kinds of rule read as parts of one idea rather than a jumble. */
+                    .dt-v4-filter-section-label {
+                        font-size: 8.5px; font-weight: 800; letter-spacing: .07em; text-transform: uppercase;
+                        color: #8b97a7; margin-bottom: 5px;
+                    }
+                    .dt-v4-filter-indexrow { display: flex; align-items: center; gap: 6px; margin-bottom: 12px; }
+                    /* The reminder each filter panel shows when the OTHER one is also active —
+                       the index and metric-conditions panels are separate entry points now, but
+                       Apply from either still resolves both together (see dtFnV4RenderFilterGridStatus's
+                       own comment), so this is what keeps that from being a silent surprise. */
+                    .dt-v4-filter-crossnote {
+                        font-size: 9.5px; color: #6b7686; background: #f2f5f9; border: 1px solid #e6ebf2;
+                        border-radius: 7px; padding: 6px 9px; margin-bottom: 10px;
+                    }
+                    /* "Conditions" and its plain "+ Add condition" button share one row (button
+                       top-right). The label keeps its own standalone rule's exact look (same
+                       uppercase eyebrow style as "Index" above it); only its layout context
+                       changes. */
+                    .dt-v4-filter-section-label-row {
+                        display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px;
+                    }
+                    .dt-v4-filter-section-label-row .dt-v4-filter-section-label { margin-bottom: 0; }
+                    .dt-v4-filter-addcond-btn {
+                        flex-shrink: 0; background: #f7f9fc; border: 1.5px dashed #c3d2e5; border-radius: 999px;
+                        color: #2f6fd0; font-size: 9.5px; font-weight: 700; font-family: inherit;
+                        padding: 4px 11px; cursor: pointer;
+                    }
+                    .dt-v4-filter-addcond-btn:hover { background: #eef4fc; border-color: #9aafd0; }
+                    /* The natural-language add-condition row — a SEPARATE control below the
+                       condition list, just above Apply, deliberately apart from the everyday
+                       "+ Add condition" button above so it reads as an optional extra rather than
+                       a second meaning bolted onto the same control (see
+                       dtFnV4HandleAddCondNlSubmit's own comment). */
+                    .dt-v4-filter-nl-row {
+                        display: flex; align-items: center; gap: 4px; background: #f7f9fc;
+                        border: 1.5px dashed #c3d2e5; border-radius: 999px; padding: 3px 4px 3px 10px;
+                        margin-bottom: 10px;
+                    }
+                    .dt-v4-filter-nl-row:focus-within { border-color: #9aafd0; background: #eef4fc; }
+                    .dt-v4-filter-nl-input {
+                        flex: 1; min-width: 0; font: inherit; font-size: 9.5px; font-weight: 700;
+                        color: #173760; background: transparent; border: none; padding: 3px 0;
+                    }
+                    .dt-v4-filter-nl-input:focus { outline: none; }
+                    .dt-v4-filter-nl-input::placeholder { color: #9aa7b8; font-weight: 600; }
+                    .dt-v4-filter-nl-input:disabled { opacity: .6; }
+                    .dt-v4-filter-nl-go {
+                        flex-shrink: 0; width: 18px; height: 18px; display: flex; align-items: center;
+                        justify-content: center; border-radius: 50%; background: #2f6fd0; color: #fff;
+                        font-size: 12px; font-weight: 800; cursor: pointer; line-height: 1;
+                    }
+                    .dt-v4-filter-nl-go:hover { background: #1d4775; }
+
+                    /* .dt-v4-static-list (Periods-for-Company's own free-text chip row) and
+                       #dtV4CompanyPeriodInput/#dtV4CompanyPeriodAddBtn lived here — dead along
+                       with the axis-checklist views that rendered them. */
+
+                    /* Checklist row (checkbox mode) inside the SAME #fnMetricModalItems the plain
+                       single-pick list already uses — see dtFnRenderMetricModalItems's own
+                       checkbox branch. */
+                    /* flex-direction MUST be set explicitly here, not left to inherit from the
+                       shared .fn-metric-modal-items .fn-suggest-item rule above — that rule's own
+                       flex-direction:column (stacked name/qualifier/desc lines) has the same
+                       specificity as this one, and this rule used to lose that one property to it
+                       by source order, stacking the checkbox above the label instead of beside it. */
+                    .fn-suggest-item.dt-v4-checklist-row { display: flex; flex-direction: row; align-items: flex-start; gap: 6px; }
+                    .fn-suggest-item.dt-v4-checklist-row input[type="checkbox"] { margin-top: 2px; width: 12px; height: 12px; accent-color: #173760; flex-shrink: 0; }
+                    /* The name+description text sits in its OWN wrapper (see
+                       dtFnV4ChecklistRowHtml), separate from the checkbox — that wrapper is a
+                       plain inline <span> by default, so its own two children (name, then
+                       description) ran side by side on one line instead of stacking. This is
+                       the checklist-row counterpart to .fn-metric-modal-items .fn-suggest-item's
+                       own flex-direction:column, which only applies when name/desc are DIRECT
+                       children of the <li> (the old single-pick list) — not through an extra
+                       wrapper like this one. */
+                    .dt-v4-checklist-row-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+                    .dt-v4-checklist-selectall { font-size: 9.5px; font-weight: 700; color: #2f6fd0; cursor: pointer; white-space: nowrap; }
+                    /* The axis-checklist's own Select-all/count/export toolrow
+                       (checklist-toolrow, checklist-count, checklist-right), the export view
+                       (export-action, export-summary, export-row) and the override view
+                       (override-panel, override-buttons, override-cancel) all lived here — dead
+                       along with the views that rendered them. checklist-selectall above
+                       SURVIVES: the matching-companies pop-up still uses it for its own Select
+                       all / Clear all toggle (see dtFnV4RenderMatchPop). */
+                    #dtV4ExportPasteBtn.fb-submit { padding: 7px 10px; font-size: 10.5px; }
+
+                    /* ══ "Filter by metric" modal (dtFnV4ModalView === "filterMetric") ══ — see
+                       dtFnV4RenderFilterMetricModalBody in taskpane.js. Company's "entities" axis
+                       only, dropdown picker only, for now. */
+                    .dt-v4-filtercond-list { display: flex; flex-direction: column; margin-bottom: 10px; }
+                    .dt-v4-filtercond-row { display: flex; align-items: center; gap: 6px; padding: 2px 0; }
+                    .dt-v4-filtercond-metric { flex: 1.4; min-width: 0; }
+                    .dt-v4-filtercond-op { flex: 0 0 56px; }
+                    .dt-v4-filtercond-metric, .dt-v4-filtercond-op {
+                        font: inherit; font-size: 10.5px; font-weight: 700; color: #1c3e66;
+                        background: #f7f9fc; border: 1px solid #e6eaf0; border-radius: 8px;
+                        padding: 7px 6px; cursor: pointer;
+                    }
+                    .dt-v4-filtercond-value {
+                        flex: 1; min-width: 0; font: inherit; font-size: 10.5px; font-weight: 700; color: #173760;
+                        background: #f7f9fc; border: 1px solid #e6eaf0; border-radius: 8px; padding: 7px 8px;
+                    }
+                    .dt-v4-filtercond-value:focus { outline: none; border-color: #2f6fd0; background: #fff; }
+                    .dt-v4-filtercond-to { font-size: 9px; color: #9aa7b8; flex-shrink: 0; }
+                    .dt-v4-filtercond-clear { color: #b80000; font-weight: 700; font-size: 11px; cursor: pointer; padding: 2px 4px; flex-shrink: 0; }
+                    .dt-v4-filtercond-clear:hover { color: #8a0000; }
+                    /* The second, thinner line under each condition row — Latest/Specific period
+                       control and the industry-average toggle. Deliberately smaller and quieter
+                       than the row above it (9px vs 10.5px), since it's a refinement of that row's
+                       own condition, not a peer to it. */
+                    /* A COLUMN, not a row, despite the name: the Latest/Specific switcher sits on
+                       its own line and the period entry line appears UNDER it once "Specific" is
+                       chosen (see dtFnV4FilterCondPeriodRowHtml). Side by side they read as two
+                       peer controls rather than as a disclosure and the thing it discloses, and the
+                       wrapping flex used to break them apart mid-row on a narrow taskpane anyway. */
+                    .dt-v4-filtercond-periodrow {
+                        display: flex; flex-direction: column; align-items: stretch; gap: 5px;
+                        padding: 0 0 6px 2px; margin-top: -2px;
+                    }
+                    .dt-v4-filtercond-periodtop {
+                        display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+                    }
+                    .dt-v4-filtercond-periodseg {
+                        display: flex; align-items: center; gap: 1px; background: #f7f9fc;
+                        border: 1px solid #e6eaf0; border-radius: 999px; padding: 1px; flex-shrink: 0;
+                    }
+                    .dt-v4-filtercond-periodsegitem {
+                        font-size: 9px; font-weight: 700; color: #8b97a7; padding: 3px 8px;
+                        border-radius: 999px; cursor: pointer;
+                    }
+                    .dt-v4-filtercond-periodsegitem.sel { background: #173760; color: #fff; }
+                    /* No `flex: 1` any more — as a child of a COLUMN flex that would stretch it
+                       vertically rather than horizontally. The small left indent is what visually
+                       subordinates this line to the switcher above it. */
+                    .dt-v4-filtercond-periodinputs {
+                        display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+                        min-width: 0; padding-left: 3px;
+                    }
+                    .dt-v4-filtercond-periodchip {
+                        display: inline-flex; align-items: center; gap: 3px; font-size: 9px; font-weight: 700;
+                        color: #1c3e66; background: #eaf1fb; border-radius: 999px; padding: 3px 7px 3px 9px; flex-shrink: 0;
+                    }
+                    .dt-v4-filtercond-periodchip-x { color: #8b97a7; cursor: pointer; font-weight: 700; }
+                    .dt-v4-filtercond-periodchip-x:hover { color: #b80000; }
+                    .dt-v4-filtercond-periodinput {
+                        font: inherit; font-size: 9px; font-weight: 700; color: #173760; background: #fff;
+                        border: 1px solid #e6eaf0; border-radius: 999px; padding: 3px 8px; width: 92px; min-width: 0;
+                    }
+                    .dt-v4-filtercond-periodinput:focus { outline: none; border-color: #2f6fd0; }
+                    .dt-v4-filtercond-periodadd {
+                        font-size: 11px; font-weight: 800; color: #2f6fd0; cursor: pointer; padding: 0 4px; flex-shrink: 0;
+                    }
+                    .dt-v4-filtercond-periodadd:hover { color: #1d4775; }
+                    .dt-v4-filtercond-avgnote { font-size: 8.5px; font-weight: 700; color: #6b7686; font-style: italic; flex-shrink: 0; }
+                    .dt-v4-filtercond-indavg {
+                        display: flex; align-items: center; gap: 4px; font-size: 9px; font-weight: 700;
+                        color: #1c3e66; cursor: pointer; margin-left: auto; flex-shrink: 0; white-space: nowrap;
+                    }
+                    .dt-v4-filtercond-indavg input { margin: 0; cursor: pointer; }
+                    .dt-v4-filtercond-indavgval {
+                        flex: 1; min-width: 0; font-size: 10.5px; font-weight: 700; font-style: italic; color: #6b7686;
+                        background: #f7f9fc; border: 1px solid #e6eaf0; border-radius: 8px; padding: 7px 8px; text-align: center;
+                    }
+                    /* ONE shared combinator, rendered between every consecutive pair of rows (see
+                       dtFnV4FilterCombinatorHtml's own comment for why this still reads correctly
+                       with 3+ conditions) — a faint rule through the background with the toggle
+                       itself centered on top of it, matching the reference mockup. */
+                    .dt-v4-filter-combinator {
+                        display: flex; align-items: center; justify-content: center; gap: 2px;
+                        position: relative; margin: 6px 0; background: #fff; border: 1px solid #e5eaf1;
+                        border-radius: 999px; padding: 2px; width: fit-content; margin-left: auto; margin-right: auto;
+                    }
+                    .dt-v4-filter-combseg {
+                        font-size: 9.5px; font-weight: 800; color: #8b97a7; padding: 4px 11px;
+                        border-radius: 999px; cursor: pointer;
+                    }
+                    .dt-v4-filter-combseg.sel { background: #173760; color: #fff; }
+                    .dt-v4-filter-matchbanner {
+                        text-align: center; font-size: 10.5px; font-weight: 700; border-radius: 8px;
+                        padding: 8px; margin-bottom: 10px;
+                    }
+                    .dt-v4-filter-matchbanner.ok { background: #e3f5e8; color: #1f7a3d; }
+                    .dt-v4-filter-matchbanner.pending { background: #f2f5f9; color: #6b7686; }
+                    .dt-v4-filter-matchbanner.err { background: #fdeaea; color: #a8321f; }
+                    .dt-v4-filter-apply { width: 100%; }
+
+                    /* Sub-group header above a run of items sharing the same "sectionLabel"
+                       (Sector's own sector name, Operational's own dashboard sections — see
+                       dtFnEnsureEntityGroupsLoaded/dtFnBuildDynamicMetricItems) — collapsible, with
+                       a small colored accent bar standing in for the old chevron: BLUE while
+                       expanded, RED while collapsed, so the section's own state is readable at a
+                       glance without a separate icon. An entity with no sectionLabel on its items
+                       never renders one of these at all; its items just stay one flat list. */
+                    .fn-metric-modal-section-header {
+                        position: relative; padding: 10px 8px 10px 16px; margin-top: 10px;
+                        font-size: 10px; font-weight: 700; letter-spacing: 0.04em;
+                        text-transform: uppercase; color: #6b7686; cursor: pointer; border-radius: 6px;
+                    }
+                    .fn-metric-modal-section-header::before {
+                        content: ""; position: absolute; left: 2px; top: 50%; transform: translateY(-50%);
+                        width: 3px; height: 14px; border-radius: 2px; background: #c0392b;
+                    }
+                    .fn-metric-modal-section-header.expanded::before { background: #2f6fd0; }
+                    .fn-metric-modal-section-header:first-child { margin-top: 0; }
+                    .fn-metric-modal-section-header:hover { background: #f5f6f8; }
+                    /* Clear ("✕") button for the Line Item field, sibling to #fnMetricInput inside
+                       the same .fn-field-wrap (already position:relative) — absolutely positioned
+                       over the input's right edge, same trick #fn-cell-ref-preview uses elsewhere.
+                       #fnMetricInput itself gets extra right padding (below) so typed/selected text
+                       never sits under it. Hidden by default in HTML; shown only once a metric is
+                       actually picked (see dtFnSelectedMetric in taskpane.js). */
+                    #fnMetricInput { padding-right: 26px; }
+                    .fn-clear-btn {
+                        position: absolute; top: 50%; right: 6px; transform: translateY(-50%);
+                        width: 18px; height: 18px; padding: 0; margin: 0;
+                        display: flex; align-items: center; justify-content: center;
+                        background: transparent; border: none; border-radius: 50%;
+                        font-size: 11px; line-height: 1; color: #8891a0; cursor: pointer;
+                    }
+                    .fn-clear-btn:hover { background: #eaf1fb; color: #2c3744; }
                     /* Functions (formula builder) — period row: an optional Annual/Quarterly type
                        select, an optional Q1-4 select (both display:none until dtFnOnMetricChange
                        in taskpane.js decides they're needed for the current metric), and the year
@@ -1763,10 +2714,10 @@
                        its own complete module filling the whole window, the same flat edge-to-edge
                        treatment body[data-view="datagpt"] #chatPanel already gets (border-radius:
                        0, no border, no shadow) — not a box floating inside extra chrome. */
-                    /* Off-white page background behind the two white cards (.dt-wizard-card keeps
-                       #fff) — so the cards read as cards rather than blending into the page, the
-                       same light-neutral token (#f5f7fa) already used elsewhere in this view (e.g.
-                       .dt-skeleton-preview.loading, .fb-formula-preview). */
+                    /* Off-white token (#f5f7fa), same one used elsewhere in this view (e.g.
+                       .fb-formula-preview) — no longer visible behind .dt-wizard-card itself now
+                       that the card fills this box edge-to-edge with no outer gap, but still the
+                       right fallback/transition color for this box as a whole. */
                     body[data-view="downloadtable"] .fb-box { flex: 1; display: flex; flex-direction: column; min-height: 0; border: none; border-radius: 0; box-shadow: none; background: #f5f7fa; }
                     /* Whichever panel the user ISN'T currently filling in — see
                        updateInputModeDimming in taskpane.js, which toggles this class on whichever
@@ -1776,215 +2727,73 @@
                        Formula is in use). Unaffected by the two sections below — this is a pure
                        opacity cue between the two input paths, not a space handoff. */
                     .dt-input-panel-dimmed { opacity: 0.4; pointer-events: none; transition: opacity .15s ease; }
-                    /* ── Wizard page router — see showWizardPage in taskpane.js. Exactly one of
-                       #dtWizardMainPage/#dtWizardFormulaGptPage/#dtWizardSkeletonPage/
-                       #dtWizardFormulaPickerPage is ever display:flex; this one base class is their
-                       shared shape (same flex:1 column #dtWizardTopSection used to give the whole
-                       view in the earlier single-page design). New class, not .fb-box itself, since
-                       that class is already overridden just above for the OUTER Data Wizard
-                       shell. */
-                    .dt-wizard-page { flex: 1; display: flex; flex-direction: column; min-height: 0; padding-top: 6px; }
-                    /* The chat window is flat now (no border/radius/shadow of its own — see
-                       #chatPanel.dt-docked), so the usual page gutters (.dt-wizard-page's own
-                       padding-top, #dtDownloadBody's own left/right padding) would just read as dead
-                       empty space around it instead of framing a floating card. Cancelled here —
-                       negative margin reaches past #dtDownloadBody's own 10px side padding to sit
-                       flush with the window's true edges — and the background goes white (was the
-                       view's own #f5f7fa grey) so there's no colour seam behind the chat either. */
-                    #dtWizardFormulaGptPage { padding-top: 0; margin: 0 -10px; background: #fff; }
-                    /* Page-level header ("Add data to your sheet") sitting above both group
-                       labels — new by request, same 16px side inset every row in this view
-                       already shares. */
-                    .dt-wizard-page-head { margin: 0 16px 10px; }
-                    .dt-wizard-page-heading { margin: 0 0 2px; font-size: 12.5px; font-weight: 700; color: #173760; }
-                    .dt-wizard-page-subtext { margin: 0; font-size: 10px; color: #6b7686; line-height: 1.35; }
-                    /* Just the group label now (its own "Assisted"/"Manual" badge was removed by
-                       request) — still wrapped in its own row div rather than folded back into a
-                       bare label element, since that row is what carries the 16px side inset. */
-                    .dt-wizard-group-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 16px 4px; }
-                    .dt-wizard-group-label-row .dt-wizard-group-label { margin: 0; }
-                    .dt-wizard-group-label-row-spaced { margin-top: 13px; }
-                    .dt-wizard-group-label { font-size: 10px; font-weight: 700; color: #6b7686; }
-                    /* No overflow:hidden (unlike .fb-box) — deliberately: Formula Picker's own
+                    /* Formula Picker is this view's only permanent content now — fills
+                       #dtDownloadBody at full height, no page router, nothing to switch between.
+                       No overflow:hidden (unlike .fb-box) — deliberately: Formula Picker's own
                        ~700-item metric dropdown (.fn-suggest-list, position:absolute) needs to drop
-                       past this card's own bounds without being clipped. No child here paints a
-                       background flush to the card's own edge, so the rounded corners stay clean
-                       without it. */
-                    .dt-wizard-card { background: #fff; border: 1.5px solid #e6eaf0; border-radius: 12px; display: flex; flex-direction: column; min-height: 0; transition: opacity .15s ease; }
-                    /* Gap between the TableGPT and Excel Outline cards now that they're split
-                       apart (used to be the removed .dt-wizard-card-divider's own margin). */
-                    .dt-wizard-card + .dt-wizard-card { margin-top: 6px; }
-                    /* Hovering any one of the three main-page entry cards dims the OTHER two —
-                       :has() on the shared #dtWizardMainPage ancestor is what lets this reach a
-                       card that comes BEFORE the hovered one too, which a plain ~ sibling
-                       combinator can't do (only selects siblings that come after). Each card is
-                       excluded from its own hovered rule by the trailing :not(:hover), so it never
-                       dims itself. */
-                    #dtWizardMainPage:has(#dtWizardAiCard:hover) .dt-wizard-card:not(:hover),
-                    #dtWizardMainPage:has(#dtWizardExcelCard:hover) .dt-wizard-card:not(:hover),
-                    #dtWizardMainPage:has(#dtWizardFormulaCard:hover) .dt-wizard-card:not(:hover) {
-                        opacity: 0.45;
-                    }
-                    /* Content-sized on the main page (two static entry cards, nothing needs to
-                       stretch) — only a sub-page's OWN content (e.g. #dtChatDock on the TableGPT
-                       page) ever needs flex:1. */
-                    #dtWizardMainPage .dt-wizard-card { flex: 0 0 auto; }
-                    /* The main page's three cards can add up to more height than the task pane
-                       has room for, and nothing here was scrollable — content below the fold was
-                       just unreachable. overflow-y:auto scoped to this one page only; the other
-                       three pages
-                       (#dtWizardFormulaGptPage/#dtWizardSkeletonPage/#dtWizardFormulaPickerPage)
-                       already manage their own internal scrolling lower down their own tree
-                       (#chatStream, #dtSkeletonPreviewPane) and don't need this on the page itself. */
-                    #dtWizardMainPage { overflow-y: auto; }
-                    /* Back button + (optional) page label, shared by all three sub-pages. */
-                    .dt-wizard-page-header { display: flex; align-items: center; gap: 10px; padding: 0 16px 10px; flex: 0 0 auto; }
-                    /* Formula Picker's own header lives INSIDE #dtWizardFormulaPickerCard (first
-                       child, see its own HTML comment) rather than as a separate strip above the
-                       card — top padding added since .fb-body's own 16px top padding (once
-                       #dtFormulaModePanel is reparented in right after this) no longer provides it. */
-                    #dtWizardFormulaPickerCard .dt-wizard-page-header { padding-top: 14px; }
-                    /* Navy, not TableGPT's blue (.dt-teaser-title) — this is Formula Picker's own
-                       plain name, not a TableGPT element. */
-                    .dt-wizard-page-title { font-size: 11.5px; font-weight: 700; color: #173760; }
-                    /* Larger than the Back button next to it. Left-aligned (not centered — centering
-                       within the remaining space after Back pushed it too far right) so it sits
-                       just after Back with its own normal gap instead. */
-                    #dtWizardFormulaPickerCard .dt-wizard-page-title { flex: 1; text-align: left; font-size: 13.5px; }
-                    /* The icon+name row stays on the main-page teaser (#dtWizardFormulaCard) by
-                       request; hidden once #dtFormulaModePanel is reparented onto its own full page
-                       (#dtWizardFormulaPickerCard), where the page's own header above already shows
-                       the plain name next to Back instead — no icon there, and no repeated title. */
-                    #dtWizardFormulaPickerCard .fb-panel-title-row { display: none; }
-                    /* Plain clickable text, not a bordered/filled button — just color + weight, no
-                       box of its own. */
-                    .dt-wizard-back-btn {
-                        flex-shrink: 0; display: inline-flex; align-items: center; gap: 4px;
-                        margin: 0; padding: 0; box-shadow: none; border: none; background: none;
-                        color: #173760; font-size: 10.5px; font-weight: 700;
-                        font-family: inherit; cursor: pointer; transition: color .12s ease;
-                    }
-                    .dt-wizard-back-btn:hover { color: #2f6fd0; }
-                    .dt-wizard-page-hint { margin: 0 16px 10px; font-size: 10px; color: #6b7686; line-height: 1.4; }
-                    #dtTextModePanel { flex: 0 0 auto; padding: 6px 16px 10px; }
-                    /* Extra breathing room above the icon/title on the main-page teaser specifically
-                       — the full TableGPT page's own top padding (zeroed, see
-                       #dtWizardFormulaGptPage) is unrelated to this. */
-                    #dtWizardAiCard #dtTextModePanel { padding-top: 12px; }
-                    /* Same hover highlight #dtExcelOutlineCard gives its own row, applied directly on
-                       THIS container's existing bounds rather than an inset padded box of its own
-                       like that card has — by request, no extra padding added just for this. Scoped
-                       to the main-page teaser slot only (#dtWizardAiCard) — once reparented onto the
-                       full TableGPT page this is the active composer, not a clickable "open" row,
-                       so no hover treatment there. */
-                    #dtWizardAiCard #dtTextModePanel:hover { background: #f0f5ff; border-radius: 10px; }
-                    /* Same treatment for Formula Picker's own main-page card — #dtWizardFormulaCard
-                       is already the main-page-only slot (the full page uses the separate
-                       #dtWizardFormulaPickerCard), so no extra scoping needed here. */
-                    #dtWizardFormulaCard:hover { background: #f0f5ff; }
+                       past this card's own bounds without being clipped.
+                       No longer a separate rounded/bordered card floating with a gap around it
+                       (#dtDownloadBody's own padding below used to create that gap) — now a single
+                       flat, square-cornered surface filling the full window immediately below the
+                       "Data Wizard" title bar (.fb-header), same edge-to-edge treatment .fb-box
+                       itself already gets for this view. */
+                    .dt-wizard-card { background: #fff; border: none; border-radius: 0; display: flex; flex-direction: column; min-height: 0; flex: 1; }
                     /* Gap/padding trimmed from .fb-body's own defaults (14px gap, 16px all round) —
                        scoped to this panel specifically, not the shared .fb-body class other views
-                       (Feedback, Download Data) also use, since this is the one with an Insert
-                       button that can clip out of reach below (see the scroll fix further down). */
-                    #dtFormulaModePanel { display: flex; flex-direction: column; gap: 10px; padding: 12px 16px; }
+                       (Feedback, Download Data) also use. flex:1/overflow-y:auto so this is the
+                       SCROLLING region (not #dtWizardFormulaCard itself), keeping Insert reachable
+                       by scroll regardless of how tall the live formula preview grows — reported
+                       live before this existed ("the insert formula button clipping out of
+                       bounds... unable to click it"). */
+                    #dtFormulaModePanel { display: flex; flex-direction: column; gap: 10px; padding: 12px 16px; flex: 1; min-height: 0; overflow-y: auto; }
                     #dtFormulaModePanel .fb-field { gap: 4px; }
-                    /* Scoped to the full page only (#dtWizardFormulaPickerCard) — on the main-page
-                       teaser slot (#dtWizardFormulaCard) this panel stays content-sized like every
-                       other teaser; only once reparented onto its own full page does it need to
-                       become the SCROLLING region, so the card's own header (Back + title) stays
-                       pinned above it instead of scrolling away too — same pattern
-                       #dtSkeletonPreviewPane already uses on the Skeleton page. Without this, once
-                       company/period are filled in and the live formula preview appears, the panel
-                       could grow past whatever height .fb-box's own overflow:hidden actually allows
-                       here, clipping Insert out of reach with no way to scroll to it — reported
-                       live ("the insert formula button clipping out of bounds... unable to click
-                       it"). */
-                    #dtWizardFormulaPickerCard { flex: 1; min-height: 0; }
-                    #dtWizardFormulaPickerCard #dtFormulaModePanel { flex: 1; min-height: 0; overflow-y: auto; }
-                    /* Where DataGPT's real #chatPanel gets reparented into — see dockChatPanel in
-                       taskpane.js. flex:1 so it fills #dtWizardFormulaGptPage above the composer;
-                       #chatPanel's own position:fixed is overridden back to a plain FLAT in-flow
-                       block (see body[data-view="downloadtable"] #chatPanel.dt-docked further down)
-                       — the "chat window" (the panel/stream) stays flat; only the composer BOX below
-                       it keeps a floating/shadowed card look (.dt-composer-box, unchanged). None of
-                       #chatPanel's content/bubble CSS needs any changes, those classes are generic,
-                       not scoped to the standalone panel. */
-                    #dtChatDock { flex: 1; min-height: 0; flex-direction: column; }
-                    /* display:flex now set here, not toggled from JS — this pane is always present
-                       on its own dedicated Skeleton page (see #dtWizardSkeletonPage); its CHILDREN
-                       (#dtSkeletonPreview/#dtSkeletonPreviewTable/#dtSkeletonInsertBtn) already each
-                       manage their own visibility (renderSkeletonPreview/renderSkeletonPreviewTable/
-                       setInsertReady in taskpane.js), so an empty pane just renders as blank padded
-                       space under the page's own static instruction line — no separate "is anything
-                       active" gate needed now that it's not sharing a card with chat/Formula Picker. */
-                    #dtSkeletonPreviewPane { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow-y: auto; padding: 16px; gap: 6px; }
-                    /* position:relative, not static — #chatThreadMenu (the thread-history drawer)
-                       is position:absolute;inset:0 and needs #chatPanel itself as its positioned
-                       ancestor (see its own HTML comment) to anchor correctly; relative behaves
-                       exactly like static for this element's own place in the page's normal flow
-                       (no top/left offset is set), it just also re-establishes that positioning
-                       context, which plain `static` does not. Confirmed live: with `static` here,
-                       the drawer silently anchored to some ancestor further up the tree instead —
-                       the hamburger's own icon still toggled to a cross, but the drawer itself never
-                       visibly opened. */
-                    body[data-view="downloadtable"] #chatPanel.dt-docked {
-                        /* top/right reset to 0 — #chatPanel's own base rule sets top:52px;right:12px
-                           for its floating standalone position, harmless under position:static
-                           (which ignores offsets entirely) but NOT under relative, which respects
-                           them — left as inherited, this silently pushed the whole docked panel down
-                           52px, reading as unwanted padding at the top of the chat window. */
-                        position: relative; top: 0; right: 0;
-                        width: 100%; height: 100%; max-width: 100%; max-height: 100%;
-                        border: none; border-radius: 0; box-shadow: none; flex: 1; min-height: 0;
-                    }
-                    /* Table Builder has its own dedicated chat entry point ("Open Chat" below) — the
-                       floating fab would be a second, confusing way to reach the same single docked
-                       instance, so it's hidden on this view entirely (same convention
-                       body[data-view="datagpt"] #chatFab already uses). */
+                    /* TableGPT's own dedicated composer — lives outside #dtWizardFormulaCard
+                       entirely now (see #dtTextModePanelHome/#dtTableGptFab's own HTML comments),
+                       reparented into the floating #chatPanel only once its bubble opens. */
+                    #dtTextModePanel { flex: 0 0 auto; padding: 6px 16px 10px; }
+                    /* Where DataGPT's real #chatPanel lives while TableGPT's bubble is open — see
+                       openTableGptBubble in taskpane.js. Its CONTENT is re-dressed here (DataGPT's
+                       own chat-header/chat-composer hidden, TableGPT's own #dtTextModePanel
+                       appended in their place), and its GEOMETRY is overridden just below. */
                     body[data-view="downloadtable"] #chatFab { display: none !important; }
-                    /* Docked-only chrome simplification — see #chatDockedToolbar's own HTML comment
-                       for the reparent mechanism. The title bar is genuinely removed (not just
-                       hidden-but-present as an empty colored strip): zero height/padding, so the
-                       stream starts right at the panel's own top edge. DataGPT's own composer card
-                       (#chatInput/#chatSend, the Manual/Auto mode switcher, and the — while docked,
-                       inactive; its own poller is never started here — selection indicator, all now
-                       nested inside .chat-composer, see that element's own HTML comment) is hidden
-                       as ONE unit while docked — Table Builder's OWN composer (#dtTextModePanel,
-                       stays visible throughout, never hidden) is the one input surface used for
-                       every message, first or tenth, not swapped out for a different-looking box
-                       once chat opens; docked turns are always auto-apply regardless of the
-                       Manual/Auto preference (see effectiveAutoApply in taskpane.js) either way. See
-                       dockChatPanel's own comment in taskpane.js. */
-                    body[data-view="downloadtable"] #chatPanel.dt-docked .chat-header { display: none; }
-                    body[data-view="downloadtable"] #chatPanel.dt-docked .chat-composer { display: none; }
-                    /* Docked-only Back button — hidden by default (base rule just below; the
-                       standalone DataGPT view never shows it, nothing to go "back" from there), shown
-                       only once actually docked inside Table Builder, in the SAME row as the thread
-                       title (#chatToolbarTitle, same .chat-docked-toolbar) rather than a separate
-                       header strip above it. Text "← Back", not a bare ✕ — same action/label as the
-                       other two wizard pages' own Back buttons, and same plain-text treatment (no
-                       bordered/filled button box) as .dt-wizard-back-btn. */
+                    body[data-view="downloadtable"] #chatPanel.dt-tablegpt-bubble .chat-header { display: none; }
+                    body[data-view="downloadtable"] #chatPanel.dt-tablegpt-bubble .chat-composer { display: none; }
+                    /* Full-window, not a floating rounded card: the bubble now fills everything
+                       below the Data Wizard title bar (.fb-header) edge to edge — no radius, no
+                       border, no shadow, no inset — the same flat treatment
+                       body[data-view="datagpt"] #chatPanel already gets, just starting below that
+                       bar instead of at the viewport top.
+                       `top` is deliberately NOT declared here: openTableGptBubble measures the real
+                       .fb-header's own rendered bottom edge and sets it inline, so this never
+                       hardcodes a header height that would silently drift if .fb-header's padding
+                       or font-size changed. If that measurement somehow can't run, the base
+                       #chatPanel rule's own top:52px applies — slightly too low, leaving a gap,
+                       but never covering the title bar. */
+                    body[data-view="downloadtable"] #chatPanel.dt-tablegpt-bubble {
+                        left: 0; right: 0; bottom: 0;
+                        width: auto; max-width: none;
+                        height: auto; max-height: none;
+                        border: none; border-radius: 0; box-shadow: none;
+                    }
+                    /* "✕ Close" in effect (the bubble just hides, nothing to go "back" to any
+                       more), shown in the same row as the thread title (#chatToolbarTitle, same
+                       .chat-docked-toolbar) rather than a separate header strip above it. */
                     #chatDockedCloseBtn { display: none; }
-                    body[data-view="downloadtable"] #chatPanel.dt-docked #chatDockedCloseBtn {
+                    body[data-view="downloadtable"] #chatPanel.dt-tablegpt-bubble #chatDockedCloseBtn {
                         display: inline-flex; align-items: center; gap: 3px;
                         width: auto; height: auto; padding: 0; margin: 0; font-size: 10.5px; font-weight: 700; line-height: 1;
                         background: none; border: none; color: #173760;
                         cursor: pointer; box-shadow: none; font-family: inherit;
                         transition: color .12s ease;
                     }
-                    body[data-view="downloadtable"] #chatPanel.dt-docked #chatDockedCloseBtn:hover { color: #2f6fd0; }
-                    /* Back on the LEFT, thread title on the right — the reverse of this toolbar's own
-                       default order (title left, actions right), scoped to Table Builder's docked
-                       context only so the standalone DataGPT view (which never shows this button) is
+                    body[data-view="downloadtable"] #chatPanel.dt-tablegpt-bubble #chatDockedCloseBtn:hover { color: #2f6fd0; }
+                    /* Close on the LEFT, thread title on the right — the reverse of this toolbar's
+                       own default order (title left, actions right), scoped to the TableGPT bubble
+                       only so the standalone DataGPT view (which never shows this button) is
                        untouched. Pure visual reorder via flex `order` — DOM order (and therefore
                        taskpane.js's own reparenting logic) is unaffected. */
-                    body[data-view="downloadtable"] #chatPanel.dt-docked .chat-toolbar-actions { order: -1; }
-                    /* Nudged right of its default flush-left-after-Back position (a modest
-                       margin, not text-align:center — centering a flex:1 box that starts right
-                       after a left-aligned Back button overshoots visibly further right than
-                       true center, the same issue hit and corrected on the Formula Picker page's
-                       own title) and sized up past the Back button's 10.5px. */
-                    body[data-view="downloadtable"] #chatPanel.dt-docked .chat-toolbar-title {
+                    body[data-view="downloadtable"] #chatPanel.dt-tablegpt-bubble .chat-toolbar-actions { order: -1; }
+                    body[data-view="downloadtable"] #chatPanel.dt-tablegpt-bubble .chat-toolbar-title {
                         order: 1; margin-left: 16px; font-size: 13px;
                     }
                     /* position:relative + the same z-index .chat-header used to carry (1301, above
@@ -2025,18 +2834,18 @@
                     .chat-docked-toolbar .chat-thread-new-btn:hover { background: #eef3fb; }
                     .chat-docked-toolbar .chat-thread-btn:disabled:hover,
                     .chat-docked-toolbar .chat-thread-new-btn:disabled:hover { background: #fff; }
-                    /* Horizontal gutter between the window edges and the two cards' own borders —
-                       children (#dtTextModePanel/#dtExcelOutlineCard/.fb-body etc.) keep their own
-                       existing ~16px inset from the CARD's edge on top of this; this is the separate
-                       outer gap from the WINDOW's edge the cards didn't have before. */
-                    #dtDownloadBody { flex: 1; display: flex; flex-direction: column; min-height: 0; position: relative; padding: 0 10px; }
+                    /* No horizontal gutter any more — .dt-wizard-card is no longer a separate
+                       rounded/bordered card floating with a gap around it, so there's nothing left
+                       for this outer padding to visually separate it FROM; it now fills the window
+                       edge to edge, flush below .fb-header. Children (#dtTextModePanel/.fb-body
+                       etc.) keep their own existing ~16px inset from the card's own edge regardless. */
+                    #dtDownloadBody { flex: 1; display: flex; flex-direction: column; min-height: 0; position: relative; padding: 0; }
                     /* Light two-row "command bar" pill, ChatGPT-composer style — a plain single-line
                        input on top, a slim footer row below it holding the live selection indicator
                        (left) and the send button (right). Pinned at the top of the screen
                        (#dtTextModePanel is the FIRST child of #dtDownloadBody, Formula below it)
                        rather than floating in a layout sense. Reads as a raised module against the
-                       view's white background — a shade darker fill + shadow, no border — rather
-                       than an outlined chip like .dt-query-hint below. */
+                       view's white background — a shade darker fill + shadow, no border. */
                     .dt-composer-box {
                         display: flex; flex-direction: column; gap: 6px;
                         background: #f2f4f8; border-radius: 12px; padding: 6px 10px;
@@ -2080,7 +2889,7 @@
                        file sets margin-top:8px/margin-bottom:12px on EVERY button, which this row's
                        own height then had to carry (20px of phantom space, the real reason this
                        composer rendered far taller than DataGPT's, whose #chatSend/.chat-mode-btn
-                       both reset it). Same reset on .dt-query-hint below. */
+                       both reset it). */
                     .dt-composer-send {
                         flex-shrink: 0; width: 22px; height: 22px; padding: 0; margin: 0;
                         border: none; border-radius: 7px; background: #173760; color: #fff;
@@ -2090,50 +2899,7 @@
                     }
                     .dt-composer-send:hover { background: #1f4a80; }
                     .dt-composer-send:active { transform: scale(0.94); }
-                    /* Smaller composer specifically in the main-page teaser (#dtWizardAiCard) — by
-                       request, to give the "TableGPT" title above it more visual weight without
-                       the whole teaser growing. Scoped to this slot only (not a plain class override)
-                       so the SAME #dtTextModePanel reads at its full, normal size once reparented
-                       onto the actual TableGPT page — see dockChatPanel in taskpane.js. */
-                    #dtWizardAiCard .dt-composer-box { padding: 4px 8px; gap: 4px; box-shadow: none; }
-                    #dtWizardAiCard .dt-composer-input { font-size: 11px; }
-                    #dtWizardAiCard .dt-composer-send { width: 20px; height: 20px; font-size: 10px; }
-                    /* Just the input+send row in the main-page teaser — no footer (selection readout
-                       + New chat/history) here by request. It still shows once on the full
-                       TableGPT page (same #dtTextModePanel, reparented there — see dockChatPanel
-                       in taskpane.js), this only hides it in its #dtWizardAiCard slot. */
-                    #dtWizardAiCard .dt-composer-footer { display: none; }
                     .dt-composer-send:disabled { opacity: 0.55; cursor: default; }
-                    /* Preview of what a selected table skeleton resolved to (company/metrics/periods)
-                       — see #dtSkeletonPreview's own HTML comment. Same status-banner language as
-                       .fb-status's ok/err variants, plus a neutral "loading" state while
-                       tryGridSkeletonFastPath is still running. */
-                    .dt-skeleton-preview { display: flex; align-items: center; padding: 8px 10px; border-radius: 8px; font-size: 10.5px; line-height: 1.4; }
-                    .dt-skeleton-preview.loading { background: #f5f7fa; color: #6b7686; border: 1px solid #e6eaf0; }
-                    .dt-skeleton-preview.ready { background: #eafaf0; color: #1a7a3d; border: 1px solid #bfe8cf; }
-                    .dt-skeleton-preview.err { background: #fff0f0; color: #b80000; border: 1px solid #f3caca; }
-                    /* The resolved skeleton rendered as an actual mini table (renderSkeletonPreviewTable
-                       in taskpane.js) — same mono/grid-preview convention DESIGN_SYSTEM.md already
-                       calls for ("cell addresses, SQL, grid previews"), not prose. Lives in
-                       #dtSkeletonPreviewPane now (Formula's own vacated space, a real flex:1 area),
-                       not squeezed under the composer — sized generously (420px, same "comfortable
-                       preview" figure the query-hint's own GIF uses) before it needs its own
-                       internal scroll, with the pane's own scroll as a fallback past that. Both
-                       margin-top:0 here and above — the PANE's own `gap` spaces its two children
-                       now, not each one's individual margin (only one is ever visible at a time
-                       anyway, but keeping just one source of truth for the gap avoids doubling up
-                       whenever that stops being true). */
-                    .dt-skeleton-preview-table { border: 1px solid #e6eaf0; border-radius: 8px; overflow: auto; max-height: 420px; }
-                    .dt-skeleton-preview-table table { width: 100%; border-collapse: collapse; font-family: Consolas, Monaco, monospace; font-size: 10px; }
-                    .dt-skeleton-preview-table th, .dt-skeleton-preview-table td { padding: 5px 8px; text-align: left; border-bottom: 1px solid #eef1f5; white-space: nowrap; }
-                    .dt-skeleton-preview-table thead th { background: #f5f7fa; color: #173760; font-weight: 700; position: sticky; top: 0; }
-                    .dt-skeleton-preview-table td.num { text-align: right; color: #2c3744; }
-                    .dt-skeleton-preview-table tbody tr:last-child td { border-bottom: none; }
-                    /* Stand-in for a live formula cell — the raw "=GIA.GET(...)" text is a technical
-                       detail not worth spelling out in a preview; its full text is still available via
-                       the title tooltip for anyone curious. Same italic-glyph-as-icon convention as the
-                       Formula Picker's own "f" toggle/"i" hint icon elsewhere in this view. */
-                    .dt-skeleton-preview-fx { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; padding: 1px 5px; border-radius: 5px; background: #eef3fb; color: #173760; font-style: italic; font-weight: 700; font-size: 9.5px; }
                     #dtTextModePanel .fb-status { margin-top: 6px; }
                     /* Title bar (.fb-header is shared with other .fb-box views — e.g. Download
                        Data — so this is scoped to Table Builder only): just plain text "Data
@@ -2141,174 +2907,25 @@
                        .fb-header-title. */
                     body[data-view="downloadtable"] .fb-header { display: flex; align-items: center; gap: 8px; }
                     .fb-header-title { display: flex; align-items: center; gap: 8px; }
-                    /* Invisible now — the WHOLE Excel Table Outline card is clickable/hoverable
-                       (see dtExcelOutlineCardEl's own handlers in taskpane.js), so a separate "i"
-                       button is redundant. Kept at its ORIGINAL size (not display:none/0-sized),
-                       just transparent and un-clickable: positionQueryHintPreview still reads this
-                       element's own rect to place the hover popover, and collapsing it would shift
-                       that anchor and change the popover's position. */
-                    .dt-query-hint {
-                        display: flex; align-items: center; justify-content: center;
-                        width: 20px; height: 20px; padding: 0; margin: 0;
-                        background: transparent; border: none; border-radius: 50%;
-                        flex-shrink: 0; font-family: inherit; pointer-events: none; opacity: 0;
-                    }
-                    /* Grows DOWNWARD from dtQueryHint's own bottom-left corner — see the HTML's own
-                       comment on #dtQueryHintPreview for why position:fixed, not absolute. Closed by
-                       default: zero height, so it takes no layout space and can't intercept hover/
-                       click meant for whatever's visually underneath it until actually opened. */
-                    /* 560px wide — bigger than the GIF's own native 400x225 (it now upscales a
-                       little rather than rendering 1:1; a soft edge on a screen-recording GIF is a
-                       fair trade for it actually being readable). Height is 560 * 225/400 = 315,
-                       kept at that same 16:9 ratio so the image stretches rather than letterboxing.
-                       max-width still clamps to the viewport for a genuinely narrow/undocked pane —
-                       width: min(...) is what actually shrinks it there, since a plain "width"
-                       wouldn't. max-height open adds the usual small buffer over the computed 315px,
-                       not an exact match — a hair of slack is harmless, being short enough to clip
-                       the bottom row of frames is not. */
-                    /* The actual bug behind "height keeps not increasing": the img was
-                       "width:100%; height:auto" — its SIZE was driven entirely by the box's width,
-                       so raising the box's own max-height only ever added blank padding around a GIF
-                       that never got any bigger. Flipped here: the img now has an explicit HEIGHT
-                       (the real size control) and "width:auto", so it computes its OWN width from
-                       its native 400:225 aspect ratio — the box is "width:fit-content" so it hugs
-                       whatever that comes out to, clamped by max-width only as a narrow-pane safety
-                       net (img's own max-width:100% then keeps both dimensions shrinking together
-                       if that clamp ever binds, never stretching/distorting). Raising the img's own
-                       height is now what actually makes the visible GIF bigger. */
-                    .dt-query-hint-preview {
-                        position: fixed; z-index: 60; width: fit-content; max-width: calc(100vw - 24px);
-                        display: flex; flex-direction: column; align-items: stretch;
-                        background: #fff; border: 1px solid #e6eaf0; border-radius: 10px;
-                        box-shadow: 0 10px 28px rgba(23,55,96,0.22);
-                        overflow: hidden; max-height: 0; opacity: 0; pointer-events: none;
-                        transition: max-height .2s ease, opacity .15s ease;
-                    }
-                    /* The "Use the formula module..." text that used to live on the trigger chip
-                       itself (see #dtQueryHint's own comment) — shown once, INSIDE the popup, right
-                       above the clip. Its rendered height is measured in JS (positionQueryHintPreview)
-                       and folded into the popup's own max-height/the video's own available space, so
-                       adding this line doesn't push the video past the bottom of the window. */
-                    .dt-query-hint-preview-caption {
-                        padding: 10px 14px 8px; font-size: 11.5px; line-height: 1.4; color: #45516b;
-                        border-bottom: 1px solid #eef1f5; text-align: left; flex-shrink: 0;
-                    }
-                    /* max-height here is only a FALLBACK default (if positionQueryHintPreview's own
-                       inline style somehow never runs) — the real, viewport-aware target is set in
-                       JS on every open, since a flat number here clipped against the window's own
-                       bottom edge the moment the hint's position left less room than this assumed.
-                       Same story for the img's height just below: no fixed value in CSS any more,
-                       JS sets it per-open to whatever actually fits. */
-                    .dt-query-hint-preview.dt-query-hint-preview-open { max-height: 434px; opacity: 1; pointer-events: auto; }
-                    .dt-query-hint-preview video { display: block; width: auto; max-width: 100%; margin: 0 auto; }
-                    @media (prefers-reduced-motion: reduce) { .dt-query-hint-preview { transition: none; } }
 
                     /* Live Formula preview (Formula Picker's 4th field) — same box as every other
                        .fb-input, but readonly/monospace, per DESIGN_SYSTEM.md's own convention for
                        literal data (cell refs, SQL, formulas) rather than prose. */
                     .fb-formula-preview { font-family: Consolas, Monaco, monospace; font-size: 10px; color: #2c3744; background: #f5f7fa; cursor: text; }
 
-                    /* ── TableGPT teaser ── icon+title+description above the composer, both living
-                       on the main page by request (not a plain static label) inside #dtWizardAiCard.
-                       Accented with the SAME blue DataGPT's own header uses (#2f6fd0, paired with
-                       navy #173760 — see .chat-header below), not a separate color of its own, so
-                       TableGPT reads as "the same assistant" everywhere it appears. .dt-teaser-title/
-                       .dt-teaser-desc are also reused for Formula Picker's own entry row further down
-                       this file (#dtWizardFormulaCard) — same compact icon+title+desc shape, there in
-                       navy via .fb-panel-title instead of this blue. The mini thread-history popover
-                       and "compact bar" collapse state that used to live alongside this are gone —
-                       history lives permanently next to "New chat" in the composer's own footer now
-                       (see #dtComposerToolbarSlot), and nothing needs to hand space to Formula Picker
-                       any more since it's a full page of its own (see showWizardPage in taskpane.js). */
-                    .dt-teaser-open-area { display: block; cursor: pointer; }
-                    .dt-teaser-open-area:focus-visible { outline: none; }
-                    /* Hidden once #dtTextModePanel is reparented into #dtWizardFormulaGptPage (see
-                       dockChatPanel in taskpane.js) — that page shows the real chat's own thread
-                       name (inside #dtChatDock's own toolbar) instead, so the icon/title/desc here
-                       would just be repeated chrome. */
-                    #dtTextModePanel.dt-chat-docked .dt-teaser-open-area { display: none; }
-                    .dt-teaser-head { display: flex; align-items: center; gap: 6px; margin-bottom: 2px; }
-                    .dt-teaser-icon { color: #2f6fd0; font-size: 14px; line-height: 1; }
-                    .dt-teaser-title { font-size: 12.5px; font-weight: 700; color: #2f6fd0; }
-                    .dt-teaser-desc { font-size: 10px; color: #6b7686; margin: 0 0 5px; }
-                    /* No composer-specific color override here any more, in either the teaser or the
-                       full page — .dt-composer-box/.dt-composer-send's own base rules (below) are
-                       the original scheme for both, by request, rather than a blue TableGPT tint
-                       that used to apply only pre-dock. */
+                    /* No composer-specific color override here — .dt-composer-box/.dt-composer-send's
+                       own base rules (below) are the only scheme it ever uses, rather than a blue
+                       TableGPT tint. */
                     .dt-composer-toolbar-slot { display: flex; align-items: center; gap: 6px; margin-left: auto; }
                     /* Same light-chip treatment .chat-docked-toolbar's own copy of these buttons
-                       uses — identical styling in both homes, since dockChatPanel/undockChatPanel
-                       move the SAME two buttons between them rather than duplicating anything. */
+                       uses — identical styling in both homes, since openTableGptBubble/
+                       closeTableGptBubble move the SAME two buttons between them rather than
+                       duplicating anything. */
                     .dt-composer-toolbar-slot .chat-thread-btn,
                     .dt-composer-toolbar-slot .chat-thread-new-btn { background: #fff; border-color: #e6eaf0; color: #173760; margin: 0; }
                     .dt-composer-toolbar-slot .chat-thread-btn:hover,
                     .dt-composer-toolbar-slot .chat-thread-new-btn:hover { background: #eef3fb; }
 
-                    /* ── Excel Table Outline card — a separate, compact, always-visible entry point
-                       (both Formula Picker and full-chat states show it; never nested inside
-                       either). Plain navy/white, same as the rest of the app — purple is reserved
-                       for TableGPT only. De-boxed (no own background/border) — it's a flush row
-                       inside #dtWizardTopSection's own .dt-wizard-card now, not a second nested box
-                       floating inside that card. */
-                    /* No horizontal margin — unlike before, the hover highlight below now spans the
-                       FULL card width edge-to-edge (same as TableGPT's own teaser hover), with the
-                       16px inset moved onto padding instead so the CONTENT still lines up with
-                       everything else at 16px, just without a gap of unhighlighted space on either
-                       side of the hover box. */
-                    /* margin-bottom was dead (unhighlighted) space below the hover box — moved onto
-                       padding-bottom instead, so that same gap is now PART of the highlighted area
-                       and the box reaches all the way to the bottom of its own container. */
-                    #dtExcelOutlineCard {
-                        flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
-                        margin: 0; padding: 5px 16px 10px;
-                        border-radius: 10px;
-                        cursor: pointer; transition: background-color .12s ease;
-                    }
-                    #dtExcelOutlineCard:hover { background: #f0f5ff; }
-                    .dt-excel-icon { flex-shrink: 0; color: #1a7a3d; display: flex; }
-                    .dt-excel-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-                    .dt-excel-head-row { display: flex; align-items: center; gap: 6px; }
-                    /* flex:1/min-width:0 so the longer title wraps within the row instead of
-                       pushing the info button off to the side or overflowing the card. */
-                    .dt-excel-title { flex: 1; min-width: 0; font-size: 11px; font-weight: 700; color: #173760; line-height: 1.3; }
-                    /* Same small-caption tokens as .fb-panel-desc/.dt-teaser-desc elsewhere in this
-                       view — mirrors the one-line explainer the "Describe it"/"Lay it out in Excel"
-                       rows show in the reference layout this card's placement was modeled on. */
-                    .dt-excel-desc { font-size: 10px; color: #6b7686; line-height: 1.4; }
-                    /* "See how" link text — same blue already used for inline links elsewhere in this
-                       view (.fn-pick-hint, .dt-teaser-title) rather than a plain grey icon. Smaller
-                       than title/desc and shortened from "Show me how" — flex-shrink:0 + nowrap (it
-                       reads oddly split across two lines) means it doesn't shrink/wrap like the title/
-                       desc column next to it, so at narrow task-pane widths it's this element, not
-                       them, that overflows the card first if it's sized too generously. */
-                    .dt-excel-chevron { flex-shrink: 0; display: flex; align-items: center; gap: 2px; white-space: nowrap; color: #2f6fd0; font-size: 9px; font-weight: 700; }
-                    .dt-excel-chevron-arrow { line-height: 1; }
-                    /* Click/tap modal — simple centered overlay, same "floats above the page" shadow
-                       depth DESIGN_SYSTEM.md reserves for exactly this (a modal, a dropdown, the
-                       standalone chat panel). */
-                    .dt-excel-modal-backdrop {
-                        position: fixed; inset: 0; z-index: 1400; display: flex; align-items: center; justify-content: center;
-                        background: rgba(15,23,35,0.55); padding: 20px; box-sizing: border-box;
-                    }
-                    .dt-excel-modal {
-                        background: #fff; border-radius: 12px; max-width: 420px; width: 100%; max-height: 90vh; overflow-y: auto;
-                        box-shadow: 0 12px 36px rgba(0,0,0,0.22); padding: 16px; box-sizing: border-box;
-                    }
-                    /* padding-bottom, not margin-bottom: the video right after this collapses its
-                       own negative top margin into an adjoining sibling margin, which would pull
-                       the video up past this header by the difference between the two. Padding
-                       doesn't collapse, so the gap stays exactly 10px regardless. */
-                    .dt-excel-modal-head { display: flex; align-items: center; justify-content: space-between; padding-bottom: 10px; }
-                    .dt-excel-modal-head span { font-size: 12px; font-weight: 700; color: #173760; }
-                    .dt-excel-modal-close { background: none; border: none; box-shadow: none; margin: 0; padding: 0; width: 24px; height: 24px; font-size: 18px; line-height: 1; color: #6b7686; cursor: pointer; }
-                    .dt-excel-modal-close:hover { color: #173760; }
-                    /* Bleeds to the modal's own edges (negative margin = .dt-excel-modal's padding)
-                       instead of sitting inset within it like a framed box — the modal has no
-                       other full-bleed content, so this is the one place that padding gets undone.
-                       Top corners match the modal's own border-radius since the video now meets
-                       that edge directly; bottom corners stay square, there's content below. */
-                    .dt-excel-modal video { display: block; width: calc(100% + 32px); margin: -16px -16px 10px -16px; border-radius: 12px 12px 0 0; background: #f5f7fa; }
-                    .dt-excel-modal-steps { list-style: disc; margin: 0; padding-left: 18px; font-size: 10.5px; line-height: 1.6; color: #2c3744; }
                     /* Stylized radio "pills" for the destination picker — native radio input kept
                        for accessibility/keyboard use but visually hidden; the label itself is the
                        clickable, styled control, toggled via the sibling :checked selector so no JS
@@ -2611,10 +3228,10 @@
                 <style>
                     #chatFab {
                         display: block; margin: 14px 0 0 auto;
-                        background: linear-gradient(135deg, #173760, #d80404);
                         color: #fff; cursor: pointer; border: none;
                         border-radius: 22px; padding: 9px 16px; font-size: 13px; font-weight: 700;
                         font-family: Arial, sans-serif;
+                        background: linear-gradient(135deg, #173760, #d80404);
                         box-shadow: 0 0 14px rgba(216,4,4,0.45), 0 0 14px rgba(23,55,96,0.55), 0 4px 12px rgba(0,0,0,0.28);
                         animation: chatFabGlow 2.4s ease-in-out infinite;
                     }
@@ -2626,6 +3243,40 @@
                         0%, 100% { box-shadow: 0 0 12px rgba(216,4,4,0.35), 0 0 12px rgba(23,55,96,0.45), 0 4px 12px rgba(0,0,0,0.28); }
                         50%      { box-shadow: 0 0 20px rgba(216,4,4,0.55), 0 0 20px rgba(23,55,96,0.65), 0 4px 12px rgba(0,0,0,0.28); }
                     }
+                    /* TableGPT's entry point here, reverted to the teaser style (see #dtTableGptFab's
+                       own HTML comment): an "OR" divider under the Table Builder launch card, then a
+                       composer-look box that isn't itself functional — it just opens the real bubble
+                       on click, same as the old glowing FAB button did. */
+                    .dt-wizard-divider {
+                        display: flex; align-items: center; gap: 10px;
+                        margin: 14px 0; color: #9aa6b5; font-size: 10px; font-weight: 700;
+                        letter-spacing: .06em; text-transform: uppercase;
+                    }
+                    .dt-wizard-divider::before, .dt-wizard-divider::after {
+                        content: ""; flex: 1; height: 1px; background: #e3eaf4;
+                    }
+                    /* The detailed teaser card — title + subtitle + a composer-look box. The WHOLE
+                       card is the click target (#dtTableGptTeaserBtn), not just the box inside it. */
+                    .dt-tablegpt-teaser {
+                        display: flex; flex-direction: column; gap: 6px;
+                        background: #f8f9fb; border: 1px solid #eef1f5; border-radius: 14px;
+                        padding: 12px 14px; cursor: pointer;
+                        transition: box-shadow .12s ease, transform .12s ease;
+                    }
+                    .dt-tablegpt-teaser:hover {
+                        box-shadow: 0 2px 6px rgba(23,55,96,0.12), 0 10px 24px rgba(23,55,96,0.16);
+                    }
+                    .dt-tablegpt-teaser:active { transform: scale(0.99); }
+                    .dt-tablegpt-teaser-title {
+                        display: flex; align-items: center; gap: 6px;
+                        color: #2f6fd0; font-size: 14px; font-weight: 800;
+                    }
+                    .dt-tablegpt-teaser-sub { color: #6b7a8d; font-size: 11px; }
+                    /* Reuses .dt-composer-box/.dt-composer-row/.dt-composer-input/.dt-composer-send
+                       exactly (same visual shape as the real composer TableGPT opens into), so the
+                       teaser reads as a preview of that box rather than an unrelated control — it
+                       carries no click behaviour of its own, the card around it does. */
+                    .dt-composer-teaser-input { color: #9aa6b5; font-style: italic; }
                     #chatPanel {
                         position: fixed; top: 52px; right: 12px; z-index: 1100;
                         width: 440px; max-width: calc(100vw - 24px);
@@ -3041,13 +3692,14 @@
                         <!-- The thread bar: ACTIVE thread's name on the left, New chat / history on
                              the right, a rule along the bottom separating it from the stream. Its
                              two buttons used to live in .chat-header's own actions span and get
-                             REPARENTED here by dockChatPanel/undockChatPanel whenever Table Builder
-                             docked the panel; they live here permanently in BOTH views now, so there
-                             is one arrangement to style and nothing to move at runtime. Sits directly
-                             UNDER the title strip above (never over it), and ends up as the top strip
-                             of the docked area in Table Builder for free, since .chat-header is
-                             hidden entirely there (see .dt-docked .chat-header below) and so takes no
-                             height. #chatToolbarTitle's text is set by renderThreadList() in
+                             REPARENTED here by openTableGptBubble/closeTableGptBubble whenever Table
+                             Builder's TableGPT bubble opened; they live here permanently in BOTH
+                             views now, so there is one arrangement to style and nothing to move at
+                             runtime. Sits directly UNDER the title strip above (never over it), and
+                             ends up as the top strip of the TableGPT bubble for free, since
+                             .chat-header is hidden entirely there (see .dt-tablegpt-bubble
+                             .chat-header below) and so takes no height. #chatToolbarTitle's text is
+                             set by renderThreadList() in
                              taskpane.js — every switch/new/auto-rename path already calls it,
                              including the initial render, so there's no separate wiring to keep in
                              step. -->
@@ -3061,12 +3713,11 @@
                                 <button type="button" class="chat-thread-btn" id="chatThreadBtn" title="Chat history" aria-haspopup="true" aria-expanded="false">
                                     <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"></line><line x1="4" y1="12" x2="20" y2="12"></line><line x1="4" y1="18" x2="20" y2="18"></line></svg>
                                 </button>
-                                <!-- Docked-only (see the scoped CSS rule keyed off #chatPanel.dt-docked)
-                                     — the Back button, right in this same row as the thread title,
-                                     rather than a separate header row above it. Text, not a bare ✕,
-                                     since "Back" is the same action the other two wizard pages' own
-                                     Back buttons use — reads as one consistent affordance. -->
-                                <button type="button" class="chat-docked-close-btn" id="chatDockedCloseBtn" title="Back to the main page" aria-label="Back to the main page">&larr; Back</button>
+                                <!-- Shown only inside the TableGPT bubble (see the scoped CSS rule
+                                     keyed off #chatPanel.dt-tablegpt-bubble) — closes the bubble,
+                                     right in this same row as the thread title, rather than a
+                                     separate header row above it. -->
+                                <button type="button" class="chat-docked-close-btn" id="chatDockedCloseBtn" title="Close" aria-label="Close">&times; Close</button>
                             </span>
                         </div>
                         <!-- Dimming backdrop + a right-anchored sliding side drawer, not a small

@@ -761,6 +761,14 @@ async function refreshCurrentPriceCell() {
 // model after the workbook/taskpane is reopened) and again after every handleBuildModel run
 // (the fincode may have just changed to a different company).
 function startPriceRefreshTimer() {
+    // Guarded inside the function rather than at its two call sites (Office.onReady and
+    // handleBuildModel) because the function has no non-Excel purpose: refreshCurrentPriceCell
+    // reads the workbook's custom properties and worksheets through getExistingModelOwner and
+    // then WRITES "FM Valuation & DCF"!B{n}. Two instances doing that on 5-minute timers against
+    // one workbook is a real conflict, not a harmless duplicate. It is also the entry point to
+    // the stale-model path (getExistingModelOwner -> showStaleModelWarning -> deleteExistingModel,
+    // which REMOVES worksheets) — a prompt no user should ever meet inside the builder pop-up.
+    if (QD_DIALOG_MODE) return;
     if (_priceRefreshTimer) clearInterval(_priceRefreshTimer);
     _priceRefreshTimer = setInterval(refreshCurrentPriceCell, PRICE_REFRESH_INTERVAL_MS);
     refreshCurrentPriceCell(); // also refresh immediately rather than waiting a full interval
@@ -1017,6 +1025,21 @@ const DOWNLOADTABLE_SCHEMA_BASE_URL = "https://ir-reports.s3.ap-south-1.amazonaw
 // — kept in git for history/diffing, but never imported/bundled; the app always fetches the live
 // hosted copy so updating the mapping doesn't require an add-in redeploy.
 const TABLE_ENTITY_MAP_URL = "https://ir-feed.s3.ap-south-1.amazonaws.com/excel-addin-metadata/table-entity-map.json";
+// Same bucket/convention as TABLE_ENTITY_MAP_URL above — the Formula Picker's non-Company entity
+// support (Sector so far). src/taskpane/entity-registry.json in this repo is the reviewable
+// source; the live copy here is what's actually fetched (see getEntityRegistry near
+// getTableEntityMap). Also the single source GIA.ENTITY() itself reads at eval time, in
+// functions.js's own loadEntityRegistry — same file, two independent fetchers, same as how
+// metric-registry.json is read by both taskpane.js's Table Builder and functions.js's GET().
+const ENTITY_REGISTRY_URL = "https://ir-feed.s3.ap-south-1.amazonaws.com/excel-addin-metadata/entity-registry.json";
+// One-time-generated, human-reviewed metric descriptions (see tools/generate-metric-
+// descriptions.py) — a flat {key: {description}} map, keyed "<entity type>:<raw column/label/
+// metric name>" EXACTLY the way that script's own output already is (e.g. "Company:30 Day Avg
+// Volume", "PMS:total_clients", "Sector:<metric_name> | <category>"). Not yet uploaded is never
+// fatal — see getMetricDescriptions' own fail-open handling, same spirit as getEntityRegistry.
+// Deliberately has NO entry for Operational (its metrics aren't a fixed catalog at all — see the
+// tool's own module docstring) — those items just never get a description, by design.
+const METRIC_DESCRIPTIONS_URL = "https://ir-feed.s3.ap-south-1.amazonaws.com/excel-addin-metadata/metric-descriptions.json";
 // TEMPORARY, for testing — was "deepseek/deepseek-v4.1-flash", then "google/gemini-3.5-flash-lite".
 // Revert to one of those if this doesn't work out. Used by the Modify/Refresh/Add Columns flows
 // below (each passes no model to callQueryDataLLM, so they fall back to this default) — NOT by the
@@ -1052,6 +1075,25 @@ const DOWNLOADTABLE_PLAN_MODEL = "anthropic/claude-haiku-5.5";
 // NOTE: a model slug going dead is not hypothetical — re-check this one first if the symptom ever
 // comes back.
 const QD_INTENT_CLASSIFIER_MODEL = "anthropic/claude-haiku-5.5";
+// Hand-written, one-line-each descriptions of every non-Company entity-registry.json entity type,
+// fed to TableGPT's entity classifier (classifyEntityRequest/buildEntityClassifierCatalogText) —
+// deliberately NOT sourced from the registry's own "_comment" fields (long, technical,
+// table/column-naming maintainer prose, the opposite of what a small classifier prompt needs).
+// This is the one thing that has to be kept up to hand, alongside entity-registry.json itself,
+// whenever a future entity type is added.
+const ENTITY_CLASSIFIER_BLURBS = {
+    "Sector": "Aggregated, sector-level financial metrics (e.g. total revenue, market cap) for one NSE/BSE industry sector as a whole — not an individual listed company.",
+    "PMS": "Portfolio Management Service providers — AUM, client count, net flows, by PMS provider name.",
+    "MTF": "Margin Trading Facility — broker-wise quantity/amount financed under MTF.",
+    "Bulk/Block Deals": "Individual bulk/block trade deal records — volume, trade price, deal value, by company or client name.",
+    "Mutual Fund Scheme": "Mutual-fund-scheme-level data, looked up by scheme name — not a listed company's own financials.",
+    "Earnings Calls": "When a listed company's next quarterly results CONFERENCE CALL is scheduled (symbol, sector, calendar ID, year/quarter) — not the reported financial figures themselves, and not whether the call is live right now.",
+    "Upcoming Results": "The DATE a listed company's results are expected to be announced, before they're actually reported — not the financial figures themselves once reported.",
+    "IPO": "IPO issue details — price band, issue size, subscription, listing date — for a company's IPO, by IPO/company name.",
+    "FII/DII Activity": "Market-wide daily FII/DII cash buy/sell/net activity — not scoped to any one company.",
+    "F&O": "Futures & Options contract-level data (price, open interest, volume) for one specific derivative contract (a ticker + expiry, optionally + strike/option type) — not a company's cash-market price or its financial-statement metrics.",
+    "Operational": "A listed company's own operational/business-dashboard metrics (e.g. segment revenue mix, capacity, volumes, other KPIs shown on its dashboard) — distinct from its standard financial-statement metrics (revenue, profit, EPS, etc.), which belong to Company Financials, not here.",
+};
 // Every written table reserves exactly this many rows above its header for title metadata (see
 // writeDownloadedTableToSheet and the preview-grid builder further down) — a fixed, predictable
 // offset so a future "find this table's tag from wherever the user clicked" step can just walk up
@@ -1121,7 +1163,34 @@ function logUsageEvent(userId, eventType) {
 // response (already stored in full under localStorage["membership"] at login) carries enterprise_id
 // whenever is_enterprise_member is true, confirmed live: {"is_enterprise_member":true,"enterprise_id":25,...}.
 // Shared by deductModelCost and fetchWalletHistory so both branch the same way.
+// Set ONLY in the builder dialog, from the identity the task pane pushes over messageChild as
+// soon as the dialog says it is ready. Needed because an Office dialog on desktop Excel is a
+// separate WebView instance, so localStorage is a different partition and the reads below come
+// back empty — which would silently bill every query to user_id: null rather than fail loudly.
+// Deliberately in-memory and never persisted: it is PII, and it is not ours to store. Also not
+// passed in the dialog URL for the same reason (URLs get logged).
+let qdIdentityOverride = null;
+
+// Resolved once the pane has pushed identity into the dialog (or once it is clear none is
+// coming). Declared out HERE, at module scope, rather than next to the dialog wiring that
+// assigns it: the only consumer — runGeneratedSql's send() — lives in a DIFFERENT (outer)
+// closure than the Formula Picker's element-presence guard, so a block-scoped declaration in
+// there would be invisible to it and throw "dtFnV4IdentityReady is not defined" on the first
+// query. Already-resolved by default, so in the pane awaiting it costs one microtask.
+let dtFnV4IdentityReady = Promise.resolve();
+
+// The full company list, as the task pane handed it over. Set ONLY in the builder dialog, from
+// the same `ready` handshake that carries identity. getCompanyNames() must never be called in the
+// dialog: cold it is up to 50 SEQUENTIAL /wallet/excel_run_query calls, and runGeneratedSql
+// serialises every SQL call process-wide behind qdSqlQueueTail — so a cold call there would stall
+// every picker query behind it. And the dialog IS cold by construction: it skips the startup
+// pre-warm, and on desktop Excel it is a separate WebView with its own localStorage partition.
+// The pane, by contrast, is warm almost always (refreshAutofillSheet pre-warms it at startup), so
+// over there the same call is a localStorage read.
+let qdCompanyNamesFromPane = null;
+
 function getWalletIdentity() {
+    if (qdIdentityOverride) return qdIdentityOverride;
     const user = JSON.parse(localStorage.getItem("user") || "{}");
     const membership = JSON.parse(localStorage.getItem("membership") || "{}");
     const isEnterprise = membership.is_enterprise_member === true && membership.enterprise_id != null;
@@ -1495,10 +1564,35 @@ async function checkLocalSession() {
 
 // Usage example
 window.addEventListener("DOMContentLoaded", () => {
+    if (QD_DIALOG_MODE) {
+        // The dialog does NOT re-run the session check, for two independent reasons.
+        //
+        // 1. It would not work. On desktop Excel the dialog is a separate WebView instance, so
+        //    localStorage is a different partition: savedUser/savedMembership read null,
+        //    checkLocalSession falls straight through to showing #loginScreen, and the user sees
+        //    the login form instead of the builder. Worse, that form's "Sign in with Google"
+        //    button calls displayDialogAsync — and a dialog cannot open a dialog, so it fails to
+        //    an alert().
+        // 2. Where storage IS shared (Excel on the web, same origin), it is actively dangerous:
+        //    checkLocalSession removeItem()s BOTH `user` and `membership` on any failure of its
+        //    check_membership POST, a transient network blip included. A flake in the dialog
+        //    would log the task pane out from under the user.
+        //
+        // Instead the parent pushes identity in over messageChild (it demonstrably has the
+        // session — it is the thing that opened us), and the three nested inline display:none
+        // wrappers are cleared directly here. "Did the parent send me a session?" is the correct
+        // question for a dialog anyway.
+        const member = document.getElementById("memberContent");
+        if (member) member.style.display = "block";
+        showAddinUI();
+        return;
+    }
     checkLocalSession();
     // Keeps the balance pill honest even when something else (another product, another
     // session) deducts from the same wallet_balance row — not just after a model this
     // add-in itself generated. refreshWalletBalance() already no-ops safely if not logged in.
+    // Not in the dialog: it would be a duplicate wallet POST every 60s for the pop-up's whole
+    // life, against a balance only the pane displays.
     setInterval(refreshWalletBalance, 60000);
 });
 
@@ -1512,15 +1606,21 @@ document.getElementById("logoutBtn").addEventListener("click", () => {
     document.getElementById("addinUI").style.display = "none";
     document.getElementById("logoutBtn").style.display = "none";
     document.getElementById("loginScreen").style.display = "flex";
-    // #chatFeature (the DataGPT chat fab + panel) is a SIBLING of #memberContent/#addinUI under
-    // #loginWrapper, NOT a descendant — confirmed by tracing the real HTML's div nesting (not
-    // just indentation): #addinUI's own div actually closes right after the profile/wallet/model
-    // UI, long before #chatFeature appears. Hiding memberContent/addinUI above never touches it.
-    // On the ribbon's "Ask DataGPT" view specifically, #chatPanel is ALSO `position:fixed;
-    // inset:0` (see taskpane.html's body[data-view="datagpt"] rule) — a full-viewport overlay
-    // that stays visually on top of the login screen this handler just tried to show, regardless
-    // of memberContent/addinUI's state. This is the actual reported bug: logging out while on
-    // that view left the chat panel covering the whole screen, looking like logout did nothing.
+    // #chatFeature (the DataGPT chat fab + panel) is a DIRECT CHILD of #addinUI — verified by
+    // stack-matching the real tags in taskpane.html (html > body > #loginWrapper > #memberContent
+    // > #addinUI > #chatFeature > #chatPanel), not by reading indentation. An earlier version of
+    // this comment claimed the opposite ("a SIBLING of #memberContent/#addinUI, NOT a
+    // descendant"), and that wrong claim cost a long debugging session: it is exactly why
+    // #chatFeature was missing from RIBBON_VIEW_ALLOWLIST.downloadtable, which silently hid the
+    // whole TableGPT bubble. Do not re-derive this from indentation — the markup is deeply nested
+    // and indentation lies about it in several places.
+    // Because of that nesting, hiding #addinUI above already hides the chat panel with it, so the
+    // explicit reset below is belt-and-braces rather than load-bearing — kept because it is also
+    // what restores #chatFab's own inline display for the post-reload "main" view, and because the
+    // reported bug it was added for (logging out on the "Ask DataGPT" view left #chatPanel — which
+    // is `position:fixed; inset:0` there, see taskpane.html's body[data-view="datagpt"] rule —
+    // covering the whole screen, so logout looked like it did nothing) is cheap to keep guarded
+    // against directly rather than via an inherited-visibility argument.
     const chatPanel = document.getElementById("chatPanel");
     if (chatPanel) chatPanel.style.display = "none";
     const chatFab = document.getElementById("chatFab");
@@ -1726,6 +1826,12 @@ async function fetchFinancialData() {
 
 // Initial load
 Office.onReady(() => {
+    // Two Excel.run calls (reading "Key Financials"/"Index" and the "Quarterly Data" used
+    // range) plus three fetches, none of which the dialog's builder uses — and note there is
+    // no info.host check here at all, so nothing else would stop it. The Excel.run calls would
+    // reject in a dialog and be swallowed by the catch at the bottom of fetchFinancialData,
+    // leaving #dataStatus reading "Error: …" for no reason; the fetches would just burn quota.
+    if (QD_DIALOG_MODE) return;
     fetchFinancialData();
 });
 
@@ -1742,6 +1848,47 @@ Office.onReady(() => {
 // sections (verified against the actual DOM — every section below really is a direct child, not
 // nested inside a shared wrapper), hiding everything else. "main" (the default — no ?view= at
 // all, or an unrecognized value) leaves everything exactly as it already renders today.
+// ── Dialog mode ────────────────────────────────────────────────────────────────────────────
+// The Formula Picker v4 table builder also runs in an Office DIALOG (a real pop-up window), to
+// escape the task pane's ~320-450px width — there is no API to widen a task pane, and a
+// row x column grid builder needs real width. That dialog loads THIS SAME taskpane.html with
+// `?view=downloadtable&mode=tablebuilder`, so every line of startup below runs a second time in
+// a context that CANNOT call Excel.run at all.
+//
+// Reusing view=downloadtable rather than inventing a new view key is deliberate: the entire v4
+// closure is gated on `view === "downloadtable"` further down (one `if`, ~9,300 lines), and that
+// same string is what skips the 104,000-cell validation clear a few lines into applyRibbonView.
+// A new key would have inherited neither.
+//
+// Read straight off location.search, like the four other ?view= reads in this file, each with
+// its own try/catch — see the note on applyRibbonView for why reading the URL beats reading
+// document.body.dataset (which races).
+const QD_DIALOG_MODE = (() => {
+    try { return new URLSearchParams(location.search).get("mode") === "tablebuilder"; }
+    catch (e) { return false; }
+})();
+
+// ── Dialog mode, part 2: neutralize functions.js's custom-function registration ─────────────
+// webpack bundles THREE deferred scripts into this one page — polyfill, taskpane, functions —
+// in that order (webpack.config.js's `chunks` list), deliberately, so the custom functions share
+// the task pane's SharedRuntime identity. Deferred scripts run in document order, so this module
+// body finishes before functions.js starts, which is the only reason the shim below can work.
+//
+// custom-functions-metadata-plugin appends a `CustomFunctions.associate(...)` call per
+// @customfunction tag to the TAIL of that bundle — 6 of them, generated, with no `typeof` guard
+// and no source line to put one on (confirmed verbatim in the built dist bundle). `CustomFunctions`
+// is not defined in a dialog context, so those calls would throw an uncaught ReferenceError at the
+// end of the functions bundle. Nothing in taskpane.js breaks (separate bundle, and the one thing
+// the page needs from functions.js — window.__giaGetBridge — is set long before the tail), but an
+// uncaught error on every pop-up open is not something to ship.
+//
+// Stubbed ONLY when genuinely absent, never over a real one: a dialog that does get the real
+// object is not the SharedRuntime page, so letting its registrations land locally and go nowhere
+// is strictly safer than replacing a host object out from under Office.js.
+if (QD_DIALOG_MODE && typeof CustomFunctions === "undefined") {
+    window.CustomFunctions = { associate: () => {} };
+}
+
 const RIBBON_VIEW_ALLOWLIST = {
     datagpt: ["chatFeature"],
     download: [
@@ -1762,7 +1909,21 @@ const RIBBON_VIEW_ALLOWLIST = {
     ],
     profile: ["profileSection", "profileExtras"],
     feedback: ["feedbackSection"],
-    downloadtable: ["downloadTableSection"], // "Query Data" (PROTOTYPE) — see the note near DOWNLOADTABLE_CATALOG_URL
+    // "Query Data" (PROTOTYPE) — see the note near DOWNLOADTABLE_CATALOG_URL.
+    //
+    // "chatFeature" is here because TableGPT's floating bubble IS DataGPT's real #chatPanel, shown
+    // in place (see openTableGptBubble in taskpane.js) — and #chatPanel is a child of #chatFeature,
+    // which is itself a DIRECT CHILD of #addinUI. Without it in this allowlist, the loop below set
+    // display:none on #chatFeature for this view, so openTableGptBubble's own
+    // `panel.style.display = "flex"` could never render anything: a child of a display:none parent
+    // stays invisible no matter what its own display is. The symptom was exact and misleading —
+    // clicking the launcher hid the launcher (the last line of openTableGptBubble) but opened no
+    // window, which reads as "the click does nothing" rather than "its container is hidden".
+    // DataGPT's OWN #chatFab, the other child of #chatFeature, stays hidden here independently via
+    // `body[data-view="downloadtable"] #chatFab { display: none !important; }` in taskpane.html, and
+    // #chatPanel's markup starts with inline display:none — so allowlisting the wrapper reveals
+    // nothing by itself; it only stops the wrapper from blocking its children.
+    downloadtable: ["downloadTableSection", "chatFeature"],
 };
 // Several login-success paths below unconditionally reveal #logoutBtn once #addinUI itself
 // becomes visible — this runs that reveal through the current ribbon view's allowlist instead,
@@ -1895,7 +2056,11 @@ let autofillActive = false; // true only while Query Data is the open view, this
 // channel for the re-apply that runs the moment the pane comes BACK. Each poll diffs against its
 // own stored baseline rather than against "what changed since the last tick", so a skipped
 // stretch delays detection until the next tick after the pane returns — it never loses it.
-let qdPaneHidden = false;
+// Starts TRUE in the dialog, which is the whole guard the three polls need: they already stand
+// down on `qdPaneHidden || qdExcelBusy > 0`, and in a dialog every tick's Excel.run would reject
+// forever. Nothing in the dialog ever sets it back to false — the visibility handlers that would
+// normally flip it are themselves skipped there (see their own QD_DIALOG_MODE guard).
+let qdPaneHidden = QD_DIALOG_MODE;
 
 // ── Excel request-channel contention gate ──
 // Office.js serves one request channel per host, and in Excel ON THE WEB every context.sync() is a
@@ -2027,6 +2192,24 @@ function applyRibbonView() {
     try { view = new URLSearchParams(location.search).get("view") || "main"; } catch (e) { /* malformed query string */ }
     console.log(`[QueryData timing][${QD_AUTOFILL_TAG}] applyRibbonView — view="${view}"`);
     document.body.dataset.view = view;
+    // Orthogonal to data-view, not a replacement for it: the builder dialog runs AS
+    // view="downloadtable" (that string gates the whole v4 closure further down, and skips the
+    // validation clear just below), so the only thing distinguishing it is this. CSS keys the
+    // pane-only chrome off it — see body[data-mode="tablebuilder"] in taskpane.html.
+    if (QD_DIALOG_MODE) {
+        document.body.dataset.mode = "tablebuilder";
+        // The pop-up's own title bar is drawn by Office, not by us: it reads
+        // "Message from add-in: <manifest DisplayName>" and there is no API to set, shorten or
+        // drop that prefix (a long-standing open feature request). The nearest thing we control
+        // is the card header immediately below it, so name the window there instead of leaving
+        // it reading "Data Wizard".
+        const hdr = document.querySelector(".fb-header-title span");
+        if (hdr) hdr.textContent = "Go India Stocks for Excel: Table Builder";
+        // Set for correctness (window/taskbar entry, and any host that ever does adopt it).
+        // NOT expected to change the Office title bar today — the open request to make Office
+        // use the page's HTML title is exactly that, still a request.
+        document.title = "Go India Stocks for Excel: Table Builder";
+    }
     // Cleared on every page load for every view EXCEPT "downloadtable" — never trusting the
     // PREVIOUS page to have cleaned up after itself, since that page's own cleanup
     // (visibilitychange/pagehide, see the design note above) is best-effort, not a guarantee.
@@ -2176,150 +2359,7 @@ function applyRibbonView() {
         const composerSelectionTextEl = document.getElementById("dtComposerSelectionText");
         const statusEl = document.getElementById("dtStatus");
         const generateBtn = document.getElementById("dtDownload");
-        const skeletonPreviewEl = document.getElementById("dtSkeletonPreview");
-        const skeletonPreviewTextEl = document.getElementById("dtSkeletonPreviewText");
-        const skeletonPreviewTableEl = document.getElementById("dtSkeletonPreviewTable");
-        const queryHint = document.getElementById("dtQueryHint");
-        const queryHintPreview = document.getElementById("dtQueryHintPreview");
-        const queryHintPreviewImg = document.getElementById("dtQueryHintPreviewImg");
-        const queryHintPreviewCaption = document.querySelector("#dtQueryHintPreview .dt-query-hint-preview-caption");
-        if (queryInput && composerSelectionEl && composerSelectionTextEl && statusEl && generateBtn
-            && queryHint && queryHintPreview && queryHintPreviewImg) {
-            // ── "Or select headers in your sheet" — progressive disclosure ──
-            // Pure teach-once case: selecting headers in the sheet works regardless of whether
-            // this is ever clicked, unlike hiding an actual CONTROL behind a FAB. Always just a
-            // compact "?" (see #dtQueryHint's own HTML comment) — the explanation text lives
-            // INSIDE the popup instead (#dtQueryHintPreview's own caption), shown only once
-            // actually opened, not on the trigger itself. Click-only (never hover) — hover fails
-            // on touch/keyboard and can trigger the clip just from a cursor passing over it while
-            // scanning the pane; a real <button> (see its own HTML comment) gets native
-            // Enter/Space activation for free, no custom keydown handler needed the way the old
-            // div/role="button" version required.
-            let queryHintOpen = false;
-            let queryHintSrcLoaded = false; // the clip is ~14MB — fetched once, the first time this actually opens, never eagerly on page load
-            // The img's own height when there's genuinely room for it below the hint — NOT a
-            // fixed size, since the hint sits near the bottom of the Download Data card, close to
-            // the bottom of the window itself. A flat 420px looked right the moment there happened
-            // to be ≥420px of room below the hint, and clipped against the actual browser/task-pane
-            // edge the moment there wasn't — this is exactly that bug. Recomputed on every open (and
-            // on resize, see below) against whatever room is ACTUALLY there right now, rather than
-            // assuming a size that only ever fit once.
-            const QD_HINT_PREVIEW_IDEAL_IMG_HEIGHT = 420;
-            const QD_HINT_PREVIEW_BOTTOM_MARGIN = 10; // breathing room kept clear above the very bottom of the window
-            const positionQueryHintPreview = () => {
-                const r = queryHint.getBoundingClientRect();
-                // The caption's own rendered height (see taskpane.html's own comment on
-                // .dt-query-hint-preview-caption) — measurable even while the popup itself is
-                // still closed (overflow:hidden on the PARENT clips what's painted, not the
-                // child's own layout size), so this is accurate on the very first open too.
-                const captionHeight = queryHintPreviewCaption ? queryHintPreviewCaption.offsetHeight : 0;
-                const availableBelow = window.innerHeight - r.bottom - QD_HINT_PREVIEW_BOTTOM_MARGIN - captionHeight;
-                // Never below 80px (still a usable, if modest, preview) even on a very short window
-                // — better than refusing to show anything at all.
-                const imgHeight = Math.max(80, Math.min(QD_HINT_PREVIEW_IDEAL_IMG_HEIGHT, availableBelow));
-                queryHintPreviewImg.style.height = `${imgHeight}px`;
-                // +14px over the image's own height, same small buffer the fixed CSS value used
-                // before — set here instead of in CSS now that the target height itself is dynamic.
-                // captionHeight folded in too, so the caption doesn't eat into the video's own
-                // target height from the box's perspective (positionQueryHintPreview already
-                // subtracted it from `availableBelow` above, for the SAME reason). Inline style
-                // overrides the open-state class's own max-height, but the transition still
-                // animates correctly: it's one value change per open(), from whatever the
-                // previously-rendered max-height was (0, when closed) to this new target, exactly
-                // the same way a class-driven change would animate.
-                queryHintPreview.style.maxHeight = `${imgHeight + captionHeight + 14}px`;
-                queryHintPreview.style.top = `${r.bottom}px`;
-                // Clamped so a hint sitting near the right edge of a narrow task pane never pushes
-                // the (fixed-width) popover itself off-screen to the right.
-                const width = queryHintPreview.offsetWidth || 747; // the img's width at its IDEAL height — only used if offsetWidth isn't measurable yet
-                queryHintPreview.style.left = `${Math.max(4, Math.min(r.left, window.innerWidth - width - 4))}px`;
-            };
-            const openQueryHintPreview = () => {
-                if (!queryHintSrcLoaded) { queryHintPreviewImg.src = "assets/table-builder-tutorial.mp4"; queryHintSrcLoaded = true; }
-                positionQueryHintPreview();
-                queryHintPreview.classList.add("dt-query-hint-preview-open");
-                queryHint.setAttribute("aria-expanded", "true");
-                queryHintOpen = true;
-                // Restart from the beginning on every open (a GIF would've looped the whole time it
-                // was open, however briefly) — rewind before play() rather than relying on autoplay,
-                // which only ever fires once on initial load. play() returns a promise that can
-                // reject (e.g. the popover closes again before the browser finishes starting
-                // playback) — swallow that, it's not an error worth surfacing.
-                try { queryHintPreviewImg.currentTime = 0; } catch { /* not seekable yet on first load */ }
-                queryHintPreviewImg.play().catch(() => {});
-            };
-            const closeQueryHintPreviewNow = () => {
-                queryHintPreview.classList.remove("dt-query-hint-preview-open");
-                // An INLINE style always beats a class-based rule, including the base (closed)
-                // class's own "max-height: 0" — so now that positionQueryHintPreview sets max-height
-                // inline on every open, removing the -open class alone would no longer collapse
-                // anything; it would just stay at whatever height was last set. Explicitly back to
-                // "0" here (not removeProperty) so the close transition still animates smoothly
-                // from the current open height down to 0, exactly as the class-only version did.
-                queryHintPreview.style.maxHeight = "0";
-                queryHint.setAttribute("aria-expanded", "false");
-                queryHintOpen = false;
-                queryHintPreviewImg.pause(); // stop decoding/playing while hidden — it was free with a GIF, it isn't with video
-            };
-            document.addEventListener("click", (ev) => {
-                if (queryHintOpen && !queryHint.contains(ev.target) && !queryHintPreview.contains(ev.target)) closeQueryHintPreviewNow();
-            });
-            window.addEventListener("resize", () => { if (queryHintPreview.classList.contains("dt-query-hint-preview-open")) positionQueryHintPreview(); });
-
-            // ── Excel Table Outline card — click/tap opens a modal with its own independent
-            // video, a short explanation and 3 steps. This card used to also trigger a hover
-            // popover (openQueryHintPreview); that trigger was removed by request below.
-            // openQueryHintPreview is now unreachable dead code, left in place rather than
-            // deleted since closeQueryHintPreviewNow (which shares its state) still has other
-            // callers elsewhere in this file (the document click-outside handler right below,
-            // and the grid-skeleton-detection poll's own defensive cleanup). -->
-            const dtExcelOutlineCardEl = document.getElementById("dtExcelOutlineCard");
-            const dtExcelModalBackdropEl = document.getElementById("dtExcelOutlineModalBackdrop");
-            const dtExcelModalVideoEl = document.getElementById("dtExcelOutlineModalVideo");
-            const dtExcelModalCloseEl = document.getElementById("dtExcelOutlineModalClose");
-            let dtExcelModalVideoLoaded = false;
-            const openExcelOutlineModal = () => {
-                if (!dtExcelModalBackdropEl) return;
-                if (queryHintOpen) closeQueryHintPreviewNow();
-                if (!dtExcelModalVideoLoaded && dtExcelModalVideoEl) { dtExcelModalVideoEl.src = "assets/table-builder-tutorial.mp4"; dtExcelModalVideoLoaded = true; }
-                dtExcelModalBackdropEl.style.display = "flex";
-                if (dtExcelModalVideoEl) {
-                    try { dtExcelModalVideoEl.currentTime = 0; } catch { /* not seekable yet on first load */ }
-                    dtExcelModalVideoEl.play().catch(() => {});
-                }
-            };
-            const closeExcelOutlineModal = () => {
-                if (!dtExcelModalBackdropEl) return;
-                dtExcelModalBackdropEl.style.display = "none";
-                if (dtExcelModalVideoEl) dtExcelModalVideoEl.pause();
-            };
-            // Clicking the row now navigates to the dedicated Skeleton page (#dtWizardSkeletonPage
-            // — see showWizardPage below) instead of opening the explainer modal directly; "See how"
-            // (#dtExcelSeeHow) keeps that modal as a separate popup, with stopPropagation so it
-            // doesn't also navigate the row underneath it.
-            if (dtExcelOutlineCardEl) {
-                // #dtQueryHint itself no longer has a click handler of its own — it's now
-                // invisible and pointer-events:none (see its own CSS comment), so every click
-                // anywhere on the card lands here, except "See how" below (stopPropagation).
-                dtExcelOutlineCardEl.addEventListener("click", () => showWizardPage("skeleton"));
-            }
-            const dtExcelSeeHowEl = document.getElementById("dtExcelSeeHow");
-            if (dtExcelSeeHowEl) {
-                dtExcelSeeHowEl.addEventListener("click", (e) => { e.stopPropagation(); openExcelOutlineModal(); });
-            }
-            // Same trigger, reachable from INSIDE the Skeleton page itself (#dtWizardSkeletonPage)
-            // now too — no stopPropagation needed here, this one isn't layered over a bigger
-            // clickable row the way the main-page card's own copy is.
-            const dtSkeletonSeeHowEl = document.getElementById("dtSkeletonSeeHow");
-            if (dtSkeletonSeeHowEl) {
-                dtSkeletonSeeHowEl.addEventListener("click", openExcelOutlineModal);
-            }
-            if (dtExcelModalCloseEl) dtExcelModalCloseEl.addEventListener("click", closeExcelOutlineModal);
-            if (dtExcelModalBackdropEl) dtExcelModalBackdropEl.addEventListener("click", (e) => { if (e.target === dtExcelModalBackdropEl) closeExcelOutlineModal(); });
-            document.addEventListener("keydown", (e) => {
-                if (e.key === "Escape" && dtExcelModalBackdropEl && dtExcelModalBackdropEl.style.display !== "none") closeExcelOutlineModal();
-            });
-
+        if (queryInput && composerSelectionEl && composerSelectionTextEl && statusEl && generateBtn) {
             const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
             const OPENROUTER_KEY = process.env.OPENROUTER_KEY; // injected at build time from .env — see webpack.config.js
 
@@ -2344,8 +2384,10 @@ function applyRibbonView() {
             // ── Formula + Text ───────────────────────────────────────────────────────────────
             // Formula replaces the standalone "Functions" ribbon button/view this session — same
             // company/metric/period picker, same =GIA.GET(company, metric, period) output, just
-            // merged in here instead of its own entry point. Now full pages of their own (see
-            // showWizardPage below) rather than two panels sharing a screen, so
+            // merged in here instead of its own entry point. TableGPT (#dtTextModePanel) and
+            // Formula Picker (#dtFormulaModePanel) never visually share a screen any more either —
+            // TableGPT lives in its own floating bubble (see openTableGptBubble further down),
+            // Formula Picker is this view's only permanent content — so
             // updateInputModeDimming's dimming (.dt-input-panel-dimmed — "which one will act when
             // the user submits") has nothing left to visibly contrast against; kept rather than torn
             // out of its several call sites, since it's a harmless no-op now, not a bug.
@@ -2353,13 +2395,26 @@ function applyRibbonView() {
             const dtFormulaModePanelEl = document.getElementById("dtFormulaModePanel");
             const updateInputModeDimming = () => {
                 if (!dtTextModePanelEl || !dtFormulaModePanelEl) return;
-                const usingText = !!(queryInput && queryInput.value.trim()) || gridQueryModeActive;
+                const usingText = !!(queryInput && queryInput.value.trim());
                 const usingFormula = !!(
                     (dtFnCompanyInput && dtFnCompanyInput.value.trim())
                     || dtFnCompanyCellRef // set by picking a cell — see its own declaration further down this closure
                 );
                 dtTextModePanelEl.classList.toggle("dt-input-panel-dimmed", usingFormula && !usingText);
-                dtFormulaModePanelEl.classList.toggle("dt-input-panel-dimmed", usingText && !usingFormula);
+                // The FORMULA panel is deliberately never dimmed any more — it is unconditionally
+                // un-dimmed here instead, and that is a bug fix, not a tidy-up.
+                //
+                // .dt-input-panel-dimmed is `opacity:.4; pointer-events:none`, and `usingFormula`
+                // above is derived PURELY from the legacy company field/cell-ref. The v4
+                // multi-axis flow never populates either (its selections live in dtFnV4State), so
+                // the moment anything sat in the chat composer, `usingText && !usingFormula`
+                // latched on and made the ENTIRE Formula Picker click-dead: every listener still
+                // attached, none of them ever reachable, nothing logged, no visible cause. That
+                // cost a long debugging session. TableGPT lives in its own floating bubble now and
+                // Formula Picker is this view's only permanent content, so there is nothing left
+                // here for the dimming to contrast against anyway — the comment above calling it
+                // "a harmless no-op" was true only for the opacity half.
+                dtFormulaModePanelEl.classList.remove("dt-input-panel-dimmed");
             };
             if (queryInput) {
                 queryInput.addEventListener("input", updateInputModeDimming);
@@ -2371,60 +2426,42 @@ function applyRibbonView() {
                 });
             }
 
-            // ── Wizard page router ─────────────────────────────────────────────────────────
-            // Exactly one of these four is ever display:flex at a time — the entire mechanism
-            // behind "clicking one of the three input methods opens its own full page, with a Back
-            // button to return," replacing the old single-page layout where docking chat or picking
-            // a metric collapsed a SIBLING to hand over its space. See each page's own HTML comment
-            // in taskpane.html for its contents.
-            const dtWizardPages = {
-                main: document.getElementById("dtWizardMainPage"),
-                formulagpt: document.getElementById("dtWizardFormulaGptPage"),
-                skeleton: document.getElementById("dtWizardSkeletonPage"),
-                formulapicker: document.getElementById("dtWizardFormulaPickerPage"),
-            };
-            // Tracked so other code (the grid-skeleton detection poll, below) can tell which page is
-            // CURRENTLY showing without re-reading every element's own style.display.
-            let currentWizardPage = "main";
-            const showWizardPage = (name) => {
-                currentWizardPage = name;
-                Object.entries(dtWizardPages).forEach(([key, el]) => {
-                    if (el) el.style.display = key === name ? "flex" : "none";
-                });
-            };
-
-            // ── Docking DataGPT's chat in place of Formula (see the plan file "Table Builder —
-            // dock DataGPT's chat in place of the Formula picker") ──
-            // The real #chatPanel (see __goiaChatBridge, set up in setupAskClaudeChat) is
-            // REPARENTED into #dtChatDock rather than a second chat engine being built — same DOM
-            // node, same JS state (history, any in-flight turn), only its CSS position changes (its
-            // own .dt-docked override in taskpane.html). "Docked" now simply means
-            // #dtWizardFormulaGptPage is the active wizard page (see showWizardPage above) — there's
-            // no more separate undocked-but-visible "teaser" state to distinguish it from.
-            const dtChatDockEl = document.getElementById("dtChatDock");
-            let dtChatIsDocked = false;
-            // The cycling example-prompt placeholder that used to animate in #dtQuery's own
-            // placeholder while "undocked" (and pause once docked) is gone — the composer now only
-            // ever exists on #dtWizardFormulaGptPage, which is always the "docked" state, so that
-            // animation would never actually run any more. #dtQuery's placeholder is just the plain
-            // static "Ask TableGPT anything…" string now, set directly in its HTML.
+            // ── TableGPT as a full-window panel ────────────────────────────────────────────
+            // Formula Picker is now this view's only permanent content (#dtFormulaModePanel lives
+            // directly in #dtWizardFormulaCard, never reparented) — TableGPT no longer competes for
+            // that space at all. It opens instead OVER it, reusing the EXACT mechanism DataGPT's
+            // own standalone chat already uses: the real #chatPanel (see __goiaChatBridge, set up
+            // in setupAskClaudeChat) just gets shown in place — no reparenting of #chatPanel itself
+            // is needed at all, since position:fixed doesn't care where in the DOM it lives. Only
+            // #dtTextModePanel (TableGPT's own dedicated composer, kept separate from DataGPT's by
+            // request) gets reparented, into #chatPanel itself, right after #chatStream, so it
+            // renders as the panel's own bottom composer the same way DataGPT's own .chat-composer
+            // normally would (which .dt-tablegpt-bubble hides instead).
             //
-            // #dtSkeletonPreviewPane no longer needs a show/hide toggle of its own either — it's
-            // always visible on its own dedicated Skeleton page now (see
-            // #dtWizardSkeletonPage/#dtSkeletonPreviewPane's own CSS comment in taskpane.html); its
-            // children already manage their own visibility, so computeSkeletonPreview/
-            // exitGridQueryMode no longer need their own skeletonTablePreviewActive flag either —
-            // removed, along with the updateFormulaCollapse/triggerFormulaGptAutoCollapse calls that
-            // were its only reason to exist.
+            // It is NOT a floating rounded card any more: .dt-tablegpt-bubble's own geometry rule
+            // in taskpane.html makes it fill everything below the Data Wizard title bar, edge to
+            // edge, and openTableGptBubble pins its top edge to that bar's real measured bottom
+            // (see dtWizardHeaderEl just below). Closing it returns to the Data Wizard screen —
+            // that is all closeTableGptBubble's hide actually means, since the Wizard was never
+            // torn down, just covered.
+            const dtTableGptFabEl = document.getElementById("dtTableGptFab");
+            // The teaser box itself — the actual click target (see its own HTML comment). The
+            // outer #dtTableGptFab also wraps the "OR" divider above it, which has no click
+            // behaviour of its own; only this inner element opens the bubble.
+            const dtTableGptTeaserBtnEl = document.getElementById("dtTableGptTeaserBtn");
+            // The Data Wizard's own navy title strip. Measured (rather than its height being
+            // hardcoded in CSS) so the panel's top edge stays exactly flush with it even if that
+            // bar's padding/font-size changes later. Scoped to #downloadTableSection because
+            // .fb-header is a shared class — other views (Download Data, Feedback) have their own.
+            const dtWizardHeaderEl = document.querySelector("#downloadTableSection .fb-header");
+            const dtTextModePanelHomeEl = document.getElementById("dtTextModePanelHome");
             // The real New-chat/chat-history buttons live in .chat-docked-toolbar by default (shared
             // with the standalone DataGPT view) — both reparented into #dtComposerToolbarSlot (in
-            // the TableGPT page's own composer footer) ONCE, here, permanently, rather than
-            // duplicating them (the same technique already used for the whole #chatPanel). Safe to
-            // leave here for the life of this page load: the standalone DataGPT view is a SEPARATE
-            // page load of its own (?view=datagpt, manifest.xml), so nothing else on THIS page load
-            // ever needs them back in .chat-docked-toolbar. Resolves "move history next to New
-            // chat" directly — there's no more separate teaser-only mini history popover now that
-            // TableGPT is a full page rather than something toggling inline on the main page.
+            // TableGPT's own composer footer) ONCE, here, permanently, rather than duplicating them
+            // (the same technique already used for the whole #chatPanel). Safe to leave here for the
+            // life of this page load: the standalone DataGPT view is a SEPARATE page load of its own
+            // (?view=datagpt, manifest.xml), so nothing else on THIS page load ever needs them back
+            // in .chat-docked-toolbar.
             const dtComposerToolbarSlotEl = document.getElementById("dtComposerToolbarSlot");
             const chatThreadNewBtnEl = document.getElementById("chatThreadNewBtn");
             const chatThreadBtnEl = document.getElementById("chatThreadBtn");
@@ -2433,143 +2470,94 @@ function applyRibbonView() {
                     dtComposerToolbarSlotEl.appendChild(btn);
                 }
             });
-            // Brings the chat to the foreground — ensures the Table-Builder-specific thread/context
-            // is active (never the main DataGPT panel's own conversation — see openThreadForContext),
-            // reparents the real #chatPanel into #dtChatDock, and navigates to its page. Returns
-            // false (no-op) only if the chat feature itself is unavailable (CHAT_ENABLED=false — see
-            // setupAskClaudeChat's own early return).
-            // The REAL teaser (icon/title/desc + composer) lives on the main page, inside
-            // #dtWizardAiCard, by request — not a plain static label. dockChatPanel reparents the
-            // WHOLE #dtTextModePanel node from there into #dtWizardFormulaGptPage (appended after
-            // #dtChatDock, so the composer ends up at the bottom below the stream) and adds
-            // .dt-chat-docked to hide its open-area chrome there (the page's own header already
-            // shows "TableGPT"); undockChatPanel moves it right back to its slot in
-            // #dtWizardAiCard, chrome restored, state untouched either way.
-            const dtWizardAiCardEl = document.getElementById("dtWizardAiCard");
-            const dtWizardFormulaGptPageEl = document.getElementById("dtWizardFormulaGptPage");
-            const dockChatPanel = () => {
+            // Opens the bubble — ensures the Table-Builder-specific thread/context is active (never
+            // the main DataGPT panel's own conversation — see openThreadForContext), shows the real
+            // #chatPanel floating in place, and moves #dtTextModePanel into it. Returns false
+            // (no-op) only if the chat feature itself is unavailable (CHAT_ENABLED=false — see
+            // setupAskClaudeChat's own early return). Harmless to call repeatedly — every reparent
+            // is guarded by a parentElement check, so an already-open bubble is a no-op.
+            const openTableGptBubble = () => {
                 const bridge = window.__goiaChatBridge;
-                if (!bridge || !dtChatDockEl || !dtWizardFormulaGptPageEl) return false;
-                bridge.openThreadForContext("tablebuilder");
-                if (bridge.panelEl.parentElement !== dtChatDockEl) dtChatDockEl.appendChild(bridge.panelEl);
-                bridge.panelEl.classList.add("dt-docked");
-                bridge.panelEl.style.display = "flex";
-                dtChatDockEl.style.display = "flex";
-                if (dtTextModePanelEl && dtTextModePanelEl.parentElement !== dtWizardFormulaGptPageEl) {
-                    dtWizardFormulaGptPageEl.appendChild(dtTextModePanelEl);
+                if (!bridge) return false;
+                // Wrapped in try/catch purely as a diagnostic: this used to fail completely
+                // silently if anything inside threw (the click listener below would just log to
+                // console, which nobody watches mid-Excel-session, so the symptom was
+                // indistinguishable from "the listener never fired at all"). Now any real failure
+                // here surfaces as a visible status message instead of vanishing.
+                try {
+                    bridge.openThreadForContext("tablebuilder");
+                    const panel = bridge.panelEl;
+                    const chatStreamEl = panel.querySelector("#chatStream");
+                    if (dtTextModePanelEl && dtTextModePanelEl.parentElement !== panel) {
+                        if (chatStreamEl) chatStreamEl.insertAdjacentElement("afterend", dtTextModePanelEl);
+                        else panel.appendChild(dtTextModePanelEl);
+                    }
+                    if (dtTextModePanelEl) dtTextModePanelEl.classList.add("dt-chat-docked");
+                    panel.classList.add("dt-tablegpt-bubble");
+                    // Pin the top edge flush under the Data Wizard title bar. Measured on every
+                    // open rather than once at setup: the pane can be resized (Excel lets the user
+                    // drag the task pane's width, which can rewrap that bar's content and change
+                    // its height) between one open and the next.
+                    if (dtWizardHeaderEl) {
+                        panel.style.top = `${Math.max(0, Math.round(dtWizardHeaderEl.getBoundingClientRect().bottom))}px`;
+                    }
+                    panel.style.display = "flex";
+                    if (dtTableGptFabEl) dtTableGptFabEl.style.display = "none";
+                    // TableGPT's OWN composer (#dtQuery/#dtDownload) stays visible and is the one input
+                    // surface used throughout — it's the SAME box for every message, first or tenth,
+                    // not swapped out for DataGPT's own composer. generateBtn's click handler already
+                    // opens the bubble unconditionally on every send (a harmless no-op once already
+                    // open) and keeps routing through intent triage, so no other change is needed to
+                    // keep using it here. DataGPT's own #chatInput/#chatSend (.chat-composer) is hidden
+                    // instead — see .dt-tablegpt-bubble .chat-composer in taskpane.html — redundant once
+                    // this composer is doing the job.
+                    return true;
+                } catch (e) {
+                    console.error("[TableGPT] openTableGptBubble failed:", e);
+                    showDtStatus("err", `TableGPT couldn't open: ${e.message}`);
+                    return false;
                 }
-                if (dtTextModePanelEl) dtTextModePanelEl.classList.add("dt-chat-docked");
-                dtChatIsDocked = true;
-                showWizardPage("formulagpt");
-                // Table Builder's OWN composer (#dtQuery/#dtDownload) stays visible and is the one
-                // input surface used throughout — it's the SAME box for every message, first or
-                // tenth, not swapped out for DataGPT's own composer. generateBtn's click handler
-                // already docks unconditionally on every send (a harmless no-op once already docked)
-                // and keeps routing through intent triage, so no other change is needed to keep
-                // using it here. DataGPT's own #chatInput/#chatSend (.chat-composer) is hidden
-                // instead — see .dt-docked .chat-composer in taskpane.html — redundant once this
-                // composer is doing the job.
-                return true;
             };
-            // "Backgrounds" the chat — hides it WITHOUT touching its thread/history/any in-flight
-            // turn (mirrors closePanel's own display-only toggle in setupAskClaudeChat, confirmed
-            // safe to do independently of it), moves the teaser back to its main-page slot, and
-            // returns to the main wizard page.
-            const undockChatPanel = () => {
+            // Closes the panel, returning to the Data Wizard screen underneath — which needs no
+            // restoring of its own, since opening TableGPT only ever COVERED it (full-window, over
+            // the top) rather than replacing or tearing it down. Hides WITHOUT touching the
+            // thread/history/any in-flight turn (mirrors closePanel's own display-only toggle in
+            // setupAskClaudeChat, confirmed safe to do independently of it), so reopening resumes
+            // the same conversation exactly where it left off. Also moves the composer back to its
+            // resting home and clears the inline `top` openTableGptBubble measured, leaving the
+            // element in a neutral state rather than one tied to this view's title-bar height.
+            const closeTableGptBubble = () => {
                 const bridge = window.__goiaChatBridge;
-                if (bridge && bridge.panelEl) { bridge.panelEl.style.display = "none"; bridge.panelEl.classList.remove("dt-docked"); }
-                if (dtChatDockEl) dtChatDockEl.style.display = "none";
+                if (bridge && bridge.panelEl) {
+                    bridge.panelEl.style.display = "none";
+                    bridge.panelEl.style.top = "";
+                    bridge.panelEl.classList.remove("dt-tablegpt-bubble");
+                }
                 if (dtTextModePanelEl) {
                     dtTextModePanelEl.classList.remove("dt-chat-docked");
-                    if (dtWizardAiCardEl && dtTextModePanelEl.parentElement !== dtWizardAiCardEl) {
-                        dtWizardAiCardEl.insertBefore(dtTextModePanelEl, dtWizardAiCardEl.firstChild);
+                    if (dtTextModePanelHomeEl && dtTextModePanelEl.parentElement !== dtTextModePanelHomeEl) {
+                        dtTextModePanelHomeEl.appendChild(dtTextModePanelEl);
                     }
                 }
-                dtChatIsDocked = false;
-                showWizardPage("main");
+                if (dtTableGptFabEl) dtTableGptFabEl.style.display = "";
             };
-            // #chatDockedCloseBtn is TableGPT's own Back button now — relabeled "← Back", shown in
-            // the same row as the thread title (see its own CSS/HTML comments) instead of a separate
-            // page header. No other back button for this page.
+            // #chatDockedCloseBtn is the bubble's own close control now (its label is "✕ Close" for
+            // this view, not "← Back" — there's no page to go back to any more), shown in the same
+            // row as the thread title (see its own CSS/HTML comments) instead of a separate header.
             const chatDockedCloseBtnEl = document.getElementById("chatDockedCloseBtn");
-            if (chatDockedCloseBtnEl) chatDockedCloseBtnEl.addEventListener("click", () => undockChatPanel());
-            // The open-area (icon/title/desc) inside the teaser — clicking it opens TableGPT the
-            // same way focusing/typing the composer or clicking Send already does (all three call
-            // dockChatPanel). A div+role="button" (not a real <button>), so Enter/Space are wired by
-            // hand to match real button semantics.
-            const dtTeaserOpenAreaEl = document.getElementById("dtTeaserOpenArea");
-            if (dtTeaserOpenAreaEl) {
-                const openFormulaGptPage = () => {
-                    if (!dockChatPanel()) { showDtStatus("err", "Chat isn't available right now."); return; }
+            if (chatDockedCloseBtnEl) chatDockedCloseBtnEl.addEventListener("click", () => closeTableGptBubble());
+            if (dtTableGptTeaserBtnEl) {
+                const dtFnOpenFromTeaser = () => {
+                    if (!openTableGptBubble()) { showDtStatus("err", "Chat isn't available right now."); return; }
                     if (queryInput) queryInput.focus();
                 };
-                dtTeaserOpenAreaEl.addEventListener("click", openFormulaGptPage);
-                dtTeaserOpenAreaEl.addEventListener("keydown", (e) => {
-                    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openFormulaGptPage(); }
-                });
-            }
-            // Focusing/typing the composer ALSO opens the page immediately (by request) — same
-            // dockChatPanel call, just a different trigger. Harmless to call repeatedly: dockChatPanel
-            // itself guards every reparent with a parentElement check.
-            if (queryInput) queryInput.addEventListener("focus", () => dockChatPanel());
-            // Clicking ANYWHERE in the teaser container — not just the open-area or the composer's
-            // own input/send — opens the page too (by request). #dtTextModePanel's own padding
-            // around those two sub-elements wasn't covered by either one's own click target before
-            // this. Guarded to only fire while still in its main-page slot (#dtWizardAiCard): once
-            // reparented onto the full TableGPT page, clicks inside it (e.g. into a different
-            // field, or a reparented New-chat/history button) should behave normally, not keep
-            // re-stealing focus back to the query input.
-            if (dtTextModePanelEl) {
-                dtTextModePanelEl.addEventListener("click", () => {
-                    if (dtWizardAiCardEl && dtTextModePanelEl.parentElement !== dtWizardAiCardEl) return;
-                    if (!dockChatPanel()) { showDtStatus("err", "Chat isn't available right now."); return; }
-                    if (queryInput) queryInput.focus();
-                });
-            }
-            const dtSkeletonBackBtnEl = document.getElementById("dtSkeletonBackBtn");
-            if (dtSkeletonBackBtnEl) dtSkeletonBackBtnEl.addEventListener("click", () => showWizardPage("main"));
-            // The REAL Formula Picker form lives on the main page, inside #dtWizardFormulaCard, by
-            // request — its own progressive disclosure already shows just the metric field until a
-            // pick is made, which IS the "teaser" shape naturally, no separate static row needed.
-            // Focusing the metric field reparents the WHOLE #dtFormulaModePanel node into
-            // #dtWizardFormulaPickerCard and navigates there; the page's own Back button moves it
-            // right back, state (any metric/company/period already picked) untouched either way.
-            const dtWizardFormulaCardEl = document.getElementById("dtWizardFormulaCard");
-            const dtWizardFormulaPickerCardEl = document.getElementById("dtWizardFormulaPickerCard");
-            // Assigned further down (inside the picker's own init block, once its fields exist) —
-            // the Back button below calls this so a formula already inserted doesn't linger on the
-            // main page's teaser view; declared here (outer scope) since the picker's own consts
-            // are block-scoped to that later `if`, invisible to this earlier listener otherwise.
-            let dtFnResetFormulaPicker = null;
-            const openFormulaPickerPage = () => {
-                if (dtFormulaModePanelEl && dtWizardFormulaPickerCardEl && dtFormulaModePanelEl.parentElement !== dtWizardFormulaPickerCardEl) {
-                    dtWizardFormulaPickerCardEl.appendChild(dtFormulaModePanelEl);
-                }
-                showWizardPage("formulapicker");
-            };
-            // Clicking ANYWHERE in the main-page slot (its own padding, the title/desc text, not
-            // just the metric input itself) opens the page too (by request). Attached to the SLOT
-            // (#dtWizardFormulaCard), not to #dtFormulaModePanel itself, so this can never fire once
-            // the panel's been reparented onto the full page — that slot sits empty from then on,
-            // so there's nothing left here to click.
-            if (dtWizardFormulaCardEl) {
-                dtWizardFormulaCardEl.addEventListener("click", () => {
-                    openFormulaPickerPage();
-                    const metricInput = document.getElementById("fnMetricInput");
-                    if (metricInput) metricInput.focus();
-                });
-            }
-            const dtFormulaPickerBackBtnEl = document.getElementById("dtFormulaPickerBackBtn");
-            if (dtFormulaPickerBackBtnEl) {
-                dtFormulaPickerBackBtnEl.addEventListener("click", () => {
-                    if (dtFormulaModePanelEl && dtWizardFormulaCardEl && dtFormulaModePanelEl.parentElement !== dtWizardFormulaCardEl) {
-                        dtWizardFormulaCardEl.appendChild(dtFormulaModePanelEl);
-                    }
-                    // Back always returns the teaser to its initial, nothing-picked shape — a
-                    // metric/company left filled in from a formula already inserted isn't a draft
-                    // worth resuming, it's just stale state the main page shouldn't show.
-                    if (dtFnResetFormulaPicker) dtFnResetFormulaPicker();
-                    showWizardPage("main");
+                dtTableGptTeaserBtnEl.addEventListener("click", dtFnOpenFromTeaser);
+                // role="button" on a <div> gets none of a real <button>'s built-in keyboard
+                // activation — wired by hand so Enter/Space still work.
+                dtTableGptTeaserBtnEl.addEventListener("keydown", (e) => {
+                    if (e.key !== "Enter" && e.key !== " ") return;
+                    e.preventDefault();
+                    dtFnOpenFromTeaser();
                 });
             }
             // Live "Cell X selected" / "Cell range X selected" readout — same wording/element
@@ -2597,7 +2585,12 @@ function applyRibbonView() {
             const dtFnCompanyCellRefPreview = document.getElementById("fnCompanyCellRefPreview");
             const dtFnCompanyRowEl = document.querySelector("#fnEntityField .fn-company-row");
             const dtFnMetricInputEl = document.getElementById("fnMetricInput");
-            const dtFnMetricListEl = document.getElementById("fnMetricList");
+            const dtFnMetricClearBtnEl = document.getElementById("fnMetricClearBtn");
+            const dtFnMetricModalBackdropEl = document.getElementById("fnMetricModalBackdrop");
+            const dtFnMetricModalCloseBtnEl = document.getElementById("fnMetricModalCloseBtn");
+            const dtFnMetricModalEntitySelectEl = document.getElementById("fnMetricModalEntitySelect");
+            const dtFnMetricModalSearchInputEl = document.getElementById("fnMetricModalSearchInput");
+            const dtFnMetricModalItemsEl = document.getElementById("fnMetricModalItems");
             const dtFnEntityFieldEl = document.getElementById("fnEntityField");
             const dtFnEntityLabelEl = document.getElementById("fnEntityLabel");
             const dtFnEntityUnsupportedEl = document.getElementById("fnEntityUnsupported");
@@ -2605,8 +2598,111 @@ function applyRibbonView() {
             const dtFnPeriodTypeSelectEl = document.getElementById("fnPeriodTypeSelect");
             const dtFnQuarterSelectEl = document.getElementById("fnQuarterSelect");
             const dtFnYearInput = document.getElementById("fnYearInput");
+            const dtFnEntityPeriodFieldEl = document.getElementById("fnEntityPeriodField");
+            const dtFnEntityPeriodSelectEl = document.getElementById("fnEntityPeriodSelect");
+            const dtFnEntityNameFieldEl = document.getElementById("fnEntityNameField");
+            const dtFnEntityNameLabelEl = document.getElementById("fnEntityNameLabel");
+            const dtFnEntityNameInputEl = document.getElementById("fnEntityNameInput");
+            const dtFnEntityNameListEl = document.getElementById("fnEntityNameList");
+            const dtFnDynamicMetricFieldEl = document.getElementById("fnDynamicMetricField");
+            const dtFnDynamicMetricInputEl = document.getElementById("fnDynamicMetricInput");
+            const dtFnDynamicMetricListEl = document.getElementById("fnDynamicMetricList");
             const dtFnStatusEl = document.getElementById("fnStatus");
             const dtFnInsertBtn = document.getElementById("fnInsertBtn");
+
+            // ══ v4 multi-axis state ════════════════════════════════════════════════════════
+            // Pure logic, zero DOM/network dependency — ported from the user's own working
+            // prototype (formula_picker_table_builder_v4_delivered.html), ONE axis-agnostic
+            // implementation (parameterized by axis key, never three separate copies) exactly
+            // as the prototype's own isLocked/toggleInSet/override functions already are.
+            //
+            // EVERY entity whose formula_picker_v4.enabled is true runs on this one model —
+            // there are no per-entity variants and no "tiers" any more. What differs between
+            // entities is purely DECLARED, in each one's own formula_picker_v4.axes object (see
+            // entity-registry.json's own _formula_picker_v4_axes documentation): per axis, a
+            // `mode` ("select" = really pickable | "coupled" = value rides along with each
+            // ticked metric | "none" = no such dimension), a `max` (null = unlimited, 1 = swap
+            // instead of add), and `grouped`. That object is copied onto the state below as
+            // `state.axes`, which is how this layer stays registry-free while still honouring
+            // registry policy — a new entity needing different rules is a registry edit, never
+            // a change in here.
+            //
+            // `onChange(action, payload)` is how this pure-logic layer talks back to the DOM
+            // layer that wires it up (built separately) — never calls a render function
+            // directly, so this block stays testable/verifiable on its own. Actions: "render"
+            // (re-render body+whatever modal is open), "override" (show the override panel for
+            // state.override.forKey), "reopen" (payload = axis key to open), "close" (dismiss
+            // the open modal).
+            const DT_V4_AXIS_KEYS = ["entities", "metrics", "periods"];
+            const DT_V4_AXIS_DEFAULT = { mode: "select", max: null, grouped: false };
+
+            const dtFnV4CreateState = (entityType, axes) => ({
+                entityType,
+                // Per-axis rules, straight off this entity type's own registry declaration (the
+                // DOM layer resolves + defaults them — see dtFnV4AxesFor). Held on the state so
+                // every function below can honour them without reaching for the registry.
+                axes: {
+                    entities: { ...DT_V4_AXIS_DEFAULT, ...((axes && axes.entities) || {}) },
+                    metrics: { ...DT_V4_AXIS_DEFAULT, ...((axes && axes.metrics) || {}) },
+                    periods: { ...DT_V4_AXIS_DEFAULT, ...((axes && axes.periods) || {}) },
+                },
+                // The checklist builder (axis Sets, override/locking, configExpanded,
+                // axesSwapped, tableViewActive, the one-shot startCell autofill) was removed once
+                // the tabulate sandbox became the ONLY surface. What's left is purely the
+                // sandbox's own state, below.
+                // Table-creation sandbox. Ordered ARRAYS, not Sets — a grid row/column IS a
+                // position. Each array's last element is always "" (the trailing "+ add" slot);
+                // capped by the same axis `max` the registry declares (see dtFnV4AxisMax), PLUS
+                // the currently fixed axis is always capped at 1 regardless (see gridFixedAxis
+                // below).
+                gridEntities: [""],
+                gridMetrics: [""],
+                gridPeriods: [""],
+                // True ONLY while gridEntities still holds the untouched, capped (first
+                // DT_V4_FILTER_ROWS_INTO_GRID) sample a filter Apply wrote — a rendering
+                // convenience, never a cap on what the filter actually matched. Insert reads
+                // this to write the FULL matched/ticked set instead of the on-screen sample (see
+                // dtFnV4GridFullFilteredEntities) — reported live: Apply said "5 of 156" and
+                // Insert wrote only the 5 shown. Cleared the instant that assumption stops
+                // holding: a manual edit to an entities cell, or "Use these rows" already having
+                // written the full set itself.
+                gridEntitiesFilterCapped: false,
+                // Which of the three is the single/fixed axis right now (matches the checklist's
+                // own "at most 2 axes multi-valued" rule — Excel is a flat grid, so exactly one
+                // axis must always be fixed). Companies+Metrics/Period-fixed is the default,
+                // matching the sandbox's original shape; switched via the fixed-axis pill's own
+                // "Fix:" selector (see dtFnV4SetGridFixedAxis) rather than inferred from typed
+                // text — nothing about typed text reliably tells a company name from a metric
+                // name or a period.
+                gridFixedAxis: "periods",
+                // Flips which of the two NON-fixed axes is rows vs columns (e.g. typing companies
+                // into columns instead of rows) — see dtFnV4GridRowsColsAxes.
+                gridAxesSwapped: false,
+                // Per-metric period OVERRIDES, keyed by the metric's own grid identity (the same
+                // raw value gridMetrics holds). Only meaningful while Period is the fixed axis:
+                // every metric column then uses gridPeriods[0] unless it has an entry here, which
+                // is enforced for that metric's whole column. Empty is the norm — an entry exists
+                // only where the user deliberately broke a metric away from the shared period.
+                // See dtFnV4GridPeriodForMetric and the chip under each metric header.
+                gridMetricPeriods: {},
+                gridStartCell: "",
+                gridEditing: null,       // null | {axis:'entities'|'metrics'|'periods', index}
+                gridEditValue: "",
+                gridFixedPopoverOpen: false,
+            });
+
+            // The checklist's own pure-logic layer lived here — dtFnV4SelectableAxes, the
+            // lock/override machinery (dtFnV4IsLocked/dtFnV4OverrideMessage/
+            // dtFnV4ApplyPendingOverride/dtFnV4MaybeAutoReturn), the Set mutators
+            // (dtFnV4ToggleInSet/dtFnV4ToggleSelectAll/dtFnV4EditOtherAxis/dtFnV4CancelOverride),
+            // dtFnV4ComputeSpec and dtFnV4Summarize — removed along with the checklist builder UI
+            // that was its only caller. dtFnV4AxisMax is the one piece of this the tabulate
+            // sandbox also depends on, so it alone survives.
+            const dtFnV4AxisMax = (state, key) => {
+                const max = state.axes[key].max;
+                return Number.isFinite(max) && max > 0 ? max : null;
+            };
+
             // Assigned inside the picker's own block below, and called from checkGridSelectionOnce's
             // poll (a different block) when a SINGLE cell gets selected — that poll is already
             // reading the selection every tick, so clicking a cell needs no watcher of its own.
@@ -2619,83 +2715,772 @@ function applyRibbonView() {
             // invisible to it and throw "dtFnCompanyCellRef is not defined" the moment the user
             // typed anything (confirmed live — exactly that crash, on backspace in the company box).
             let dtFnCompanyCellRef = "";
+            // Set INSIDE the guard below (dtFnV4ApplyTierVisibility/dtV4MissingEls are both
+            // block-scoped consts declared in there) and CALLED from further down this same
+            // closure, once buildLiveFormulaGrid — the last of its own forward dependencies in
+            // source order — has actually been declared. Same "hoist above the guard" fix as
+            // dtFnCompanyCellRef just above, for the same reason: a plain call made right here
+            // reached forward into blockAddress/buildLiveFormulaGrid (both declared hundreds of
+            // lines further down this closure) before either had run, throwing "blockAddress is
+            // not a function" on first load — confirmed live, the sandbox now renders immediately
+            // on every entity-type switch (dtFnV4RenderCellGridMode), unlike the dropdown
+            // checklist this used to default to, which never touched either function until a
+            // user explicitly switched view, by which point the whole script had already
+            // finished loading. A later setTimeout(0) deferral was tried and also failed: this
+            // whole function is itself async (awaits scattered throughout its body), so a
+            // scheduled macrotask can fire during an EARLIER internal await, before later
+            // statements — like buildLiveFormulaGrid's own declaration — have executed. Moving
+            // the call make-or-break on SOURCE ORDER instead sidesteps that entirely: by the time
+            // execution naturally reaches ANY given line in one function, every statement before
+            // it has already run, await or not.
+            let dtFnV4TriggerFreshInit = null;
             if (dtFnCompanyInput && dtFnCompanyList && dtFnCompanyCellRefPreview && dtFnCompanyRowEl
-                && dtFnMetricInputEl && dtFnMetricListEl
+                && dtFnMetricInputEl
+                && dtFnMetricModalBackdropEl && dtFnMetricModalCloseBtnEl && dtFnMetricModalSearchInputEl
+                && dtFnMetricModalEntitySelectEl && dtFnMetricModalItemsEl
                 && dtFnEntityFieldEl && dtFnEntityLabelEl && dtFnEntityUnsupportedEl
-                && dtFnPeriodFieldEl && dtFnPeriodTypeSelectEl && dtFnQuarterSelectEl && dtFnYearInput && dtFnStatusEl && dtFnInsertBtn) {
+                && dtFnPeriodFieldEl && dtFnPeriodTypeSelectEl && dtFnQuarterSelectEl && dtFnYearInput && dtFnStatusEl && dtFnInsertBtn
+                && dtFnEntityPeriodFieldEl && dtFnEntityPeriodSelectEl
+                && dtFnEntityNameFieldEl && dtFnEntityNameLabelEl && dtFnEntityNameInputEl && dtFnEntityNameListEl
+                && dtFnDynamicMetricFieldEl && dtFnDynamicMetricInputEl && dtFnDynamicMetricListEl) {
                 dtFnYearInput.value = new Date().getFullYear();
                 // Own local copy — NOT the escapeHtml declared further down in this same block
                 // (different name, so no redeclaration clash), since this code runs at view-init
                 // time, before that declaration's own line has executed yet.
                 const dtFnEscapeHtml = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-                const metricNames = (METRIC_REGISTRY.metrics || []).map((m) => m.name).filter(Boolean).sort((a, b) => a.localeCompare(b));
+                // Grouped, collapsible, searchable list — like a category list on an e-commerce
+                // site. "Company Financials" is always present (METRIC_REGISTRY, exactly as
+                // before) and expanded by default; every OTHER entity type declared in
+                // entity-registry.json gets its own group, built GENERICALLY from its own
+                // "metric_type" (see dtFnEnsureEntityGroupsLoaded below) — nothing here is
+                // hardcoded to "Sector" or "PMS" by name, so a brand-new entity type in the
+                // registry gets a working group for free. No separate Entity Type picker at all:
+                // picking a Line Item already says which group (entity) it belongs to.
+                // Built with no "description" yet (metric-descriptions.json hasn't loaded at this
+                // point — it's an async fetch, and Company metrics need to be pickable INSTANTLY,
+                // before any network round trip, same reason this array exists synchronously at
+                // all rather than waiting on dtFnEnsureEntityGroupsLoaded like every other group
+                // does). dtFnEnsureEntityGroupsLoaded rebuilds THIS group too, not just the ones
+                // after it, once descriptions are actually available.
+                const dtFnMetricGroups = [
+                    {
+                        key: "Company", label: "Company Financials", collapsed: false,
+                        items: (METRIC_REGISTRY.metrics || []).map((m) => m.name).filter(Boolean).sort((a, b) => a.localeCompare(b))
+                            .map((name) => ({ display: name, fullLabel: name, kind: "company", description: null })),
+                    },
+                ];
+                let dtFnEntityGroupsLoadPromise = null;
+                // Re-built on the SAME TTL getEntityRegistry() itself uses — not just once per
+                // page session. Without this, a brand-new entity type added to the registry (or a
+                // new metric on an existing one) would never show up in an already-open task pane
+                // until the page/Data Wizard was reloaded, even though getEntityRegistry() itself
+                // was already re-fetching the updated file every 5 minutes — the refetch was
+                // happening, but nothing ever used it again to rebuild this list. Confirmed live:
+                // adding "F&O" to entity-registry.json and uploading it didn't appear in an
+                // already-open Formula Picker until this was added.
+                let dtFnEntityGroupsCachedAt = 0;
+                // Paired with window.giaRefreshRegistry (declared further down this file, which
+                // calls this one if it exists): the group list is DERIVED from the registry, so
+                // clearing the registry cache alone would leave these groups stale until their
+                // own TTL lapsed. Registered as a window property rather than wired directly,
+                // because this block runs well before that function is declared.
+                window.giaRefreshFormulaPicker = () => {
+                    dtFnEntityGroupsLoadPromise = null;
+                    dtFnEntityGroupsCachedAt = 0;
+                };
+                // Fetches entity-registry.json and appends one collapsed group per entity type it
+                // declares. "row" (Sector: a metric is a ROW in a catalog table, so the
+                // specific entity is already baked into each item — see list_all_metrics) builds
+                // its items from a live query. "column" (PMS: a metric is one of a small FIXED
+                // set of real columns shared by every instance of that entity, same shape
+                // Company's own metrics have) builds its items straight from the registry's own
+                // "available_metrics" — no query needed at all. Deliberately called from the
+                // metric input's own "focus" handler below, not here at Formula Picker init — same
+                // reason getEntityTypeForShortTable is only ever called from a later event:
+                // getEntityRegistry/runGeneratedSql are declared FURTHER DOWN this same closure,
+                // so calling this before the whole script finishes its synchronous init would hit
+                // a "used before initialization" error.
+                const dtFnEnsureEntityGroupsLoaded = () => {
+                    if (!dtFnEntityGroupsLoadPromise || Date.now() - dtFnEntityGroupsCachedAt >= ENTITY_REGISTRY_CACHE_TTL_MS) {
+                        dtFnEntityGroupsCachedAt = Date.now();
+                        dtFnEntityGroupsLoadPromise = (async () => {
+                            try {
+                                const [entityTypes, descMap] = await Promise.all([getEntityRegistry(), getMetricDescriptions()]);
+                                // Refreshed on the SAME pass as dtFnMetricGroups below — real
+                                // entity-registry.json entries keyed by name, so the v4 flow's own
+                                // tier detection (dtFnV4GetTierForEntityType) never re-fetches.
+                                dtFnEntityDefsByName = new Map(entityTypes.map((e) => [e.entity, e]));
+                                // Rebuilds EVERY group, Company (index 0) included — on the first
+                                // run this is the only place Company's own items ever pick up a
+                                // description (metric-descriptions.json can't have been loaded yet
+                                // at the synchronous dtFnMetricGroups declaration above).
+                                dtFnMetricGroups.length = 0;
+                                dtFnMetricGroups.push({
+                                    key: "Company", label: "Company Financials", collapsed: false,
+                                    items: (METRIC_REGISTRY.metrics || []).map((m) => m.name).filter(Boolean).sort((a, b) => a.localeCompare(b))
+                                        .map((name) => ({ display: name, fullLabel: name, kind: "company", description: descMap.get(`Company:${name}`) || null })),
+                                });
+                                for (const entry of entityTypes) {
+                                  // Each entity gets its OWN try/catch — one entity's query failing
+                                  // (a bad/renamed column, a permissions issue specific to this
+                                  // user's session, a transient DB error) used to throw past the
+                                  // single try/catch around this WHOLE loop, silently skipping
+                                  // every entity listed AFTER the failing one too, with no visible
+                                  // sign beyond one easy-to-miss console.warn. Now a failure drops
+                                  // only that one entity's group — every other entity, before or
+                                  // after it in the registry, still loads normally.
+                                  try {
+                                    const items = [];
+                                    if (entry.metric_type === "row") {
+                                        // Many rows share the same entityName (e.g. several metrics
+                                        // under the same sector) — carried as "sectionLabel", the
+                                        // SAME generic field dtFnRenderMetricModalItems already
+                                        // groups any item by (built for Operational's own JSON
+                                        // sections first — see dtFnBuildDynamicMetricItems). display
+                                        // is just the metric's own label now, not prefixed by the
+                                        // entity name — the grey header above it already says that.
+                                        const query = entry.ui_queries && entry.ui_queries.list_all_metrics;
+                                        if (query && query.sql) {
+                                            const data = await runGeneratedSql(query.sql, null, `formula picker: ${entry.entity} metrics`);
+                                            for (const row of (data.rows || [])) {
+                                                const [metricId, entityName, metricLabel] = row;
+                                                items.push({
+                                                    display: String(metricLabel),
+                                                    fullLabel: `${entry.entity}: ${entityName} — ${metricLabel}`,
+                                                    kind: "row-metric", entityType: entry.entity, entityName, metricId, metricLabel,
+                                                    sectionLabel: String(entityName),
+                                                    description: descMap.get(`${entry.entity}:${metricLabel}`) || null,
+                                                });
+                                            }
+                                        }
+                                    } else if (entry.metric_type === "column") {
+                                        // Metrics normally come from the registry's own
+                                        // "available_metrics" array (PMS/MTF/Bulk-Block Deals: a
+                                        // small, hand-curated, FIXED list). An entity can instead
+                                        // declare "ui_queries.list_available_metrics" to source
+                                        // that list from a LIVE query (Mutual Fund Scheme: its
+                                        // real metric catalog is a database table —
+                                        // mf_general_name_mapping — maintained independently of
+                                        // this app, so querying it live means a field added there
+                                        // shows up here automatically, same "the database is the
+                                        // source of truth" principle "row" type's own
+                                        // list_all_metrics already follows). Either way produces
+                                        // the exact same item shape — metricColumn is whatever
+                                        // string this entity's own resolve_steps expect as
+                                        // {{metricName}}, a real SQL column for some entities, a
+                                        // human-readable label for others.
+                                        const metricsQuery = entry.ui_queries && entry.ui_queries.list_available_metrics;
+                                        if (metricsQuery && metricsQuery.sql) {
+                                            const data = await runGeneratedSql(metricsQuery.sql, null, `formula picker: ${entry.entity} metrics`);
+                                            for (const row of (data.rows || [])) {
+                                                const label = String(row[0] == null ? "" : row[0]);
+                                                if (!label) continue;
+                                                items.push({
+                                                    display: label,
+                                                    fullLabel: `${entry.entity}: ${label}`,
+                                                    kind: "column-metric", entityType: entry.entity, metricColumn: label, metricLabel: label,
+                                                    description: descMap.get(`${entry.entity}:${label}`) || null,
+                                                });
+                                            }
+                                        } else {
+                                            for (const m of (entry.available_metrics || [])) {
+                                                const label = m.label || m.column;
+                                                items.push({
+                                                    display: label,
+                                                    fullLabel: `${entry.entity}: ${label}`,
+                                                    kind: "column-metric", entityType: entry.entity, metricColumn: m.column, metricLabel: label,
+                                                    sectionLabel: m.section || null,
+                                                    description: descMap.get(`${entry.entity}:${m.column}`) || null,
+                                                });
+                                            }
+                                        }
+                                    } else if (entry.metric_type === "dynamic") {
+                                        // Entity-FIRST (Operational): there's no cross-entity
+                                        // metrics catalog to list — a company's own metric list
+                                        // only exists once its own JSON is fetched and parsed. So
+                                        // this group's items are the COMPANY list — picking one is
+                                        // a final Line Item pick (same as row-metric/column-metric
+                                        // below), and the metric itself is picked afterward in its
+                                        // own field (see #fnDynamicMetricField, dtFnOnMetricChange's
+                                        // "dynamic-entity" branch).
+                                        const query = entry.ui_queries && entry.ui_queries.list_entities;
+                                        if (query && query.sql) {
+                                            const data = await runGeneratedSql(query.sql, null, `formula picker: ${entry.entity} entities`);
+                                            for (const row of (data.rows || [])) {
+                                                const [entityId, entityName] = row;
+                                                if (!entityName) continue;
+                                                items.push({
+                                                    display: String(entityName),
+                                                    fullLabel: `${entry.entity}: ${entityName}`,
+                                                    kind: "dynamic-entity", entityType: entry.entity, entityId, entityName: String(entityName),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    // Items carrying a "sectionLabel" (Sector's "row" items always
+                                    // do; a "column" item only if that entity's own
+                                    // available_metrics declares a "section" per metric) are
+                                    // sorted by it FIRST, display second — guarantees same-section
+                                    // items stay adjacent (so the popup's grey-header grouping
+                                    // actually groups them) regardless of whatever order the
+                                    // underlying SQL happened to return rows in. Any entity with
+                                    // no sectionLabel on its items gets a plain display sort,
+                                    // unchanged from before — this checks the ITEMS themselves, not
+                                    // metric_type, so it applies to any current or future entity
+                                    // the exact same way.
+                                    if (items.some((i) => i.sectionLabel)) {
+                                        items.sort((a, b) => (a.sectionLabel || "").localeCompare(b.sectionLabel || "") || a.display.localeCompare(b.display));
+                                    } else {
+                                        items.sort((a, b) => a.display.localeCompare(b.display));
+                                    }
+                                    dtFnMetricGroups.push({ key: entry.entity, label: entry.entity, collapsed: true, items });
+                                  } catch (e) {
+                                    console.warn(`[Formula] couldn't load entity group "${entry.entity}" — every OTHER entity still loads normally:`, e.message);
+                                  }
+                                }
+                            } catch (e) {
+                                console.warn("[Formula] couldn't load entity groups (registry/description fetch itself failed):", e.message);
+                            }
+                        })();
+                    }
+                    return dtFnEntityGroupsLoadPromise;
+                };
+                // Fetches+parses ONE "dynamic"-type entity instance's own JSON ONCE (cached by
+                // entityType+entityId, not re-fetched on repeat drill-ins — e.g. backing out and
+                // back into the same company). Uses the ui_queries.get_metrics_json_url_for_entity
+                // query, keyed by the entityId already known from list_entities' own result — not
+                // entityName — so this never re-matches a company by name text a second time.
+                const dtFnDynamicJsonCache = new Map();
+                const dtFnLoadDynamicJson = (entityType, entityId) => {
+                    const cacheKey = `${entityType}|${entityId}`;
+                    if (!dtFnDynamicJsonCache.has(cacheKey)) {
+                        dtFnDynamicJsonCache.set(cacheKey, (async () => {
+                            const entityTypes = await getEntityRegistry();
+                            const entityDef = entityTypes.find((e) => e.entity === entityType);
+                            const query = entityDef && entityDef.ui_queries && entityDef.ui_queries.get_metrics_json_url_for_entity;
+                            if (!query || !query.sql) throw new Error("get_metrics_json_url_for_entity isn't defined in entity-registry.json");
+                            const sql = query.sql.replace(/\{\{entityId\}\}/g, `'${escapeSqlLiteral(entityId)}'`);
+                            const data = await runGeneratedSql(sql, null, `formula picker: ${entityType} json url`);
+                            const url = data.rows && data.rows[0] && data.rows[0][0];
+                            if (!url) throw new Error("no metrics JSON URL found for this entity");
+                            // Same guard functions.js's own "fetch_json" step applies before ITS
+                            // fetch — both sides check the SAME entity-level field, so they always
+                            // agree on where this entity's JSON is allowed to live.
+                            if (entityDef.metrics_json_url_prefix && !String(url).startsWith(entityDef.metrics_json_url_prefix)) {
+                                throw new Error("metrics JSON URL doesn't match the expected location");
+                            }
+                            const res = await fetch(url);
+                            if (!res.ok) throw new Error(`metrics JSON fetch returned ${res.status}`);
+                            return res.json();
+                        })());
+                        // A REJECTED promise must not stay cached — same reasoning as every other
+                        // promise cache in this file (and in functions.js's loadTableSchema) — a
+                        // transient failure shouldn't permanently block retrying this entity.
+                        dtFnDynamicJsonCache.get(cacheKey).catch(() => dtFnDynamicJsonCache.delete(cacheKey));
+                    }
+                    return dtFnDynamicJsonCache.get(cacheKey);
+                };
+                // Turns one entity's parsed JSON into metric items, walking its nested
+                // sections/metrics/data arrays using the field names declared on the entity's OWN
+                // "json_shape" (never hardcoded here — same rule every other step kind in
+                // functions.js's runEntitySteps already follows). Each item carries its own
+                // "periodsFromJson" straight from that metric's data array — already fetched, so
+                // dtFnOnMetricChange's "row-metric" branch needs no extra network call for periods
+                // the way Sector's SQL-catalog-backed version does — and, when the entity's
+                // "json_shape" declares one, its own "sectionLabel" (the section it came from,
+                // e.g. "Manufacturing Capacity"), read by the Line Item popup's own grey
+                // sub-group headers (see dtFnRenderMetricModalItems). An entity without a
+                // "section_name_field" (or a "dynamic" entity that just never sets one) simply
+                // never gets a sectionLabel, so its items render as one flat list there instead —
+                // grouping is opt-in per entity, not assumed. Order is the JSON's own order
+                // (never re-sorted here) — same order the live dashboard itself presents metrics
+                // in, which the popup's own grouping is built to preserve.
+                const dtFnBuildDynamicMetricItems = (entityDef, entityName, json) => {
+                    const shape = entityDef.json_shape || {};
+                    const items = [];
+                    for (const section of ((json && json[shape.sections_field]) || [])) {
+                        const sectionLabel = shape.section_name_field ? section[shape.section_name_field] : null;
+                        for (const metric of (section[shape.metrics_field] || [])) {
+                            const metricName = metric[shape.metric_name_field];
+                            if (!metricName) continue;
+                            // Most-recent-first, matching every other entity type's own period
+                            // dropdown convention — the source JSON itself is oldest-first.
+                            const periods = (metric[shape.data_field] || [])
+                                .map((d) => String(d[shape.period_field] == null ? "" : d[shape.period_field]))
+                                .filter(Boolean)
+                                .reverse();
+                            items.push({
+                                display: String(metricName),
+                                fullLabel: `${entityDef.entity}: ${entityName} — ${metricName}`,
+                                kind: "row-metric", entityType: entityDef.entity, entityName, metricLabel: String(metricName), periodsFromJson: periods,
+                                sectionLabel: sectionLabel ? String(sectionLabel) : null,
+                            });
+                        }
+                    }
+                    return items;
+                };
+                // F&O: ONE ticker has MANY expiry-scoped JSON blobs (fo_bhavcopy_s3_index has one
+                // row per ticker+expiry), unlike Operational's one-blob-per-company shape — so
+                // this fetches ALL of them via "list_json_urls_for_entity" (plural, declared
+                // instead of the singular "get_metrics_json_url_for_entity" — see
+                // dtFnLoadDynamicMetricItems's own branch below for how that's detected). A bad or
+                // missing URL on any ONE row is skipped rather than failing the whole ticker — a
+                // handful of expiries' worth of metrics missing beats losing all of them over one
+                // bad row.
+                const dtFnDynamicJsonListCache = new Map();
+                const dtFnLoadDynamicJsonList = (entityType, entityId) => {
+                    const cacheKey = `${entityType}|${entityId}`;
+                    if (!dtFnDynamicJsonListCache.has(cacheKey)) {
+                        dtFnDynamicJsonListCache.set(cacheKey, (async () => {
+                            const entityTypes = await getEntityRegistry();
+                            const entityDef = entityTypes.find((e) => e.entity === entityType);
+                            const query = entityDef && entityDef.ui_queries && entityDef.ui_queries.list_json_urls_for_entity;
+                            if (!query || !query.sql) throw new Error("list_json_urls_for_entity isn't defined in entity-registry.json");
+                            const sql = query.sql.replace(/\{\{entityId\}\}/g, `'${escapeSqlLiteral(entityId)}'`);
+                            const data = await runGeneratedSql(sql, null, `formula picker: ${entityType} json urls`);
+                            const results = [];
+                            for (const row of (data.rows || [])) {
+                                const [expiryDate, url] = row;
+                                if (!url) continue;
+                                // Same guard functions.js's own "fetch_json" step applies before
+                                // ITS fetch — both sides check the SAME entity-level field.
+                                if (entityDef.metrics_json_url_prefix && !String(url).startsWith(entityDef.metrics_json_url_prefix)) continue;
+                                try {
+                                    const res = await fetch(url);
+                                    if (!res.ok) continue;
+                                    results.push({ expiryDate: String(expiryDate), json: await res.json() });
+                                } catch (e) { /* skip this one expiry, keep the rest */ }
+                            }
+                            return results;
+                        })());
+                        dtFnDynamicJsonListCache.get(cacheKey).catch(() => dtFnDynamicJsonListCache.delete(cacheKey));
+                    }
+                    return dtFnDynamicJsonListCache.get(cacheKey);
+                };
+                // F&O's own metric-item builder — a genuinely different JSON shape from
+                // Operational's (see dtFnBuildDynamicMetricItems's own comment): "contracts" is a
+                // dict keyed by fininstrm_id (not an array of named metrics), and each contract's
+                // "days" dict holds a FLAT, FIXED set of fields (open_price, close_price, ...)
+                // directly — declared once in the entity's own "json_shape.fields", applied
+                // UNIFORMLY to every contract rather than discovered per-contract the way
+                // Operational's own metric names are. One item per (contract × field) combination,
+                // across EVERY expiry blob handed in. sectionLabel groups by expiry + the
+                // contract's own instrument_name (e.g. "2026-11-23 · 360ONE26NOV840CE"). metricLabel
+                // is the compound "<instrument_name>|<field_key>" string functions.js's own
+                // "split_compound_metric" step expects — GIA.ENTITY()'s fixed 4-argument shape has
+                // no separate slot for "which contract", so this is how that identity rides along
+                // inside the metricName argument.
+                const dtFnBuildFlatFieldMetricItems = (entityDef, entityName, blobs, descMap) => {
+                    const shape = entityDef.json_shape || {};
+                    const items = [];
+                    for (const { expiryDate, json } of blobs) {
+                        const contracts = (json && json[shape.contracts_field]) || {};
+                        for (const contract of Object.values(contracts)) {
+                            const instrumentName = contract[shape.instrument_name_field];
+                            if (!instrumentName) continue;
+                            const days = contract[shape.days_field] || {};
+                            // Oldest-first insertion order in the source JSON — reversed to match
+                            // every other entity type's own "most recent first" period convention.
+                            const periods = Object.keys(days).filter(Boolean).reverse();
+                            const sectionLabel = `${expiryDate} · ${instrumentName}`;
+                            for (const f of (shape.fields || [])) {
+                                items.push({
+                                    display: f.label,
+                                    fullLabel: `${entityDef.entity}: ${entityName} — ${instrumentName} — ${f.label}`,
+                                    kind: "row-metric", entityType: entityDef.entity, entityName,
+                                    metricLabel: `${instrumentName}|${f.field}`,
+                                    periodsFromJson: periods,
+                                    sectionLabel,
+                                    description: (descMap && descMap.get(`${entityDef.entity}:${f.field}`)) || null,
+                                });
+                            }
+                        }
+                    }
+                    return items;
+                };
+                // Looks up a "dynamic-entity" item's own metric items — fetches the entity
+                // registry's definition for its entityType plus that one entity instance's JSON
+                // (cached, see dtFnLoadDynamicJson), then walks it via dtFnBuildDynamicMetricItems.
+                // Used by #fnDynamicMetricField once a "dynamic"-type company is picked as the
+                // Line Item itself — see dtFnOnMetricChange's "dynamic-entity" branch, which is the
+                // only caller and already does its own staleness checking around this.
+                //
+                // Branches on the entity's OWN "json_shape.fields" (F&O's flat-fields-per-contract
+                // shape, fetching EVERY expiry blob for the ticker) vs. everything else
+                // (Operational's single-blob, named-metrics-array shape) — never on entity NAME,
+                // so a future entity picks whichever shape fits just by declaring the matching
+                // json_shape/ui_queries, no code change here.
+                const dtFnLoadDynamicMetricItems = async (entityItem) => {
+                    const entityTypes = await getEntityRegistry();
+                    const entityDef = entityTypes.find((e) => e.entity === entityItem.entityType);
+                    if (!entityDef) throw new Error(`"${entityItem.entityType}" isn't defined in entity-registry.json`);
+                    if (Array.isArray((entityDef.json_shape || {}).fields)) {
+                        const blobs = await dtFnLoadDynamicJsonList(entityItem.entityType, entityItem.entityId);
+                        const descMap = await getMetricDescriptions();
+                        return dtFnBuildFlatFieldMetricItems(entityDef, entityItem.entityName, blobs, descMap);
+                    }
+                    // No description lookup for Operational — its metrics aren't a fixed catalog
+                    // (see METRIC_DESCRIPTIONS_URL's own comment), so dtFnBuildDynamicMetricItems
+                    // is left exactly as it was.
+                    const json = await dtFnLoadDynamicJson(entityItem.entityType, entityItem.entityId);
+                    return dtFnBuildDynamicMetricItems(entityDef, entityItem.entityName, json);
+                };
                 // Nothing is pre-selected on load, so Entity/Period (and Insert) stay hidden (see
                 // dtFnOnMetricChange below) until the user actually picks one. The input's own
                 // displayed text can disagree with this mid-edit (typing to search) — only an
                 // actual LIST-ITEM CLICK ever changes dtFnSelectedMetric itself; see its own
                 // "click" handler below.
                 let dtFnSelectedMetric = "";
-                // Renders the list filtered to `filterText` (a case-insensitive substring match,
-                // empty = every metric — the full ~700-item browse view) rather than the fuzzy/
-                // ranked search a dedicated widget might do: this is a closed, already-in-memory
-                // list, so a plain substring filter is instant and the common case (typing part of
-                // the exact name you already know) is served just as well as anything fancier.
-                const dtFnRenderMetricList = (filterText) => {
-                    const q = String(filterText || "").trim().toLowerCase();
-                    const matches = q ? metricNames.filter((n) => n.toLowerCase().includes(q)) : metricNames;
-                    dtFnMetricListEl.innerHTML = matches.length
-                        ? matches.map((n) => `<li class="fn-suggest-item${n === dtFnSelectedMetric ? " active" : ""}" data-metric="${dtFnEscapeHtml(n)}">${dtFnEscapeHtml(n)}</li>`).join("")
-                        : `<li class="fn-suggest-empty">No matching metric</li>`;
-                    dtFnMetricListEl.style.display = "block";
+                // The resolved metadata behind dtFnSelectedMetric — {kind:"company"} for a Company
+                // metric, {kind:"row-metric", entityType, entityName, metricId, metricLabel} for a
+                // Sector-shaped one, or {kind:"column-metric", entityType, metricColumn,
+                // metricLabel} for a PMS-shaped one (still needs its OWN entity instance picked
+                // separately — see #fnEntityNameField). dtFnOnMetricChange branches on `.kind` to
+                // decide which fields to show; dtFnBuildFormulaText branches on it to decide
+                // GIA.GET() vs GIA.ENTITY().
+                let dtFnSelectedEntry = { kind: "company" };
+                // The metric picked in #fnDynamicMetricField for a "dynamic-entity" Line Item
+                // (Operational) — a row-metric-shaped item (entityType/entityName/metricLabel/
+                // periodsFromJson, see dtFnBuildDynamicMetricItems), kept separate from
+                // dtFnSelectedEntry itself since THAT still needs to stay {kind:"dynamic-entity",
+                // entityType, entityId, entityName} for as long as this Line Item is picked (it's
+                // what the Metric field's own suggestions are scoped to) — set/cleared only in
+                // dtFnOnMetricChange's "dynamic-entity" branch and the Metric list's own click
+                // handler below.
+                let dtFnSelectedDynamicMetric = null;
+                // The current company's own metric items, scoped to whichever "dynamic-entity" is
+                // selected — populated by dtFnOnMetricChange's "dynamic-entity" branch, read by
+                // #fnDynamicMetricField's own suggestion rendering/click handler below.
+                let dtFnDynamicMetricItems = [];
+                const dtFnFindMetricEntry = (fullLabel) => {
+                    for (const group of dtFnMetricGroups) {
+                        const item = group.items.find((i) => i.fullLabel === fullLabel);
+                        if (item) return item;
+                    }
+                    return { kind: "company" }; // shouldn't happen — every real item comes from a group
                 };
                 // The teaser compact-bar / metric-list-expand collapse mechanics that used to live
                 // here (setTeaserCompact, maybeAutoCollapseTeaser, setMetricPickerExpanded,
                 // recollapseFormulaGptIfBusy, triggerFormulaGptAutoCollapse) are gone — they all
                 // existed to hand space between TableGPT/Excel Outline/Formula Picker while they
-                // shared one page; now each is its own full page (see showWizardPage), so there's no
-                // space to hand over any more. Removed in full, not just the cross-panel parts, since
-                // every remaining caller of them was ALSO part of that same now-removed mechanism.
+                // shared one page; TableGPT is a floating bubble now and Formula Picker is this
+                // view's only permanent content, so there's no space to hand over any more. Removed
+                // in full, not just the cross-panel parts, since every remaining caller of them was
+                // ALSO part of that same now-removed mechanism.
                 //
-                // Focusing (click OR tab-in) opens the list showing whatever's already typed —
-                // empty on first use, so this is the "browse all ~700" entry point; re-focusing
-                // after a metric is already chosen shows just that one name filtered down to
-                // itself, scrolled into view, rather than dumping the full list again.
+                // ── Line Item picker popup ───────────────────────────────────────────────────────
+                // #fnMetricModalEntitySelect (a plain <select>, defaulting to "Company" on a fresh
+                // open) picks which entity type's items #fnMetricModalItems shows below the search
+                // box — one flat, full-width list, filtered as you type. No sidebar/split layout —
+                // the dropdown IS the entity-type picker now.
+                let dtFnModalActiveGroupKey = "Company";
+                // Which sectionLabels are collapsed, for the CURRENTLY active entity type only —
+                // cleared whenever the dropdown switches entity type (a different entity's own
+                // sections have nothing to do with this one's collapsed state). A collapsed
+                // section's own items are hidden entirely while browsing, same convention the old
+                // flat dropdown's own group headers used — but a search always shows every match
+                // regardless (see dtFnRenderMetricModalItems), the same way that old convention
+                // auto-expanded a group with a hit rather than leaving it collapsed.
+                let dtFnModalCollapsedSections = new Set();
+                const dtFnPopulateMetricModalEntitySelect = () => {
+                    dtFnMetricModalEntitySelectEl.innerHTML = dtFnMetricGroups.map((group) => (
+                        `<option value="${dtFnEscapeHtml(group.key)}"${group.key === dtFnModalActiveGroupKey ? " selected" : ""}>${dtFnEscapeHtml(group.label)} (${group.items.length})</option>`
+                    )).join("");
+                };
+                // Filtered as you type against each item's display text, OR its own sectionLabel
+                // when it has one (e.g. "commodi" still surfaces every metric under the
+                // Commodities sector, even though that sector name no longer appears in the
+                // item's own display text — see dtFnEnsureEntityGroupsLoaded's "row" branch) — NOT
+                // fullLabel: with the entity type already named by the dropdown above, re-matching
+                // it in every item's text would be redundant, unlike the old flat dropdown-less
+                // list, which needed fullLabel to let typing "Sector" surface that whole group.
+                const dtFnRenderMetricModalItems = () => {
+                    const group = dtFnMetricGroups.find((g) => g.key === dtFnModalActiveGroupKey);
+                    if (!group) { dtFnMetricModalItemsEl.innerHTML = ""; return; }
+                    const q = dtFnMetricModalSearchInputEl.value.trim().toLowerCase();
+                    const matches = q
+                        ? group.items.filter((item) => item.display.toLowerCase().includes(q) || (item.sectionLabel && item.sectionLabel.toLowerCase().includes(q)))
+                        : group.items;
+                    // This list is the OLD single-pick flow's own — only entities with
+                    // formula_picker_v4.enabled false still reach it (none currently; F&O was the
+                    // last one and is now on the v4 flow too). Everything else picks through the
+                    // tabulate sandbox instead, so there is no multi-select mode in here.
+                    if (!matches.length) {
+                        dtFnMetricModalItemsEl.innerHTML = `<li class="fn-suggest-empty">No matching item</li>`;
+                        return;
+                    }
+                    // Items with no "sectionLabel" (Company/PMS/MTF/Bulk-Block Deals today — see
+                    // dtFnEnsureEntityGroupsLoaded/dtFnBuildDynamicMetricItems) render as one flat
+                    // list, same as before. An item that DOES carry one (Sector's own sector name,
+                    // Operational's own dashboard section) gets a grey, collapsible header inserted
+                    // whenever the section changes from the previous item — consecutive runs, never
+                    // re-grouped or re-sorted here, since the items themselves are already produced
+                    // in that grouped order (see each branch's own sort/order comment). A section's
+                    // own collapsed state is IGNORED while a search is active — matches always
+                    // show, same as the old flat dropdown's own group headers auto-expanding on a
+                    // hit rather than staying hidden.
+                    const html = [];
+                    let lastSection = null;
+                    let skipping = false;
+                    for (const item of matches) {
+                        if (item.sectionLabel && item.sectionLabel !== lastSection) {
+                            const collapsed = !q && dtFnModalCollapsedSections.has(item.sectionLabel);
+                            html.push(
+                                `<li class="fn-metric-modal-section-header${collapsed ? "" : " expanded"}" data-section="${dtFnEscapeHtml(item.sectionLabel)}">${dtFnEscapeHtml(item.sectionLabel)}</li>`
+                            );
+                            skipping = collapsed;
+                        }
+                        lastSection = item.sectionLabel || null;
+                        if (skipping) continue;
+                        // A "|"-delimited display (Sector's own metric_name + category, e.g. "AUM
+                        // Debt | PMS") splits onto its own smaller, muted second line — purely a
+                        // render-time split of whatever's in `display`, not any entity-specific
+                        // data, so this applies to any future item the exact same way. No "|" at
+                        // all just means no second span.
+                        const pipeParts = item.display.split("|").map((s) => s.trim());
+                        const qualifier = pipeParts.length > 1 ? pipeParts.slice(1).join(" · ") : null;
+                        // One-time, LLM-generated, human-reviewed text (see
+                        // tools/generate-metric-descriptions.py) — null for anything not yet
+                        // covered (Operational always; anything else before that file's first
+                        // upload, or a metric added since), in which case this span is just
+                        // skipped, same as the qualifier span above.
+                        const descSpan = item.description ? `<span class="fn-metric-modal-item-desc">${dtFnEscapeHtml(item.description)}</span>` : "";
+                        const qualifierSpan = qualifier ? `<span class="fn-metric-modal-item-qualifier">${dtFnEscapeHtml(qualifier)}</span>` : "";
+                        html.push(
+                            `<li class="fn-suggest-item${item.fullLabel === dtFnSelectedMetric ? " active" : ""}" data-metric="${dtFnEscapeHtml(item.fullLabel)}">`
+                            + `<span class="fn-metric-modal-item-name">${dtFnEscapeHtml(pipeParts[0])}</span>${qualifierSpan}${descSpan}`
+                            + `</li>`
+                        );
+                    }
+                    dtFnMetricModalItemsEl.innerHTML = html.join("");
+                };
+                const dtFnRenderMetricModal = () => {
+                    dtFnPopulateMetricModalEntitySelect();
+                    dtFnRenderMetricModalItems();
+                };
+                // Resets dtFnV4ModalView/dtFnV4ModalAxis (declared further down this closure,
+                // forward-referenced safely — this function only ever RUNS on a later close
+                // event) on EVERY close path (X button, backdrop click, Escape — all of which
+                // call this one shared function), not just dtFnV4CloseModal's own callers. Without
+                // this, closing a v4 view any other way than picking an item would leave
+                // dtFnV4ModalView stuck non-null, and the NEXT time this same shared modal opens
+                // for the legacy flow, the entity-type <select>'s change handler would wrongly
+                // think it's still in a v4 "entityType" view.
+                const dtFnCloseMetricModal = () => {
+                    dtFnMetricModalBackdropEl.style.display = "none";
+                    dtFnMetricModalBackdropEl.classList.remove("dt-v4-sheet");
+                    dtFnMetricModalBackdropEl.classList.remove("dt-v4-popup-style");
+                    if (dtV4ModalFootEl) dtV4ModalFootEl.style.display = "none";
+                    dtFnV4ModalView = null;
+                    dtFnV4ModalAxis = null;
+                    // Cancelling out of the index picker (X / backdrop / Escape, not an actual
+                    // pick) must not leave this pointed at the matching pop-up for the NEXT,
+                    // unrelated time the picker opens from the standalone panel.
+                    dtFnV4IndexPickerFromMatchPop = false;
+                    // Used to auto-collapse the checklist's own config section once all 3 axes
+                    // had a selection — removed along with that section.
+                };
+                // Opening re-enters on whichever entity type is already picked (same "pick up
+                // where you left off" convention as every other field in this picker), else always
+                // defaults back to "Company" — never leaves the dropdown on whatever was last
+                // browsed if nothing was actually picked.
+                const dtFnOpenMetricModal = () => {
+                    dtFnModalActiveGroupKey = dtFnSelectedMetric ? (dtFnSelectedEntry.entityType || "Company") : "Company";
+                    dtFnModalCollapsedSections.clear();
+                    dtFnMetricModalSearchInputEl.value = "";
+                    dtFnMetricModalBackdropEl.style.display = "flex";
+                    dtFnRenderMetricModal();
+                    dtFnMetricModalSearchInputEl.focus();
+                    // Non-Company groups load lazily (see dtFnEnsureEntityGroupsLoaded) — re-render
+                    // once they're in, but only if the modal is still open.
+                    dtFnEnsureEntityGroupsLoaded().then(() => {
+                        if (dtFnMetricModalBackdropEl.style.display !== "none") dtFnRenderMetricModal();
+                    });
+                };
+                // The input itself is just the trigger now (readonly in the HTML) — all typing
+                // happens in the modal's own search box, so this blurs it right back out rather
+                // than leaving a cursor sitting in a field that no longer does anything itself.
                 dtFnMetricInputEl.addEventListener("focus", () => {
-                    openFormulaPickerPage(); // navigates to #dtWizardFormulaPickerPage — see its own declaration
-                    dtFnRenderMetricList(dtFnMetricInputEl.value);
-                    const activeEl = dtFnMetricListEl.querySelector(".fn-suggest-item.active");
-                    if (activeEl) activeEl.scrollIntoView({ block: "nearest" });
+                    dtFnMetricInputEl.blur();
+                    dtFnOpenMetricModal();
                 });
-                dtFnMetricInputEl.addEventListener("input", () => dtFnRenderMetricList(dtFnMetricInputEl.value));
-                dtFnMetricListEl.addEventListener("click", (e) => {
-                    const item = e.target.closest(".fn-suggest-item[data-metric]");
-                    if (!item) return;
-                    dtFnSelectedMetric = item.dataset.metric;
-                    dtFnMetricInputEl.value = dtFnSelectedMetric;
-                    dtFnMetricListEl.style.display = "none";
-                    dtFnOnMetricChange();
+                dtFnMetricModalCloseBtnEl.addEventListener("click", () => dtFnCloseMetricModal());
+                // Click on the dark backdrop itself (never a bubbled click from inside the panel,
+                // since e.target is the actual element clicked) closes the modal — same convention
+                // every other backdrop-style modal in this file uses.
+                dtFnMetricModalBackdropEl.addEventListener("click", (e) => {
+                    if (e.target === dtFnMetricModalBackdropEl) dtFnCloseMetricModal();
                 });
-                // Same outside-click-closes convention the company suggestion list already uses
-                // (see its own comment further down) — kept as a separate listener since the two
-                // lists are otherwise unrelated and either can be open without the other. Also
-                // reverts any typed-but-never-clicked text back to the last real selection, so the
-                // box never sits there showing something that isn't actually what Insert will use.
-                document.addEventListener("click", (e) => {
-                    if (dtFnMetricInputEl.contains(e.target) || dtFnMetricListEl.contains(e.target)) return;
-                    dtFnMetricListEl.style.display = "none";
-                    if (dtFnMetricInputEl.value !== dtFnSelectedMetric) dtFnMetricInputEl.value = dtFnSelectedMetric;
+                // Both of these are LEGACY-ONLY and bail out while a v4 view owns the shared
+                // modal. Without the guard, this input handler re-rendered the legacy metric list
+                // into #fnMetricModalItems on every keystroke, wiping whatever the v4 view had
+                // just drawn there. Metrics survived by accident (the v4 handler runs afterwards
+                // and re-renders the whole checklist); the company search did NOT — it looks up
+                // #dtV4CompanySuggestList, which this had already destroyed, so results never
+                // appeared and typing looked completely dead.
+                dtFnMetricModalSearchInputEl.addEventListener("input", () => {
+                    if (dtFnV4ModalView) return;
+                    dtFnRenderMetricModalItems();
                 });
-                dtFnMetricInputEl.addEventListener("keydown", (e) => {
-                    if (e.key === "Escape") { dtFnMetricListEl.style.display = "none"; dtFnMetricInputEl.blur(); return; }
-                    // Enter picks the first (closest) match currently showing — the same shortcut
-                    // the company search box's own suggestion list doesn't need (it only ever
-                    // shows a handful of server-ranked matches, clicking is already quick there),
-                    // but earns its keep here against a filtered-down subset of ~700.
-                    if (e.key === "Enter") {
-                        const first = dtFnMetricListEl.querySelector(".fn-suggest-item[data-metric]");
+                dtFnMetricModalSearchInputEl.addEventListener("keydown", (e) => {
+                    if (e.key === "Escape") { dtFnCloseMetricModal(); return; } // Escape closes in BOTH flows
+                    if (dtFnV4ModalView) return; // Enter-picks-first-match is a legacy-list shortcut only
+                    // Enter picks the first (closest) match currently showing — same shortcut the
+                    // old flat list offered against its own filtered-down subset of ~700.
+                    if (e.key === "Enter" && dtFnModalActiveGroupKey) {
+                        const first = dtFnMetricModalItemsEl.querySelector(".fn-suggest-item[data-metric]");
                         if (first) { e.preventDefault(); first.click(); }
                     }
+                });
+                dtFnMetricModalEntitySelectEl.addEventListener("change", () => {
+                    const pickedType = dtFnMetricModalEntitySelectEl.value;
+                    // Reached via the OLD #fnMetricInput entry point (not the v4 pill —
+                    // dtFnV4OpenModal/dtFnActiveEntityType are declared further down this same
+                    // closure, referenced here only because this callback never RUNS until a
+                    // later "change" event, by which point they exist, same forward-reference
+                    // pattern this file already relies on elsewhere). Picking any v4-enabled
+                    // entity here redirects straight into the multi-axis panel instead of ever
+                    // rendering the old flat list — this is the ONE place that redirect has to
+                    // happen, since #fnMetricInput stays the OLD flow's own entry point and is
+                    // only hidden once a v4 entity is ALREADY active (see dtFnV4ApplyTierVisibility).
+                    if (dtFnV4IsEnabledFor(pickedType)) {
+                        dtFnActiveEntityType = pickedType;
+                        dtFnV4ApplyTierVisibility();
+                        dtFnV4CloseModal();
+                        return;
+                    }
+                    dtFnModalActiveGroupKey = pickedType;
+                    dtFnModalCollapsedSections.clear();
+                    dtFnMetricModalSearchInputEl.value = "";
+                    dtFnRenderMetricModalItems();
+                    dtFnMetricModalSearchInputEl.focus();
+                });
+                dtFnMetricModalItemsEl.addEventListener("click", (e) => {
+                    // A section header toggles its own collapsed state and re-renders — it never
+                    // selects anything, same as a group header in the old flat dropdown.
+                    const header = e.target.closest(".fn-metric-modal-section-header");
+                    if (header) {
+                        const label = header.dataset.section;
+                        if (dtFnModalCollapsedSections.has(label)) dtFnModalCollapsedSections.delete(label);
+                        else dtFnModalCollapsedSections.add(label);
+                        dtFnRenderMetricModalItems();
+                        return;
+                    }
+                    const item = e.target.closest(".fn-suggest-item[data-metric]");
+                    if (!item) return;
+                    const fullLabel = item.dataset.metric;
+                    const entry = dtFnFindMetricEntry(fullLabel);
+
+                    // A "dynamic-entity" item (Operational: a company) is a final Line Item pick
+                    // same as row-metric/column-metric below — which specific metric comes next,
+                    // picked separately in #fnDynamicMetricField (see dtFnOnMetricChange's
+                    // "dynamic-entity" branch), not by drilling any further here.
+                    dtFnSelectedMetric = fullLabel;
+                    dtFnSelectedEntry = entry;
+                    dtFnMetricInputEl.value = dtFnSelectedMetric;
+                    dtFnCloseMetricModal();
+                    dtFnOnMetricChange();
+                });
+                // "✕" button, visible only once a metric is actually picked (toggled in
+                // dtFnOnMetricChange, the one place that already runs on every pick/clear).
+                dtFnMetricClearBtnEl.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    dtFnSelectedMetric = "";
+                    dtFnSelectedEntry = { kind: "company" };
+                    dtFnMetricInputEl.value = "";
+                    dtFnOnMetricChange();
+                });
+
+                // ── #fnEntityNameField — the "which specific instance" picker for a "column"-
+                // metric Line Item (PMS today) ──────────────────────────────────────────────────
+                // Local-only filtering against dtFnLoadEntityList's cached list, same idea as the
+                // metric list's own substring filter — this list is small and already fully
+                // fetched, so there's no live search endpoint to call per keystroke the way
+                // Company's own field has.
+                const dtFnRenderEntityNameSuggestions = (list, filterText) => {
+                    const q = String(filterText || "").trim().toLowerCase();
+                    const matches = q ? list.filter((e) => e.name.toLowerCase().includes(q)) : list;
+                    if (!matches.length) { dtFnEntityNameListEl.style.display = "none"; dtFnEntityNameListEl.innerHTML = ""; return; }
+                    dtFnEntityNameListEl.innerHTML = matches.map((e) => `<li class="fn-suggest-item" data-name="${dtFnEscapeHtml(e.name)}" data-id="${dtFnEscapeHtml(String(e.id))}">${dtFnEscapeHtml(e.name)}</li>`).join("");
+                    dtFnEntityNameListEl.style.display = "block";
+                };
+                dtFnEntityNameInputEl.addEventListener("focus", async () => {
+                    if (dtFnSelectedEntry.kind !== "column-metric") return;
+                    const list = await dtFnLoadEntityList(dtFnSelectedEntry.entityType);
+                    dtFnRenderEntityNameSuggestions(list, dtFnEntityNameInputEl.value);
+                });
+                dtFnEntityNameInputEl.addEventListener("input", async () => {
+                    if (dtFnSelectedEntry.kind !== "column-metric") return;
+                    // Typing by hand invalidates whatever was previously picked — only an actual
+                    // suggestion CLICK (below) ever sets a resolvable id again.
+                    dtFnEntityNameSelectedId = null;
+                    dtFnEntityPeriodFieldEl.style.display = "none";
+                    dtFnInsertBtn.style.display = "none";
+                    dtFnUpdateFormulaPreview();
+                    const list = await dtFnLoadEntityList(dtFnSelectedEntry.entityType);
+                    dtFnRenderEntityNameSuggestions(list, dtFnEntityNameInputEl.value);
+                });
+                dtFnEntityNameListEl.addEventListener("click", (e) => {
+                    const item = e.target.closest(".fn-suggest-item[data-name]");
+                    if (!item) return;
+                    dtFnEntityNameInputEl.value = item.dataset.name;
+                    dtFnEntityNameSelectedId = item.dataset.id;
+                    dtFnEntityNameListEl.style.display = "none";
+                    dtFnLoadPeriodsForEntityColumnMetric();
+                });
+                document.addEventListener("click", (e) => {
+                    if (dtFnEntityNameInputEl.contains(e.target) || dtFnEntityNameListEl.contains(e.target)) return;
+                    dtFnEntityNameListEl.style.display = "none";
+                });
+
+                // ── #fnDynamicMetricField — "which metric", for a "dynamic-entity" Line Item
+                // (Operational) ─────────────────────────────────────────────────────────────────
+                // Local-only filtering against dtFnDynamicMetricItems (already fully fetched+
+                // parsed for this one company by dtFnOnMetricChange's "dynamic-entity" branch) —
+                // same idea as #fnEntityNameField's own filter just above.
+                const dtFnRenderDynamicMetricSuggestions = (filterText) => {
+                    const q = String(filterText || "").trim().toLowerCase();
+                    const matches = q ? dtFnDynamicMetricItems.filter((item) => item.display.toLowerCase().includes(q)) : dtFnDynamicMetricItems;
+                    if (!matches.length) { dtFnDynamicMetricListEl.style.display = "none"; dtFnDynamicMetricListEl.innerHTML = ""; return; }
+                    dtFnDynamicMetricListEl.innerHTML = matches.map((item) => `<li class="fn-suggest-item" data-metric="${dtFnEscapeHtml(item.fullLabel)}">${dtFnEscapeHtml(item.display)}</li>`).join("");
+                    dtFnDynamicMetricListEl.style.display = "block";
+                };
+                dtFnDynamicMetricInputEl.addEventListener("focus", () => {
+                    if (dtFnSelectedEntry.kind !== "dynamic-entity" || dtFnDynamicMetricInputEl.disabled) return;
+                    dtFnRenderDynamicMetricSuggestions(dtFnDynamicMetricInputEl.value);
+                });
+                dtFnDynamicMetricInputEl.addEventListener("input", () => {
+                    if (dtFnSelectedEntry.kind !== "dynamic-entity") return;
+                    // Typing by hand invalidates whatever was previously picked — only an actual
+                    // suggestion CLICK (below) ever sets a resolvable metric again.
+                    dtFnSelectedDynamicMetric = null;
+                    dtFnEntityPeriodFieldEl.style.display = "none";
+                    dtFnInsertBtn.style.display = "none";
+                    dtFnUpdateFormulaPreview();
+                    dtFnRenderDynamicMetricSuggestions(dtFnDynamicMetricInputEl.value);
+                });
+                dtFnDynamicMetricListEl.addEventListener("click", (e) => {
+                    const item = e.target.closest(".fn-suggest-item[data-metric]");
+                    if (!item) return;
+                    const picked = dtFnDynamicMetricItems.find((m) => m.fullLabel === item.dataset.metric);
+                    if (!picked) return;
+                    dtFnSelectedDynamicMetric = picked;
+                    dtFnDynamicMetricInputEl.value = picked.display;
+                    dtFnDynamicMetricListEl.style.display = "none";
+                    // Periods come straight out of the already-fetched JSON (picked.periodsFromJson)
+                    // — no extra query needed, this entity type never has a separate period query.
+                    const periods = picked.periodsFromJson || [];
+                    dtFnEntityPeriodSelectEl.innerHTML = periods.length
+                        ? periods.map((p) => `<option value="${dtFnEscapeHtml(p)}">${dtFnEscapeHtml(p)}</option>`).join("")
+                        : `<option value="">No data available</option>`;
+                    dtFnEntityPeriodFieldEl.style.display = "";
+                    dtFnInsertBtn.style.display = periods.length ? "" : "none";
+                    dtFnUpdateFormulaPreview();
+                });
+                document.addEventListener("click", (e) => {
+                    if (dtFnDynamicMetricInputEl.contains(e.target) || dtFnDynamicMetricListEl.contains(e.target)) return;
+                    dtFnDynamicMetricListEl.style.display = "none";
                 });
 
                 // ── Progressive disclosure driven by the selected metric ───────────────────────
@@ -2729,22 +3514,63 @@ function applyRibbonView() {
                 // initializing is dtFnOnMetricChange's own "establish the initial state" call right
                 // below, which always has an empty metric and returns null on its very first line,
                 // never reaching those references.
+                const dtFnEsc = (s) => String(s).replace(/"/g, '""');
+                // `=GIA.ENTITY(...)` template — same one tryBuildEntityFormulaFromQuery's own copy
+                // (near escFormulaText, outside this DOM-conditional init block) builds, kept as a
+                // second copy rather than one shared function because this block and that one are
+                // sibling closures with no access into each other.
+                const buildEntityFormula = (entityType, entityName, metricName, period) =>
+                    `=GIA.ENTITY("${dtFnEsc(entityType)}","${dtFnEsc(entityName)}","${dtFnEsc(metricName)}","${dtFnEsc(period)}")`;
                 const dtFnBuildFormulaText = () => {
+                    const metric = dtFnSelectedMetric;
+                    if (!metric) return null;
+                    // "row-metric" (Sector-shaped) — no company/cell-ref, no fiscal year/quarter:
+                    // the entity is already carried by dtFnSelectedEntry (picking the Line Item
+                    // picked the sector too), and the period is whatever real period string the
+                    // dropdown is showing.
+                    if (dtFnSelectedEntry.kind === "row-metric") {
+                        const period = dtFnEntityPeriodSelectEl.value;
+                        if (!period) return null;
+                        const formula = buildEntityFormula(dtFnSelectedEntry.entityType, dtFnSelectedEntry.entityName, dtFnSelectedEntry.metricLabel, period);
+                        return { formula, numberFormat: "General" };
+                    }
+                    // "column-metric" (PMS-shaped) — the metric is generic (same shape Company's
+                    // own metrics have), so a specific entity instance still has to be picked
+                    // separately via #fnEntityNameInput. The metricName argument is the RAW
+                    // column (e.g. "total_aum"), never the display label — that's what
+                    // entity-registry.json's "validate_column" step actually checks against the
+                    // table's real columns at eval time.
+                    if (dtFnSelectedEntry.kind === "column-metric") {
+                        const entityName = dtFnEntityNameInputEl.value.trim();
+                        const period = dtFnEntityPeriodSelectEl.value;
+                        if (!entityName || !period) return null;
+                        const formula = buildEntityFormula(dtFnSelectedEntry.entityType, entityName, dtFnSelectedEntry.metricColumn, period);
+                        return { formula, numberFormat: "General" };
+                    }
+                    // "dynamic-entity" (Operational-shaped) — the Line Item named the company;
+                    // the metric itself comes from #fnDynamicMetricField's own pick, not from
+                    // dtFnSelectedEntry (see dtFnSelectedDynamicMetric's own declaration for why
+                    // they're kept separate).
+                    if (dtFnSelectedEntry.kind === "dynamic-entity") {
+                        const picked = dtFnSelectedDynamicMetric;
+                        const period = dtFnEntityPeriodSelectEl.value;
+                        if (!picked || !period) return null;
+                        const formula = buildEntityFormula(picked.entityType, picked.entityName, picked.metricLabel, period);
+                        return { formula, numberFormat: "General" };
+                    }
                     const cellRef = dtFnCompanyCellRef;
                     const company = dtFnCompanyInput.value.trim();
-                    const metric = dtFnSelectedMetric;
-                    if (!metric || (!cellRef && !company)) return null;
+                    if (!cellRef && !company) return null;
                     const year = parseInt(dtFnYearInput.value, 10);
                     const periodType = dtFnEffectivePeriodType();
                     const quarter = periodType === "quarterly" ? parseInt(dtFnQuarterSelectEl.value, 10) : null;
                     if (!dtFnYearCellRef && !Number.isFinite(year)) return null;
                     if (periodType === "quarterly" && !Number.isFinite(quarter)) return null;
-                    const esc = (s) => String(s).replace(/"/g, '""');
-                    const companyArg = cellRef ? cellRef : `"${esc(company)}"`;
+                    const companyArg = cellRef ? cellRef : `"${dtFnEsc(company)}"`;
                     const periodArg = dtFnYearCellRef || year;
                     const formula = quarter
-                        ? `=GIA.GET(${companyArg},"${esc(metric)}",${periodArg},${quarter})`
-                        : `=GIA.GET(${companyArg},"${esc(metric)}",${periodArg})`;
+                        ? `=GIA.GET(${companyArg},"${dtFnEsc(metric)}",${periodArg},${quarter})`
+                        : `=GIA.GET(${companyArg},"${dtFnEsc(metric)}",${periodArg})`;
                     return { formula, numberFormat: dtFnNumberFormatFor(metric) };
                 };
                 const dtFnFormulaPreviewEl = document.getElementById("fnFormulaPreview");
@@ -2756,16 +3582,187 @@ function applyRibbonView() {
                     if (dtFnFormulaFieldEl) dtFnFormulaFieldEl.style.display = built ? "" : "none";
                 };
 
+                // Cache of entityType -> Promise<[{id, name}]> for a "column"-type entity's own
+                // instance list (e.g. every PMS provider) — fetched once per entity type, then
+                // filtered LOCALLY as the user types (same idea as Company's own search, just
+                // against an in-memory list instead of a live endpoint, since this list is small
+                // and fixed per entity type). See #fnEntityNameField's own wiring further down.
+                const dtFnEntityListCache = new Map();
+                const dtFnLoadEntityList = (entityType) => {
+                    if (!dtFnEntityListCache.has(entityType)) {
+                        dtFnEntityListCache.set(entityType, (async () => {
+                            const entityTypes = await getEntityRegistry();
+                            const entry = entityTypes.find((e) => e.entity === entityType);
+                            const query = entry && entry.ui_queries && entry.ui_queries.list_entities;
+                            if (!query || !query.sql) return [];
+                            const data = await runGeneratedSql(query.sql, null, `formula picker: ${entityType} list`);
+                            return (data.rows || []).map((r) => ({ id: r[0], name: String(r[1] == null ? "" : r[1]) })).filter((e) => e.name);
+                        })());
+                    }
+                    return dtFnEntityListCache.get(entityType);
+                };
+                // The id behind whatever #fnEntityNameInput currently shows — set only by picking
+                // a suggestion (see #fnEntityNameList's own click handler below), cleared by
+                // typing by hand or switching to a different entity type.
+                let dtFnEntityNameSelectedId = null;
+                // Fetches list_periods_for_entity for whatever #fnEntityNameInput is currently
+                // resolved to and populates #fnEntityPeriodSelect — the "column"-metric
+                // counterpart to the "row"-metric branch's own list_periods_for_metric fetch
+                // below. Scoped by ENTITY, not metric (every metric on a "column"-type entity
+                // shares the same period range, since they're all just columns on the same row) —
+                // so switching between two metrics on the SAME already-picked entity instance
+                // just re-runs this rather than forcing the user to re-search the entity.
+                const dtFnLoadPeriodsForEntityColumnMetric = async () => {
+                    const expectedEntry = dtFnSelectedEntry;
+                    if (expectedEntry.kind !== "column-metric" || !dtFnEntityNameSelectedId) return;
+                    dtFnEntityPeriodFieldEl.style.display = "";
+                    dtFnInsertBtn.style.display = "none";
+                    dtFnEntityPeriodSelectEl.innerHTML = `<option value="">Loading periods…</option>`;
+                    dtFnUpdateFormulaPreview();
+                    try {
+                        const entityTypes = await getEntityRegistry();
+                        const entityDef = entityTypes.find((e) => e.entity === expectedEntry.entityType);
+                        const query = entityDef && entityDef.ui_queries && entityDef.ui_queries.list_periods_for_entity;
+                        if (dtFnSelectedEntry !== expectedEntry) return; // a newer pick superseded this while the await was in flight
+                        if (!query || !query.sql) throw new Error("list_periods_for_entity isn't defined in entity-registry.json");
+                        const sql = query.sql.replace(/\{\{entityId\}\}/g, `'${escapeSqlLiteral(dtFnEntityNameSelectedId)}'`);
+                        const data = await runGeneratedSql(sql, null, "formula picker: entity periods");
+                        if (dtFnSelectedEntry !== expectedEntry) return;
+                        const periods = (data.rows || []).map((r) => String(r[0])).filter(Boolean);
+                        dtFnEntityPeriodSelectEl.innerHTML = periods.length
+                            ? periods.map((p) => `<option value="${dtFnEscapeHtml(p)}">${dtFnEscapeHtml(p)}</option>`).join("")
+                            : `<option value="">No data available</option>`;
+                        dtFnInsertBtn.style.display = periods.length ? "" : "none";
+                    } catch (e) {
+                        console.warn("[Formula] couldn't load periods for entity:", e.message);
+                        if (dtFnSelectedEntry === expectedEntry) dtFnEntityPeriodSelectEl.innerHTML = `<option value="">Couldn't load periods</option>`;
+                    }
+                    dtFnUpdateFormulaPreview();
+                };
+
                 const dtFnOnMetricChange = async () => {
                     const metric = dtFnSelectedMetric;
+                    const selectedEntry = dtFnSelectedEntry;
                     dtFnStatusEl.style.display = "none";
+                    dtFnMetricClearBtnEl.style.display = metric ? "" : "none";
                     if (!metric) {
                         dtFnEntityFieldEl.style.display = "none";
                         dtFnPeriodFieldEl.style.display = "none";
+                        dtFnEntityPeriodFieldEl.style.display = "none";
+                        dtFnEntityNameFieldEl.style.display = "none";
+                        dtFnDynamicMetricFieldEl.style.display = "none";
                         dtFnInsertBtn.style.display = "none";
                         dtFnUpdateFormulaPreview();
                         return;
                     }
+
+                    if (selectedEntry.kind === "row-metric") {
+                        // The entity is already named by the Line Item itself (picking it picked
+                        // the specific sector too) — no Company/Entity row at all, and no fiscal
+                        // year/quarter: the period dropdown is whatever real period values THIS
+                        // SPECIFIC metric actually has (list_periods_for_metric), fetched fresh
+                        // per metric since the real text format (daily/monthly/quarterly/yearly)
+                        // varies and is never known ahead of time.
+                        dtFnEntityFieldEl.style.display = "none";
+                        dtFnPeriodFieldEl.style.display = "none";
+                        dtFnEntityNameFieldEl.style.display = "none";
+                        dtFnDynamicMetricFieldEl.style.display = "none";
+                        dtFnEntityPeriodFieldEl.style.display = "";
+                        dtFnInsertBtn.style.display = "none"; // re-shown below once periods actually load
+                        dtFnEntityPeriodSelectEl.innerHTML = `<option value="">Loading periods…</option>`;
+                        dtFnUpdateFormulaPreview();
+                        try {
+                            const entityTypes = await getEntityRegistry();
+                            const entityDef = entityTypes.find((e) => e.entity === selectedEntry.entityType);
+                            const query = entityDef && entityDef.ui_queries && entityDef.ui_queries.list_periods_for_metric;
+                            // A newer pick could have resolved out of order while this await was
+                            // in flight — bail if the selection no longer agrees with this call.
+                            if (dtFnSelectedMetric !== metric) return;
+                            if (!query || !query.sql) throw new Error("list_periods_for_metric isn't defined in entity-registry.json");
+                            const sql = query.sql.replace(/\{\{metricId\}\}/g, `'${escapeSqlLiteral(selectedEntry.metricId)}'`);
+                            const data = await runGeneratedSql(sql, null, "formula picker: row-metric periods");
+                            if (dtFnSelectedMetric !== metric) return;
+                            const periods = (data.rows || []).map((r) => String(r[0])).filter(Boolean);
+                            dtFnEntityPeriodSelectEl.innerHTML = periods.length
+                                ? periods.map((p) => `<option value="${dtFnEscapeHtml(p)}">${dtFnEscapeHtml(p)}</option>`).join("")
+                                : `<option value="">No data available</option>`;
+                            dtFnInsertBtn.style.display = periods.length ? "" : "none";
+                        } catch (e) {
+                            console.warn("[Formula] couldn't load periods for row-metric:", e.message);
+                            if (dtFnSelectedMetric === metric) dtFnEntityPeriodSelectEl.innerHTML = `<option value="">Couldn't load periods</option>`;
+                        }
+                        dtFnUpdateFormulaPreview();
+                        return;
+                    }
+
+                    if (selectedEntry.kind === "column-metric") {
+                        // The metric is generic (same shape Company's own metrics have), so a
+                        // specific entity instance still has to be picked separately — same role
+                        // #fnCompanyInput plays for Company, just generalized to whatever entity
+                        // type this is. Preserves an already-picked instance across a metric
+                        // SWITCH within the SAME entity type (e.g. "Total AUM" -> "Domestic AUM"
+                        // for the same PMS provider) rather than forcing a re-search — only reset
+                        // when the entity TYPE itself changes.
+                        dtFnEntityFieldEl.style.display = "none";
+                        dtFnPeriodFieldEl.style.display = "none";
+                        dtFnDynamicMetricFieldEl.style.display = "none";
+                        const keepPickedEntity = dtFnEntityNameFieldEl.style.display !== "none"
+                            && dtFnEntityNameLabelEl.textContent === selectedEntry.entityType
+                            && dtFnEntityNameSelectedId;
+                        dtFnEntityNameFieldEl.style.display = "";
+                        dtFnEntityNameLabelEl.textContent = selectedEntry.entityType;
+                        dtFnEntityNameInputEl.placeholder = `Search ${selectedEntry.entityType}...`;
+                        dtFnEntityNameListEl.style.display = "none";
+                        if (keepPickedEntity) {
+                            await dtFnLoadPeriodsForEntityColumnMetric();
+                        } else {
+                            dtFnEntityNameInputEl.value = "";
+                            dtFnEntityNameSelectedId = null;
+                            dtFnEntityPeriodFieldEl.style.display = "none";
+                            dtFnInsertBtn.style.display = "none";
+                            dtFnUpdateFormulaPreview();
+                        }
+                        return;
+                    }
+
+                    if (selectedEntry.kind === "dynamic-entity") {
+                        // The Line Item itself IS the entity (Operational: a company) — no
+                        // Company/Entity row, no fiscal year/quarter. There's no cross-company
+                        // metrics catalog, so which metric comes next is picked in its OWN field,
+                        // scoped to this one company's JSON — see dtFnLoadDynamicMetricItems.
+                        dtFnEntityFieldEl.style.display = "none";
+                        dtFnPeriodFieldEl.style.display = "none";
+                        dtFnEntityNameFieldEl.style.display = "none";
+                        dtFnEntityPeriodFieldEl.style.display = "none";
+                        dtFnInsertBtn.style.display = "none";
+                        dtFnDynamicMetricFieldEl.style.display = "";
+                        dtFnSelectedDynamicMetric = null;
+                        dtFnDynamicMetricItems = [];
+                        dtFnDynamicMetricListEl.style.display = "none";
+                        dtFnDynamicMetricInputEl.value = "";
+                        dtFnDynamicMetricInputEl.disabled = true;
+                        dtFnDynamicMetricInputEl.placeholder = "Loading metrics…";
+                        dtFnUpdateFormulaPreview();
+                        try {
+                            const items = await dtFnLoadDynamicMetricItems(selectedEntry);
+                            // A newer pick could have resolved out of order while this await was
+                            // in flight — bail if the selection no longer agrees with this call.
+                            if (dtFnSelectedMetric !== metric) return;
+                            dtFnDynamicMetricItems = items;
+                            dtFnDynamicMetricInputEl.disabled = false;
+                            dtFnDynamicMetricInputEl.placeholder = "Search metric...";
+                        } catch (e) {
+                            console.warn("[Formula] couldn't load metrics for entity:", e.message);
+                            if (dtFnSelectedMetric === metric) dtFnDynamicMetricInputEl.placeholder = "Couldn't load metrics — try again.";
+                        }
+                        return;
+                    }
+
+                    // ── Company path (unchanged) ──
+                    dtFnEntityPeriodFieldEl.style.display = "none";
+                    dtFnEntityNameFieldEl.style.display = "none";
+                    dtFnDynamicMetricFieldEl.style.display = "none";
+
                     const entry = (METRIC_REGISTRY.metrics || []).find((m) => m.name === metric);
                     dtFnHasAnnual = !!(entry && entry.annual);
                     dtFnHasQuarterly = !!(entry && entry.quarterly);
@@ -2801,6 +3798,7 @@ function applyRibbonView() {
                     dtFnUpdateFormulaPreview();
                 };
                 dtFnOnMetricChange(); // establish the initial (nothing picked yet) hidden state
+                dtFnEntityPeriodSelectEl.addEventListener("change", dtFnUpdateFormulaPreview);
 
                 // Live company search — same /goindiastock/company_search endpoint the main Get
                 // Financials dropdown uses, but a plain text input + rendered <ul> here rather than
@@ -2979,51 +3977,14 @@ function applyRibbonView() {
                     if (dtFnStatusRevertTimer) { clearTimeout(dtFnStatusRevertTimer); dtFnStatusRevertTimer = null; }
                 };
 
-                // Wired to the outer-scope hook the Formula Picker page's Back button calls (see
-                // its own declaration/listener above) — clears everything Insert leaves behind
-                // (metric stays picked by design while still on the page, for repeat inserts) so
-                // leaving the page always lands back on the plain, nothing-picked metric field.
-                dtFnResetFormulaPicker = () => {
-                    dtFnClearStatusRevertTimer();
-                    dtFnMetricListEl.style.display = "none";
-                    dtFnSelectedMetric = "";
-                    dtFnMetricInputEl.value = "";
-                    dtFnCompanyInput.value = "";
-                    dtFnClearCompanyCellRef();
-                    dtFnRenderCompanySuggestions([]);
-                    dtFnSetArmedPick(null);
-                    dtFnStatusEl.style.display = "none";
-                    dtFnInsertBtn.style.display = "";
-                    dtFnOnMetricChange();
-                };
-
-                dtFnInsertBtn.addEventListener("click", async () => {
-                    dtFnClearStatusRevertTimer();
-                    // dtFnCompanyCellRef is only ever set by dtFnCaptureArmedCell, from a real sheet
-                    // name + Excel-validated cell address — no hand-typed syntax to check any more
-                    // (that was the OLD separate #fnCompanyCellRef text box's job, removed in favor
-                    // of click-to-pick covering it too).
-                    const cellRef = dtFnCompanyCellRef;
-                    const company = dtFnCompanyInput.value.trim();
-                    const metric = dtFnSelectedMetric;
-                    const year = parseInt(dtFnYearInput.value, 10);
-                    const periodType = dtFnEffectivePeriodType();
-                    const quarter = periodType === "quarterly" ? parseInt(dtFnQuarterSelectEl.value, 10) : null;
-                    dtFnStatusEl.style.display = "none";
-                    if (!cellRef && !company) { dtFnStatusEl.className = "fb-status err"; dtFnStatusEl.textContent = "Pick a company, or click a cell containing one, first."; dtFnStatusEl.style.display = "block"; return; }
-                    if (!metric) { dtFnStatusEl.className = "fb-status err"; dtFnStatusEl.textContent = "Pick a metric first."; dtFnStatusEl.style.display = "block"; return; }
-                    // A picked cell stands in for a typed year — its VALUE is the period at recalc
-                    // time, so there's nothing numeric to validate here.
-                    if (!dtFnYearCellRef && !Number.isFinite(year)) { dtFnStatusEl.className = "fb-status err"; dtFnStatusEl.textContent = "Enter a valid year."; dtFnStatusEl.style.display = "block"; return; }
-                    if (periodType === "quarterly" && !Number.isFinite(quarter)) { dtFnStatusEl.className = "fb-status err"; dtFnStatusEl.textContent = "Pick a quarter."; dtFnStatusEl.style.display = "block"; return; }
-
+                // Shared by every path below: writes the formula, shows the same neutral
+                // read-back status, and schedules the Insert button's own 3s reappearance —
+                // identical regardless of WHICH kind of entity this formula is for. `afterInsert`
+                // is where a path's own extra post-insert cleanup goes (only the Company path
+                // needs one, to clear its company field — see its own call below).
+                const dtFnInsertFormulaAndShowStatus = async (formula, numberFormat, afterInsert) => {
                     dtFnInsertBtn.disabled = true;
                     try {
-                        // The checks above already guarantee enough is picked, so this is always
-                        // non-null here — same builder the live preview (#fnFormulaPreview) uses, so
-                        // what gets written is always exactly what was just shown.
-                        const { formula, numberFormat } = dtFnBuildFormulaText();
-
                         await Excel.run(async (context) => {
                             const range = context.workbook.getSelectedRange();
                             range.formulas = [[formula]];
@@ -3033,8 +3994,9 @@ function applyRibbonView() {
                         // Neutral grey, not the green "ok" banner — an insert that worked is just a
                         // result to read back (and copy), not a verdict worth celebrating every
                         // time. innerHTML, so dtFnEscapeHtml has to run over the formula: it
-                        // carries the user's own company name and the metric name, both of which
-                        // can contain characters that would otherwise be parsed as markup.
+                        // carries the user's own typed text (a company/entity name, a metric
+                        // name), which can contain characters that would otherwise be parsed as
+                        // markup.
                         dtFnStatusEl.className = "fb-status neutral";
                         dtFnStatusEl.innerHTML = `<span class="fb-status-label">Formula:</span><span class="fb-status-formula">${dtFnEscapeHtml(formula)}</span>`;
                         dtFnStatusEl.style.display = "block";
@@ -3047,6 +4009,86 @@ function applyRibbonView() {
                             dtFnStatusEl.style.display = "none";
                             dtFnInsertBtn.style.display = "";
                         }, 3000);
+                        if (afterInsert) afterInsert();
+                    } catch (e) {
+                        dtFnStatusEl.className = "fb-status err";
+                        dtFnStatusEl.textContent = e.message || "Couldn't insert the formula — please try again.";
+                        dtFnStatusEl.style.display = "block";
+                    } finally {
+                        dtFnInsertBtn.disabled = false;
+                    }
+                };
+
+                dtFnInsertBtn.addEventListener("click", async () => {
+                    dtFnClearStatusRevertTimer();
+                    dtFnStatusEl.style.display = "none";
+
+                    const metric = dtFnSelectedMetric;
+                    if (!metric) { dtFnStatusEl.className = "fb-status err"; dtFnStatusEl.textContent = "Pick a metric first."; dtFnStatusEl.style.display = "block"; return; }
+
+                    // "row-metric" (Sector-shaped) — no company/cell-ref, no fiscal year/quarter
+                    // to validate; just the period dropdown, which is only ever populated with
+                    // periods that genuinely have data (see dtFnOnMetricChange).
+                    if (dtFnSelectedEntry.kind === "row-metric") {
+                        if (!dtFnEntityPeriodSelectEl.value) { dtFnStatusEl.className = "fb-status err"; dtFnStatusEl.textContent = "Pick a period first."; dtFnStatusEl.style.display = "block"; return; }
+                        const { formula, numberFormat } = dtFnBuildFormulaText();
+                        // Nothing to clear afterward — there's no company field here, and the
+                        // period (like the Company path's own year) deliberately survives for
+                        // the next insert.
+                        await dtFnInsertFormulaAndShowStatus(formula, numberFormat);
+                        return;
+                    }
+
+                    // "column-metric" (PMS-shaped) — needs a specific entity instance typed/
+                    // picked (same requirement Company's own field has), plus a period (only
+                    // populated once that entity resolves — see dtFnLoadPeriodsForEntityColumnMetric).
+                    if (dtFnSelectedEntry.kind === "column-metric") {
+                        if (!dtFnEntityNameInputEl.value.trim()) { dtFnStatusEl.className = "fb-status err"; dtFnStatusEl.textContent = `Pick a ${dtFnSelectedEntry.entityType}, or type one, first.`; dtFnStatusEl.style.display = "block"; return; }
+                        if (!dtFnEntityPeriodSelectEl.value) { dtFnStatusEl.className = "fb-status err"; dtFnStatusEl.textContent = "Pick a period first."; dtFnStatusEl.style.display = "block"; return; }
+                        const { formula, numberFormat } = dtFnBuildFormulaText();
+                        // The entity name (like Company's own field) deliberately survives for
+                        // the next insert — the next formula is usually the same instance, a
+                        // different metric.
+                        await dtFnInsertFormulaAndShowStatus(formula, numberFormat);
+                        return;
+                    }
+
+                    // "dynamic-entity" (Operational-shaped) — the Line Item named the company;
+                    // needs a metric picked from #fnDynamicMetricField, plus a period (only
+                    // populated once that metric's own periods are known — see
+                    // dtFnDynamicMetricListEl's own click handler).
+                    if (dtFnSelectedEntry.kind === "dynamic-entity") {
+                        if (!dtFnSelectedDynamicMetric) { dtFnStatusEl.className = "fb-status err"; dtFnStatusEl.textContent = "Pick a metric first."; dtFnStatusEl.style.display = "block"; return; }
+                        if (!dtFnEntityPeriodSelectEl.value) { dtFnStatusEl.className = "fb-status err"; dtFnStatusEl.textContent = "Pick a period first."; dtFnStatusEl.style.display = "block"; return; }
+                        const { formula, numberFormat } = dtFnBuildFormulaText();
+                        // The metric pick (like PMS's own entity name) deliberately survives for
+                        // the next insert — the next formula is usually the same company, a
+                        // different metric or period.
+                        await dtFnInsertFormulaAndShowStatus(formula, numberFormat);
+                        return;
+                    }
+
+                    // ── Company path (unchanged) ──
+                    // dtFnCompanyCellRef is only ever set by dtFnCaptureArmedCell, from a real sheet
+                    // name + Excel-validated cell address — no hand-typed syntax to check any more
+                    // (that was the OLD separate #fnCompanyCellRef text box's job, removed in favor
+                    // of click-to-pick covering it too).
+                    const cellRef = dtFnCompanyCellRef;
+                    const company = dtFnCompanyInput.value.trim();
+                    const year = parseInt(dtFnYearInput.value, 10);
+                    const periodType = dtFnEffectivePeriodType();
+                    const quarter = periodType === "quarterly" ? parseInt(dtFnQuarterSelectEl.value, 10) : null;
+                    if (!cellRef && !company) { dtFnStatusEl.className = "fb-status err"; dtFnStatusEl.textContent = "Pick a company, or click a cell containing one, first."; dtFnStatusEl.style.display = "block"; return; }
+                    // A picked cell stands in for a typed year — its VALUE is the period at recalc
+                    // time, so there's nothing numeric to validate here.
+                    if (!dtFnYearCellRef && !Number.isFinite(year)) { dtFnStatusEl.className = "fb-status err"; dtFnStatusEl.textContent = "Enter a valid year."; dtFnStatusEl.style.display = "block"; return; }
+                    if (periodType === "quarterly" && !Number.isFinite(quarter)) { dtFnStatusEl.className = "fb-status err"; dtFnStatusEl.textContent = "Pick a quarter."; dtFnStatusEl.style.display = "block"; return; }
+
+                    // The checks above already guarantee enough is picked, so this is always
+                    // non-null here — same builder the live preview (#fnFormulaPreview) uses, so
+                    // what gets written is always exactly what was just shown.
+                    const { formula, numberFormat } = dtFnBuildFormulaText();
+                    await dtFnInsertFormulaAndShowStatus(formula, numberFormat, () => {
                         // Clear the company row so a successful insert doesn't leave
                         // dtFnCompanyInput/dtFnCompanyCellRef holding text forever — those two are
                         // exactly what updateInputModeDimming reads to decide "the user is using
@@ -3065,14 +4107,4549 @@ function applyRibbonView() {
                         // picks the next destination cell doesn't get read as a pick.
                         dtFnSetArmedPick(null);
                         updateInputModeDimming();
+                    });
+                });
+
+                // ══════════════════════════════════════════════════════════════════════════
+                // v4 Tier-1 multi-axis flow — DOM wiring. dtFnV4CreateState/IsLocked/ToggleInSet/
+                // ComputeSpec/Summarize etc. (pure logic, no DOM) are declared earlier in this
+                // same closure, right after the plain element lookups. Everything below reaches
+                // forward into functions declared FURTHER DOWN this file's outer closure
+                // (buildLiveFormulaGrid, buildEntityFormulaCell, writeDownloadedTableToSheet,
+                // getSelectedCellAnchor, findFirstBlankBlock, qdWithExcelBusy, escFormulaText,
+                // gapiHeaders) — safe, since none of this runs until a later event (button click),
+                // by which point the whole script has finished its synchronous top-to-bottom init,
+                // same pattern dtFnEnsureEntityGroupsLoaded already relies on for getEntityRegistry.
+                const dtV4PanelEl = document.getElementById("dtV4Panel");
+                const dtV4EntityPillBtnEl = document.getElementById("dtV4EntityPillBtn");
+                const dtV4EntityPillNameEl = document.getElementById("dtV4EntityPillName");
+                // Pop-out launch card. Deliberately NOT added to dtV4RequiredEls below: a missing
+                // launch card should degrade to "the builder stays in the pane", never to "the
+                // whole v4 flow is disabled and the legacy picker takes over".
+                const dtV4PanelTopRowEl = document.querySelector(".dt-v4-panel-toprow");
+                const dtV4LaunchCardEl = document.getElementById("dtV4LaunchCard");
+                const dtV4DialogUnsupportedEl = document.getElementById("dtV4DialogUnsupported");
+                const dtV4LaunchBtnEl = document.getElementById("dtV4LaunchBtn");
+                const dtV4LaunchStatusEl = document.getElementById("dtV4LaunchStatus");
+                // dtV4SummaryPillEl, the view-switch toggle, the per-axis cards/chips, the
+                // config/chip-box/preview sections and their own start-cell/swap/status/insert
+                // controls all lived here — removed along with the checklist builder UI. The
+                // status element the filter panel's own period-add/NL-parse errors still write to
+                // (dtV4StatusEl) now sits directly under #dtV4Panel instead (see its own HTML
+                // comment); dtV4CopyListBtnEl moved into the sandbox's own action row.
+                const dtV4StatusEl = document.getElementById("dtV4StatusEl");
+                const dtV4CopyListBtnEl = document.getElementById("dtV4CopyListBtn");
+                const dtFormulaLegacyFieldsEl = document.getElementById("dtFormulaLegacyFields");
+                const dtV4ModalTitleEl = document.getElementById("dtV4ModalTitleEl");
+                const dtV4ModalFootEl = document.getElementById("dtV4ModalFoot");
+                const dtV4ModalDoneBtnEl = document.getElementById("dtV4ModalDoneBtn");
+                // Table-creation sandbox — see dtFnV4RenderCellGridMode's own comment.
+                const dtV4GridModeBodyEl = document.getElementById("dtV4GridModeBody");
+                const dtV4GridStartCellInputEl = document.getElementById("dtV4GridStartCellInput");
+                const dtV4GridEndCellDisplayEl = document.getElementById("dtV4GridEndCellDisplay");
+                // Which-axis-is-fixed tabs' own row + the worked example that appears while one
+                // is hovered. Hidden entirely for a coupled entity (Sector) — there is no third
+                // axis left to fix, so a tab strip would be a control over nothing. Deliberately
+                // NOT in dtV4RequiredEls: without it there is simply no way to switch which axis
+                // is fixed, which costs a feature, not the whole v4 flow.
+                const dtV4GridAxisTabsRowEl = document.getElementById("dtV4GridAxisTabsRow");
+                const dtV4GridAxisTabsEl = document.getElementById("dtV4GridAxisTabs");
+                const dtV4AxisTabPreviewEl = document.getElementById("dtV4AxisTabPreview");
+                const dtV4GridFixedPillWrapEl = document.getElementById("dtV4GridFixedPillWrap");
+                const dtV4GridFixedPillEl = document.getElementById("dtV4GridFixedPill");
+                const dtV4GridFixedPillTextEl = document.getElementById("dtV4GridFixedPillText");
+                const dtV4GridFixedPopEl = document.getElementById("dtV4GridFixedPop");
+                // One metric's own period list — see dtFnV4OpenMetricPeriodPop.
+                const dtV4MetricPeriodPopEl = document.getElementById("dtV4MetricPeriodPop");
+                // Shown when Period is the fixed axis and no metric is in the grid yet — see
+                // dtFnV4RenderCellGridMode's own lock-hint logic.
+                const dtV4GridFixLockHintEl = document.getElementById("dtV4GridFixLockHint");
+                const dtV4GridWrapEl = document.getElementById("dtV4GridWrap");
+                const dtV4SimTableEl = document.getElementById("dtV4SimTable");
+                const dtV4GridAcPopEl = document.getElementById("dtV4GridAcPop");
+                const dtV4GridStatusEl = document.getElementById("dtV4GridStatusEl");
+                // Matching-companies pop-up — see dtFnV4RenderMatchPop. Deliberately NOT in
+                // dtV4RequiredEls: without it "View all" simply does nothing, which is a far
+                // better failure than disabling the whole v4 flow.
+                const dtV4MatchPopBackdropEl = document.getElementById("dtV4MatchPopBackdrop");
+                const dtV4MatchPopEl = document.getElementById("dtV4MatchPop");
+                const dtV4MatchPopTitleEl = document.getElementById("dtV4MatchPopTitle");
+                const dtV4MatchPopSearchEl = document.getElementById("dtV4MatchPopSearch");
+                const dtV4MatchPopToolsEl = document.getElementById("dtV4MatchPopTools");
+                const dtV4MatchPopListEl = document.getElementById("dtV4MatchPopList");
+                const dtV4MatchPopIndexRowEl = document.getElementById("dtV4MatchPopIndexRow");
+                const dtV4MatchPopDoneBtnEl = document.getElementById("dtV4MatchPopDoneBtn");
+                const dtV4MatchPopCloseBtnEl = document.getElementById("dtV4MatchPopCloseBtn");
+                const dtV4GridInsertBtnEl = document.getElementById("dtV4GridInsertBtn");
+                const dtV4GridClearBtnEl = document.getElementById("dtV4GridClearBtn");
+
+                // FAIL LOUDLY, not silently. The wiring below dereferences these elements
+                // directly; a single missing one throws on first use and abandons EVERY
+                // addEventListener call after it, leaving a UI that LOOKS right (the markup is
+                // all static) but is completely inert, with nothing in the console unless you
+                // happened to be watching at load time. That exact failure really happened: the
+                // task pane had been loaded against older markup, webpack hot-swapped the new
+                // HTML in afterwards, and the already-executed JS had thrown on the very first
+                // v4 element it touched. Diagnosing it took far longer than it should have, so
+                // the missing names are now named explicitly, up front.
+                const dtV4RequiredEls = {
+                    dtV4PanelEl, dtV4EntityPillBtnEl, dtV4EntityPillNameEl,
+                    dtV4StatusEl, dtV4CopyListBtnEl,
+                    dtFormulaLegacyFieldsEl, dtV4ModalTitleEl,
+                    dtV4ModalFootEl, dtV4ModalDoneBtnEl,
+                    dtV4GridModeBodyEl, dtV4GridStartCellInputEl, dtV4GridEndCellDisplayEl,
+                    dtV4GridFixedPillEl, dtV4GridFixedPillTextEl, dtV4GridFixedPopEl, dtV4GridFixLockHintEl,
+                    dtV4GridWrapEl, dtV4SimTableEl, dtV4GridAcPopEl, dtV4GridStatusEl, dtV4GridInsertBtnEl, dtV4GridClearBtnEl,
+                };
+                const dtV4MissingEls = Object.keys(dtV4RequiredEls).filter((k) => !dtV4RequiredEls[k]);
+                if (dtV4MissingEls.length) {
+                    console.error("[Formula v4] DISABLED for this load — these elements weren't in the DOM when the script ran: "
+                        + dtV4MissingEls.join(", ")
+                        + ". Usually means the page is running against stale markup (hot-reload swapped HTML in after the JS ran) — a full reload of the task pane fixes it.");
+                }
+
+                // Real entity-registry.json entries, keyed by name — refreshed alongside
+                // dtFnMetricGroups by dtFnEnsureEntityGroupsLoaded (one new line added there).
+                // Tier detection below reads this instead of re-fetching.
+                let dtFnEntityDefsByName = new Map();
+
+                // Does this entity type use the multi-axis Formula Picker at all? "Company" is a
+                // virtual entity (lives in metric-registry.json, not entity-registry.json) —
+                // hardcoded true here, the ONE unavoidable name check in this whole mechanism;
+                // for everything else it's pure registry data. An entity with
+                // formula_picker_v4.enabled false stays on the OLD single-pick flow — none do
+                // today (F&O was the last one).
+                const dtFnV4IsEnabledFor = (entityType) => {
+                    if (entityType === "Company") return true;
+                    const entry = dtFnEntityDefsByName.get(entityType);
+                    return !!(entry && entry.formula_picker_v4 && entry.formula_picker_v4.enabled);
+                };
+                // This entity type's own per-axis rules, exactly as declared in the registry (see
+                // entity-registry.json's _formula_picker_v4_axes doc). Company has no registry
+                // entry, so it takes the defaults: all three axes freely multi-select. Anything a
+                // registry entry leaves out also falls back to those defaults, inside
+                // dtFnV4CreateState — so a half-declared axes object can't break the picker.
+                const dtFnV4AxesFor = (entityType) => {
+                    const entry = dtFnEntityDefsByName.get(entityType);
+                    return (entry && entry.formula_picker_v4 && entry.formula_picker_v4.axes) || null;
+                };
+                // dtFnV4AxisSelectable lived here — dead along with the checklist views that
+                // read it to decide which axis card/chip to show.
+
+                let dtFnActiveEntityType = "Company";
+                let dtFnV4State = dtFnV4CreateState("Company", dtFnV4AxesFor("Company"));
+
+                // Company's v4 grids are annual-only — quarter support stays available ONLY for
+                // the single-formula case (via this lenient parse), since buildLiveFormulaGrid's
+                // own period axis has no slot for a separate quarter argument. A bad/unparseable
+                // year is caught by the caller (dtFnV4AddCompanyPeriod below) before it ever reaches a
+                // Set, so this never has to handle garbage input defensively.
+                // The 4-digit match comes FIRST and only then the FY-2-digit one, because a bare
+                // /(\d{2})/ would happily read "2024" as 20. "FY24"/"FY'24" -> 2024; a 2-digit year
+                // is read as 20xx, which is the only sane reading for a tool whose data starts in
+                // the 1990s but whose UI has never been asked for a 19xx fiscal year.
+                const dtFnV4ParseCompanyPeriod = (text) => {
+                    const s = String(text || "").trim();
+                    const qMatch = s.match(/q([1-4])/i);
+                    const yMatch = s.match(/(\d{4})/);
+                    const fyShort = yMatch ? null : s.match(/fy\s*'?(\d{2})\b/i);
+                    const year = yMatch ? parseInt(yMatch[1], 10)
+                        : fyShort ? 2000 + parseInt(fyShort[1], 10)
+                        : NaN;
+                    return { year, quarter: qMatch ? parseInt(qMatch[1], 10) : null };
+                };
+
+                // One typed period entry -> the list of periods it MEANS.
+                //
+                // Exists because a range used to be accepted and then silently truncated: the
+                // parser above matches the FIRST 4-digit run it finds, so "FY2022-FY2025" and
+                // "2022-2025" both resolved to the single year 2022 — a screen the user believes is
+                // a 4-year average quietly became a 1-year snapshot, with no error to notice.
+                // ("FY22-FY25" matched no 4-digit run at all and was rejected outright, which at
+                // least failed loudly.)
+                //
+                // Expansion happens HERE, at the input boundary, rather than inside
+                // dtFnV4ParseCompanyPeriod: that keeps its {year, quarter} contract (which
+                // dtFnV4FilterPeriodLiteral and literalPeriodValue both depend on) untouched, and
+                // it means the expansion lands as N separate, visible, individually-removable chips
+                // instead of hiding a multi-year meaning inside one chip.
+                //
+                // Quarters are deliberately NOT expanded — "Q1 2022-Q3 2024" has no unambiguous
+                // reading (11 quarters? the same quarter across 3 years?), so it falls through
+                // untouched and is handled as a single entry exactly as before.
+                const DT_V4_PERIOD_RANGE_CAP = 15;
+                const dtFnV4ExpandPeriodInput = (text) => {
+                    const s = String(text || "").trim();
+                    if (!s || /q[1-4]/i.test(s)) return s ? [s] : [];
+                    // "2022-2025", "FY22 - FY25", "FY2022–FY2025" (en dash and "to" included).
+                    const m = s.match(/^(?:fy\s*'?)?(\d{2}|\d{4})\s*(?:-|–|—|to)\s*(?:fy\s*'?)?(\d{2}|\d{4})$/i);
+                    if (!m) return [s];
+                    const norm = (v) => (v.length === 2 ? 2000 + parseInt(v, 10) : parseInt(v, 10));
+                    const a = norm(m[1]), b = norm(m[2]);
+                    if (!Number.isFinite(a) || !Number.isFinite(b) || b < a) return [s];
+                    // A fat-fingered "2022-20255" must not generate thousands of subqueries; past
+                    // the cap the input is left alone so the caller rejects it the normal way.
+                    if (b - a + 1 > DT_V4_PERIOD_RANGE_CAP) return [s];
+                    const fy = /fy/i.test(s);
+                    const out = [];
+                    for (let y = a; y <= b; y++) out.push(fy ? `FY${y}` : String(y));
+                    return out;
+                };
+
+                // ── Entity filters: value parsing + SQL fragments ──────────────────────────
+                // The two PURE layers of the entity-filter feature ("companies with revenue >
+                // 1000cr", "top 10 PMS by domestic_aum"). Kept free of DOM/Excel/network on
+                // purpose: everything here is a plain input->output function, which is what makes
+                // the unit arithmetic and the generated SQL checkable without a live workbook.
+
+                // Scale of one WRITTEN unit, in rupees. Deliberately not an LLM call: the TARGET
+                // unit is already declared per metric by metric-registry.json's own "unit" field,
+                // so the only unknown is which of these ~7 suffixes was typed — and a wrong guess
+                // there doesn't surface as an error, it silently returns the wrong companies.
+                const DT_V4_VALUE_SCALES = [
+                    { re: /^(k|thousand|thousands)$/, factor: 1e3, label: "thousand" },
+                    { re: /^(l|lac|lacs|lakh|lakhs)$/, factor: 1e5, label: "lakh" },
+                    { re: /^(m|mn|mm|million|millions)$/, factor: 1e6, label: "million" },
+                    { re: /^(cr|crs|crore|crores)$/, factor: 1e7, label: "crore" },
+                    { re: /^(b|bn|billion|billions)$/, factor: 1e9, label: "billion" },
+                    { re: /^(t|tn|trillion|trillions)$/, factor: 1e12, label: "trillion" },
+                ];
+                // How the metric's own stored column is denominated. Only a rupee-denominated
+                // metric can take a written scale suffix at all.
+                const dtFnV4MetricUnitInfo = (metricUnit) => {
+                    const u = String(metricUnit || "").trim().toLowerCase().replace(/\.$/, "");
+                    if (/^(rs\s*)?cr$/.test(u) || /^(rs\s*)?crore?s?$/.test(u)) return { kind: "rupee", factor: 1e7, label: "Cr" };
+                    if (u === "%" || u === "percent" || u === "pct") return { kind: "percent", factor: 1, label: "%" };
+                    if (u === "x" || u === "times") return { kind: "multiple", factor: 1, label: "x" };
+                    return { kind: "plain", factor: 1, label: metricUnit || "" };
+                };
+                // "1000 cr" / "100 million rupees" -> a number in the METRIC's own unit, ready to
+                // compare against the stored column. `note` is what the UI echoes back, so a
+                // misread is visible BEFORE the query runs rather than after wrong rows land.
+                const dtFnV4ParseFilterValue = (text, metricUnit) => {
+                    const unitInfo = dtFnV4MetricUnitInfo(metricUnit);
+                    let s = String(text == null ? "" : text).trim().toLowerCase();
+                    if (!s) return { ok: false, reason: "Enter a value." };
+                    // Currency decoration + digit grouping (Western 1,000,000 and Indian 10,00,000).
+                    s = s.replace(/[₹]/g, " ").replace(/\b(inr|rs|rupees?)\b\.?/g, " ").replace(/,/g, "").trim();
+                    // Trailing "." on an abbreviation ("cr.") but not on a decimal ("1.5"). Written
+                    // as a capture group rather than the more obvious lookbehind on purpose: Excel
+                    // for Mac is WebKit, lookbehind only reached Safari 16.4, and Babel transpiles
+                    // syntax but cannot polyfill a regex-ENGINE feature — an unsupported regex
+                    // literal is a parse-time SyntaxError that would take the whole bundle down,
+                    // not just this function. Nothing else in this codebase uses lookbehind either.
+                    s = s.replace(/([a-z])\.$/, "$1");
+                    const m = s.match(/^(-?\d+(?:\.\d+)?)\s*([a-z%]*)$/);
+                    if (!m) return { ok: false, reason: `Couldn't read "${String(text).trim()}" as a number.` };
+                    const num = Number(m[1]);
+                    if (!Number.isFinite(num)) return { ok: false, reason: `Couldn't read "${String(text).trim()}" as a number.` };
+                    const suffix = m[2];
+                    if (!suffix) {
+                        // A bare number means "already in the metric's own unit" — the same unit the
+                        // UI labels that metric with, so what is seen is what was typed.
+                        return { ok: true, value: num, note: unitInfo.label ? `read as ${num} ${unitInfo.label}` : `read as ${num}` };
+                    }
+                    if (suffix === "%") {
+                        if (unitInfo.kind !== "percent") return { ok: false, reason: `This metric isn't a percentage (it's in ${unitInfo.label || "plain units"}).` };
+                        return { ok: true, value: num, note: `read as ${num}%` };
+                    }
+                    if (suffix === "x") {
+                        if (unitInfo.kind !== "multiple") return { ok: false, reason: `This metric isn't a multiple (it's in ${unitInfo.label || "plain units"}).` };
+                        return { ok: true, value: num, note: `read as ${num}x` };
+                    }
+                    const scale = DT_V4_VALUE_SCALES.find((sc) => sc.re.test(suffix));
+                    if (!scale) return { ok: false, reason: `Didn't recognise the unit "${suffix}".` };
+                    if (unitInfo.kind !== "rupee") {
+                        // Typing "cr" on a %/x/count metric is a real mistake, not something to
+                        // silently coerce into a number that would quietly screen on the wrong scale.
+                        return { ok: false, reason: `This metric is in ${unitInfo.label || "plain units"}, so "${suffix}" doesn't apply.` };
+                    }
+                    const value = (num * scale.factor) / unitInfo.factor;
+                    return { ok: true, value, note: `read as ${value} ${unitInfo.label}` };
+                };
+
+                const DT_V4_FILTER_OPS = { gt: ">", gte: ">=", lt: "<", lte: "<=", eq: "=", neq: "<>" };
+                // Rejects anything that can't be written as a plain SQL decimal. The ceiling keeps
+                // clear of JS exponent notation (1e21 stringifies as "1e+21", which SQL Server
+                // won't take) with enormous headroom over any real financial figure.
+                const dtFnV4SqlNumber = (n) => {
+                    if (typeof n !== "number" || !Number.isFinite(n)) return null;
+                    if (Math.abs(n) >= 1e15) return null;
+                    return String(n);
+                };
+                // A metric's stored value as ONE NUMERIC expression.
+                //
+                // TRY_CAST is not optional here: these metric columns are TEXT-stored, with '-' as
+                // the placeholder for "no value" (see the TRY_CAST + '-'-exclusion convention
+                // buildDeterministicQuery's own ranking already follows). Comparing that varchar
+                // straight to a number makes SQL Server convert EVERY row's text to a number, and
+                // the first '-' it meets aborts the whole statement — which is exactly how
+                // "Revenue > 1000" came back as a flat 400 from the backend's own execute() while
+                // passing its SQL validation cleanly. TRY_CAST yields NULL for anything
+                // unconvertible instead, and NULL fails every comparison, so those rows simply
+                // drop out the way they should.
+                //
+                // Each candidate column is cast BEFORE the COALESCE, never after. metric-registry
+                // .json gives CANDIDATE columns, not one — banks report "Interest Income" where
+                // other companies report "Revenue" — and coalescing the raw text first would pick
+                // a bank's literal '-' in Revenue and stop there, casting it to NULL and dropping
+                // the bank even though Interest Income held a real figure. Casting first lets the
+                // placeholder fall through to the column that actually has the number.
+                const dtFnV4FilterColExpr = (alias, columns) => {
+                    const cols = (columns || []).filter(Boolean);
+                    if (!cols.length) return null;
+                    const numeric = cols.map((c) => `TRY_CAST(${colRef(alias, c)} AS FLOAT)`);
+                    return numeric.length === 1 ? numeric[0] : `COALESCE(${numeric.join(", ")})`;
+                };
+                // value/value2 are NUMBERS by the time they reach here (dtFnV4ParseFilterValue's
+                // own output), never raw typed text, and column names come from the live schema /
+                // registry rather than from typing — so the one real injection surface is the
+                // value, and it is checked numerically. Returns null rather than a half-built
+                // fragment, so a caller can never paste "undefined" into a WHERE clause.
+                //
+                // `rhsExpr` is the alternative right-hand side: an already-built SQL expression
+                // (dtFnV4BuildIndustryAvgSubquery's output) instead of a typed number. BETWEEN is
+                // deliberately unreachable on that path — it needs two bounds and an expression
+                // RHS only ever carries one value — and that falls out on its own, since
+                // DT_V4_FILTER_OPS has no "between" entry to look up.
+                const dtFnV4BuildMetricPredicate = ({ colExpr, op, value, value2, rhsExpr }) => {
+                    if (!colExpr) return null;
+                    if (rhsExpr) {
+                        const sqlOp = DT_V4_FILTER_OPS[op];
+                        return sqlOp ? `${colExpr} ${sqlOp} ${rhsExpr}` : null;
+                    }
+                    if (op === "between") {
+                        const lo = dtFnV4SqlNumber(Math.min(value, value2));
+                        const hi = dtFnV4SqlNumber(Math.max(value, value2));
+                        if (lo === null || hi === null) return null;
+                        return `${colExpr} BETWEEN ${lo} AND ${hi}`;
+                    }
+                    const sqlOp = DT_V4_FILTER_OPS[op];
+                    const num = dtFnV4SqlNumber(value);
+                    if (!sqlOp || num === null) return null;
+                    return `${colExpr} ${sqlOp} ${num}`;
+                };
+
+                // ── Entity filters: specific periods, averages, industry averages ─────────
+                // The three screener-style capabilities, as PURE builders: "revenue in FY2024"
+                // (not merely "latest"), "average revenue over FY2024 + FY2023", and "revenue
+                // above its own industry's average". Each takes already-resolved pieces (table,
+                // columns, aliases, join and guard fragments) as plain strings, so the SQL it
+                // emits is assertable without a workbook or a live schema.
+                //
+                // WHY A CORRELATED SUBQUERY rather than another joined table: dtFnV4BuildFilterSql's
+                // Company path pins ONE shared period across the whole screen (a
+                // `normalizedYearExpr(t1, ...) = 2026` per joined table). That is right for
+                // "latest", and it is precisely what averaging breaks — an average needs TWO
+                // periods of the SAME column in ONE row, which a single period-pinned join cannot
+                // produce. A scalar subquery per period sidesteps that, and leaves the existing
+                // (cheaper) join path untouched for the "latest period" conditions that remain
+                // the common case.
+
+                // dtFnV4ParseCompanyPeriod's {year, quarter} -> the literal value THIS table
+                // actually stores ("2024", "Mar2024", "Sep2023"). literalPeriodValue returns null
+                // when the shapes don't match — a specific quarter asked of an annual-only table —
+                // so a mismatch drops the condition rather than silently screening on the wrong
+                // grain.
+                const dtFnV4FilterPeriodLiteral = (periodInfo, parsed) => {
+                    if (!periodInfo || !parsed || !Number.isFinite(parsed.year)) return null;
+                    return literalPeriodValue(periodInfo, { fiscalYear: parsed.year, quarterNo: parsed.quarter || null });
+                };
+
+                // ONE period's value for ONE entity, as a scalar expression usable anywhere a
+                // number is.
+                //
+                // MAX() rather than a bare SELECT on purpose: a scalar subquery that returns more
+                // than one row is a RUNTIME error in SQL Server, not merely a wrong answer, so it
+                // would take down the entire screen rather than one condition. fincode + mode +
+                // period should be unique, but "should be" isn't worth betting the feature on,
+                // and MAX over a single row IS that row.
+                //
+                // The table's own forward-data guard applies here exactly as it does on the join
+                // path: where a period carries both an actual and a consensus row under the same
+                // key, the screen has to read the actual (see dtFnV4FilterGuardSql).
+                // `periodColumn` is a column NAME (Company tables, where the period is one column);
+                // `periodExpr` is a ready-made, already-alias-qualified EXPRESSION (registry
+                // entities, whose period is computed — "CONVERT(VARCHAR(10), x1.trade_date, 23)").
+                // Exactly one is required. Everything else about the subquery is identical, which
+                // is the whole point: averaging works the same way for both.
+                const dtFnV4BuildPeriodValueSubquery = ({ table, alias, columns, periodColumn, periodExpr, periodLiteral, joinOn, guardSql }) => {
+                    const colExpr = dtFnV4FilterColExpr(alias, columns);
+                    if (!table || !alias || !colExpr || !(periodColumn || periodExpr) || !periodLiteral || !joinOn) return null;
+                    const where = [joinOn];
+                    if (guardSql) where.push(guardSql);
+                    where.push(`${periodExpr || colRef(alias, periodColumn)} = '${escapeSqlLiteral(periodLiteral)}'`);
+                    return `(SELECT MAX(${colExpr}) FROM ${table} ${alias} WHERE ${where.join(" AND ")})`;
+                };
+
+                // The mean of N such expressions.
+                //
+                // A MISSING PERIOD DELIBERATELY POISONS THE WHOLE AVERAGE: an absent row makes its
+                // subquery NULL, NULL propagates through the addition, and NULL fails every
+                // comparison — so a company that doesn't have all N periods drops out instead of
+                // being averaged over however many it happens to have. "Average revenue over 3
+                // years" must not quietly come to mean "average over the 1 year this company
+                // reported", which would rank a newly listed company against a decade-old one on
+                // two different measures under the same label.
+                const dtFnV4BuildAverageExpr = (exprs) => {
+                    const list = (exprs || []).filter(Boolean);
+                    if (!list.length) return null;
+                    if (list.length === 1) return list[0];
+                    return `((${list.map((e) => `(${e})`).join(" + ")}) / ${list.length}.0)`;
+                };
+
+                // The same metric averaged ACROSS the entity's own industry for one period — the
+                // right-hand side of "revenue above the industry average". Composes with
+                // dtFnV4BuildAverageExpr for a multi-period comparison, so both sides of the
+                // comparison are averaged over the same period set.
+                //
+                // A correlated subquery, NOT AVG() OVER (PARTITION BY Industry): T-SQL forbids
+                // referencing a window function in a WHERE clause at all, and sitting in one is
+                // this expression's entire purpose.
+                //
+                // isdefault = 'yes' on the INNER basic_info as well, or a company carrying both a
+                // standalone and a consolidated row is counted twice in its own industry's mean.
+                const dtFnV4BuildIndustryAvgSubquery = ({ table, alias, columns, periodColumn, periodLiteral, guardSql, basicInfoTable, basicInfoAlias, industryColumn, modeColumn, outerAlias }) => {
+                    const colExpr = dtFnV4FilterColExpr(alias, columns);
+                    if (!table || !alias || !colExpr || !periodColumn || !periodLiteral) return null;
+                    if (!basicInfoTable || !basicInfoAlias || !industryColumn || !outerAlias) return null;
+                    let on = `${alias}.fincode = ${basicInfoAlias}.fincode`;
+                    if (modeColumn) on += ` AND ${colRef(alias, modeColumn)} = ${basicInfoAlias}.mode`;
+                    const where = [
+                        `${basicInfoAlias}.isdefault = 'yes'`,
+                        `${colRef(basicInfoAlias, industryColumn)} = ${colRef(outerAlias, industryColumn)}`,
+                    ];
+                    if (guardSql) where.push(guardSql);
+                    where.push(`${colRef(alias, periodColumn)} = '${escapeSqlLiteral(periodLiteral)}'`);
+                    return `(SELECT AVG(${colExpr}) FROM ${basicInfoTable} ${basicInfoAlias}`
+                        + ` JOIN ${table} ${alias} ON ${on} WHERE ${where.join(" AND ")})`;
+                };
+
+                // ── Entity filters: metric resolution + forward-data guards ───────────────
+                // Step 3 of the filter feature. Everything above this point is pure; from here
+                // down a live table schema is needed, so the pure DECISION (which guard applies)
+                // is kept separate from the impure FETCH (what the schema says).
+
+                // Which forward-data guard a table needs, given its own metadata. PURE — all the
+                // live-schema work happens in dtFnV4FilterTableMeta below, so this stays checkable.
+                //
+                // The two guards are not interchangeable, and which one applies is a property of
+                // the TABLE, not a preference:
+                //   - an `estimate` column ('yes'/'no') exists on tables that store actuals and
+                //     future consensus rows under the SAME period key (see resolveGetArgs in
+                //     functions.js) — filter those rows out and the remaining periods are actuals.
+                //   - tables WITHOUT that column (the quarterly company table among them) instead
+                //     carry pre-staged future rows whose metric columns are simply null; no flag
+                //     marks them, so the bound has to be temporal. periodFutureGuardExpr is
+                //     quarter-precise for quarterly formats, which matters — a year-only bound
+                //     admits the entire in-flight fiscal year (see lastCompletedFiscalQuarter's
+                //     own comment for the live bug that caused).
+                // Returning null means the table has no period dimension at all, so there is no
+                // forward data to guard against.
+                const dtFnV4FilterGuardSql = (alias, meta) => {
+                    if (!meta) return null;
+                    if (meta.estimateColumn) return `${colRef(alias, meta.estimateColumn)} = 'no'`;
+                    if (meta.period) return periodFutureGuardExpr(alias, meta.period.column, meta.period);
+                    return null;
+                };
+
+                // loadPeriodJoinMetadata hits the network per table; a filter re-resolves on every
+                // edit of the value/operator, so cache by table name for the life of the pane.
+                const dtFnV4FilterTableMetaCache = new Map();
+                const dtFnV4FilterTableMeta = (table) => {
+                    if (!dtFnV4FilterTableMetaCache.has(table)) {
+                        dtFnV4FilterTableMetaCache.set(table, (async () => (await loadPeriodJoinMetadata([table])).get(table) || null)());
+                        dtFnV4FilterTableMetaCache.get(table).catch(() => dtFnV4FilterTableMetaCache.delete(table));
+                    }
+                    return dtFnV4FilterTableMetaCache.get(table);
+                };
+
+                // Company metric -> the concrete table/column(s) to screen on, plus the declared
+                // unit dtFnV4ParseFilterValue needs. resolveStandardMetric itself returns no unit
+                // (its callers don't need one), and its contract is relied on elsewhere, so the
+                // unit is read off the same registry entry here rather than by changing it.
+                //
+                // `future` defaults false ON PURPOSE: a screen means "companies whose REPORTED
+                // figure clears this bar". Letting it route to consensus_estimate implicitly would
+                // make the same filter mean different things depending on which period happened to
+                // be latest. An estimate screen stays possible, but only as an explicit choice.
+                const dtFnV4FilterResolveCompanyMetric = (metricName, { quarterly = false, future = false } = {}) => {
+                    const entry = qdRegistryByKey.get(normalizeMetricKey(metricName));
+                    if (!entry) return null;
+                    const resolved = resolveStandardMetric(metricName, { quarterly, future });
+                    if (!resolved) return null;
+                    return { table: resolved.table, columns: resolved.columns, display: resolved.display, unit: entry.unit || "" };
+                };
+
+                // A registry entity supports filtering once (and only once) it declares its OWN
+                // `filter` block (table, entity key + kind, period expression, numeric_metrics —
+                // see dtFnV4FilterDefFor) — that metadata is what used to be missing for every
+                // non-Company entity (their resolve_steps.fetch_value SQL is NOT uniform enough to
+                // reverse-engineer a filter from: the entity key's own column name AND kind differ
+                // per entity, "Upcoming Results" wraps its whole read in a ROW_NUMBER() dedup
+                // subquery a WHERE appended to it would silently break, and "Mutual Fund Scheme"/
+                // IPO declare no single fetch_value table at all). PMS/MTF/Bulk-Block Deals/FII-DII
+                // Activity have that `filter` block authored now; Sector/Mutual Fund Scheme/
+                // Earnings Calls/Upcoming Results/IPO/F&O/Operational don't yet, so this correctly
+                // stays false for them until one is added — not a code change, a registry one.
+                const dtFnV4FilterSupportsEntityType = (entityType) => entityType === "Company" || !!dtFnV4FilterDefFor(entityType);
+
+                // Resolution entry point. Returns null for anything not supported yet, so callers
+                // branch once rather than each guessing at entity shape.
+                const dtFnV4FilterResolveMetric = async (entityType, metricName, opts = {}) => {
+                    if (!dtFnV4FilterSupportsEntityType(entityType)) return null;
+                    const resolved = dtFnV4FilterResolveCompanyMetric(metricName, opts);
+                    if (!resolved) return null;
+                    const meta = await dtFnV4FilterTableMeta(resolved.table);
+                    if (!meta) return null;
+                    return {
+                        ...resolved,
+                        meta,
+                        // Company tables are keyed by fincode and carry a `mode` column
+                        // (standalone/consolidated). The existing builder matches that mode to the
+                        // company's OWN default in basic_info (see its join: `= b.mode`) — without
+                        // it a company with both modes is two rows, and can clear the bar on one
+                        // and not the other, which reads as a duplicate or a phantom match.
+                        joinOn: (alias) => {
+                            let on = `${alias}.fincode = b.fincode`;
+                            if (meta.modeColumn) on += ` AND ${colRef(alias, meta.modeColumn)} = b.mode`;
+                            return on;
+                        },
+                        guardSql: (alias) => dtFnV4FilterGuardSql(alias, meta),
+                    };
+                };
+
+                // ── Entity filters: query construction + resolution ───────────────────────
+                // Step 4. dtFnV4BuildFilterSql is PURE — every live-schema/registry lookup has
+                // already happened by the time it runs — so the SQL it emits is checkable without
+                // a workbook, which is the only practical way to be sure a screen means what it
+                // says. dtFnV4ResolveFilter is the thin impure shell around it.
+
+                // Hard ceiling on rows returned. A metric screen is unbounded in a way the index
+                // filter never was (NIFTY 50 is 50 companies; "revenue > 1000cr" is thousands),
+                // and every name returned becomes a checklist row and potentially a grid row, so
+                // an uncapped screen turns into thousands of formulas written to a sheet.
+                const DT_V4_FILTER_ROW_CAP = 500;
+
+                // A registry entity's period expression, qualified to ONE table alias.
+                //
+                // `filter.period_expr` is written with BARE column names ("UPD_TIME",
+                // "CONVERT(VARCHAR(10), trade_date, 23)"), which is only safe in a query where
+                // exactly one table is in scope. Two places break that assumption:
+                //   - Bulk/Block Deals' entity_name.table IS its filter.table, so the main screen
+                //     self-joins and a bare UPD_TIME is ambiguous on EVERY query — confirmed live
+                //     against the real server, "Ambiguous column name 'UPD_TIME'. (209)". Every
+                //     filter on that entity failed, 100% of the time, until this was routed through.
+                //   - period pinning/averaging emits correlated subqueries over the same table
+                //     under another alias, where a bare column binds to the inner scope by accident
+                //     rather than by intent.
+                // `period_expr_template` is the same expression with an {a} alias placeholder.
+                //
+                // The fallback to the untemplated form is deliberate: this registry is fetched live
+                // from S3 while the add-in deploys separately, so the two can be briefly out of
+                // step. Without a template a single-period pin still works wherever only one table
+                // is in scope; averaging always needs it, and dtFnV4FilterSupportsPeriods — which
+                // is what the UI and the resolver both gate on — requires exactly that.
+                const dtFnV4FilterPeriodExpr = (f, alias) => {
+                    if (!f) return null;
+                    if (f.period_expr_template && alias) return f.period_expr_template.split("{a}").join(alias);
+                    return f.period_expr || null;
+                };
+                const dtFnV4FilterSupportsPeriods = (f) => !!(f && f.period_expr_template);
+
+                const DT_V4_INDEX_TABLE = "GIAStock_Data.dbo.indecies_company";
+                // basic_info's own industry column — confirmed against metric-registry.json's
+                // "Industry" entry (prefer: basic_info, columns: ["Industry"]), a single plain
+                // column with no bank-style coalesce candidates, unlike most Company metrics.
+                const DT_V4_FILTER_INDUSTRY_COLUMN = "Industry";
+
+                // Builds the two statements a screen needs: the capped list of names, and an
+                // uncapped COUNT so the UI can say "1,842 matched, showing 500" honestly rather
+                // than silently presenting a truncated list as the whole answer.
+                //
+                // `predicates` are already-resolved SQL fragments (column expressions substituted
+                // in by the caller, who alone knows which table each metric landed on and what
+                // alias it was assigned) — this function only assembles FROM/JOIN/WHERE/ORDER from
+                // pieces it's handed, so it stays pure and checkable without a live schema.
+                //
+                // `tables` (Company path only) is ONE entry per DISTINCT metric table referenced by
+                // this screen, each already carrying its own alias, mode-aware join and whichever
+                // forward-data guard that table needs — "Revenue > 1000cr AND PB < 20" joins
+                // sc_year_data AND ratios_ind to the SAME basis_info anchor, each independently
+                // guarded and period-aligned, mirroring buildDeterministicQuery's own proven
+                // multi-table join rather than inventing a second way to do it.
+                //
+                // `combinator` ("AND"/"OR") joins the predicate list when there's more than one —
+                // a flat list with ONE combinator for the whole screen (not per-pair nesting), which
+                // is exactly what the UI offers: one AND/OR toggle for the whole condition set.
+                const dtFnV4BuildFilterSql = ({ path, tables, predicates, combinator, indexVals, periodLiteral, periodLiterals, periodYear, sort, limit }) => {
+                    const preds = (predicates || []).filter(Boolean);
+                    if (!preds.length && !(sort && limit)) return null; // a screen with no condition and no ranking isn't a screen
+                    const top = Math.min(limit || DT_V4_FILTER_ROW_CAP, DT_V4_FILTER_ROW_CAP);
+                    const combinedPreds = preds.length <= 1 ? preds : [`(${preds.join(combinator === "OR" ? " OR " : " AND ")})`];
+
+                    if (path === "company") {
+                        const tbls = (tables || []).filter((t) => t && t.table && t.alias && t.joinOn);
+                        // tbls can be EMPTY: a screen built entirely from subquery-path conditions
+                        // (every condition pinned to an explicit period, averaged, or compared to
+                        // its industry average) needs no JOIN at all — each predicate is already a
+                        // self-contained correlated subquery referencing `b` directly (see the
+                        // "Entity filters: specific periods, averages, industry averages" block).
+                        // The guard that actually protects against a vacuous screen already ran
+                        // above (no predicates AND no sort+limit -> null); a join is no longer a
+                        // precondition on top of that.
+                        const where = [`b.isdefault = 'yes'`];
+                        tbls.forEach((t) => {
+                            const guard = t.guardSql ? t.guardSql(t.alias) : null;
+                            if (guard) where.push(guard);
+                            if (periodYear != null && t.meta && t.meta.period) {
+                                where.push(`${normalizedYearExpr(t.alias, t.meta.period.column, t.meta.period)} = ${periodYear}`);
+                            }
+                        });
+                        combinedPreds.forEach((p) => where.push(p));
+                        // Index membership is just another rule ANDed in — which is what makes
+                        // "top 10 NIFTY 50 companies by revenue" one query instead of a special case.
+                        (indexVals || []).forEach((v) => {
+                            if (Number.isFinite(Number(v))) where.push(`b.fincode IN (SELECT fincode FROM ${DT_V4_INDEX_TABLE} WHERE Val = ${Number(v)})`);
+                        });
+                        const joins = tbls.map((t) => `JOIN ${t.table} ${t.alias} ON ${t.joinOn(t.alias)}`).join("\n");
+                        const from = tbls.length ? `FROM ${BASIC_INFO_TABLE} b\n${joins}` : `FROM ${BASIC_INFO_TABLE} b`;
+                        const orderBy = sort && sort.colExpr ? `\nORDER BY ${sort.colExpr} ${sort.dir === "asc" ? "ASC" : "DESC"}` : "";
+                        return {
+                            listSql: `SELECT TOP ${top} b.CompName AS name\n${from}\nWHERE ${where.join("\n  AND ")}${orderBy}`,
+                            countSql: `SELECT COUNT(*) AS n\n${from}\nWHERE ${where.join("\n  AND ")}`,
+                        };
+                    }
+
+                    // Registry-declared entities: the `filter` block names the table, the entity
+                    // key (and whether it IS the display name or needs a join to get one) and the
+                    // period expression, because none of that is uniform across them. Always a
+                    // SINGLE table (every registry-declared entity's own numeric_metrics live on
+                    // its one metric table), so no aliasing/dedup needed here.
+                    const f = tables && tables[0] && tables[0].filterDef;
+                    if (!f || !f.table) return null;
+                    const where = [];
+                    // ALIAS-QUALIFIED (dtFnV4FilterPeriodExpr, not f.period_expr) — see that
+                    // helper's comment: the bare form is ambiguous on any entity that self-joins
+                    // for its display name, which is why Bulk/Block Deals' filter never worked.
+                    const t1PeriodExpr = dtFnV4FilterPeriodExpr(f, "t1");
+                    //
+                    // WHICH periods t1 is restricted to is not cosmetic — it decides the UNIVERSE
+                    // the screen is drawn from:
+                    //   - periodLiteral (one period, the default): the universe is "entities
+                    //     present in the current period". Right whenever a join-path condition
+                    //     reads a column off t1 directly, since that condition IS evaluated on
+                    //     that pinned row.
+                    //   - periodLiterals (the union of every averaged condition's own periods):
+                    //     used when NO condition reads t1 at all, because each is a self-contained
+                    //     correlated subquery. Pinning to the single latest period there would
+                    //     silently shrink the universe to entities that also happen to appear in
+                    //     it — on Bulk/Block Deals, whose latest UPD_TIME is one DAY, "average deal
+                    //     value over Jan-Mar" would have quietly meant "...among companies that
+                    //     also traded on that one day". The union keeps t1 bounded (so the
+                    //     correlated subqueries stay cheap) while making the universe exactly
+                    //     "present in at least one screened period"; dtFnV4BuildAverageExpr's
+                    //     NULL-poisoning still drops entities missing any ONE of them.
+                    const litList = (periodLiterals || []).filter((p) => p != null && String(p) !== "");
+                    if (litList.length && t1PeriodExpr) {
+                        where.push(`${t1PeriodExpr} IN (${litList.map((p) => `'${escapeSqlLiteral(p)}'`).join(", ")})`);
+                    } else if (periodLiteral != null && t1PeriodExpr) {
+                        where.push(`${t1PeriodExpr} = '${escapeSqlLiteral(periodLiteral)}'`);
+                    }
+                    combinedPreds.forEach((p) => where.push(p));
+                    if (!where.length) return null;
+                    let from = `FROM ${f.table} t1`;
+                    let nameExpr;
+                    if (f.entity_name) {
+                        from += `\nJOIN ${f.entity_name.table} n ON n.${f.entity_name.key_column} = t1.${f.entity_key.column}`;
+                        if (f.entity_name.where) from += ` AND ${f.entity_name.where}`;
+                        nameExpr = `n.${f.entity_name.name_column}`;
+                    } else {
+                        // The key IS the name (MTF's company_name_raw, FII/DII's Category).
+                        nameExpr = colRef("t1", f.entity_key.column);
+                    }
+                    const orderBy = sort && sort.colExpr ? `\nORDER BY ${sort.colExpr} ${sort.dir === "asc" ? "ASC" : "DESC"}` : "";
+                    // DISTINCT because these tables are per-period/per-deal rows, not one row per
+                    // entity — without it a daily table returns the same name once per matching day.
+                    // (A ranked screen can't also be DISTINCT on a different ORDER BY expression,
+                    // so ranking takes precedence and dedup happens on the way out.)
+                    //
+                    // DISTINCT must come BEFORE TOP: T-SQL's SELECT grammar is
+                    // `SELECT [ALL | DISTINCT] [TOP (n)] <select_list>`, so the other order —
+                    // "SELECT TOP 500 DISTINCT name" — is a hard parse error ("Incorrect syntax
+                    // near the keyword 'DISTINCT'", confirmed live against the real server), not
+                    // merely non-idiomatic. It took down EVERY unranked registry-entity screen
+                    // (PMS/MTF/Bulk-Block Deals/FII-DII) while Company's own path, which never
+                    // emits DISTINCT, kept working — and a RANKED screen on those same entities
+                    // worked too, since ranking takes the branch without DISTINCT at all.
+                    const selectPrefix = orderBy ? `TOP ${top}` : `DISTINCT TOP ${top}`;
+                    return {
+                        listSql: `SELECT ${selectPrefix} ${nameExpr} AS name\n${from}\nWHERE ${where.join("\n  AND ")}${orderBy}`,
+                        countSql: `SELECT COUNT(DISTINCT ${nameExpr}) AS n\n${from}\nWHERE ${where.join("\n  AND ")}`,
+                    };
+                };
+
+                // How many companies the screen is drawn FROM, independent of any metric
+                // condition — the "of 2,150" (or "of 50" once NIFTY 50 is also applied) in "Matches
+                // 428 of 2,150 companies". Deliberately its own cheap query (no metric table joins
+                // at all) rather than reusing the metric query with its predicates stripped —
+                // the universe is the same regardless of which metrics end up being screened on.
+                const dtFnV4FilterUniverseCount = async (indexVals) => {
+                    const where = [`isdefault = 'yes'`];
+                    (indexVals || []).forEach((v) => {
+                        if (Number.isFinite(Number(v))) where.push(`fincode IN (SELECT fincode FROM ${DT_V4_INDEX_TABLE} WHERE Val = ${Number(v)})`);
+                    });
+                    const sql = `SELECT COUNT(*) AS n FROM ${BASIC_INFO_TABLE} WHERE ${where.join(" AND ")}`;
+                    console.log("[Formula v4 filter] universe-count SQL:\n" + sql); // diagnostic — remove once confirmed working live
+                    const data = await runGeneratedSql(sql, null, "formula picker: filter universe count");
+                    return Number((data.rows && data.rows[0] && data.rows[0][0]) || 0);
+                };
+
+                // Registry `filter` block for an entity type, or null when that type isn't
+                // screenable (Sector/Operational/F&O by shape; Earnings Calls, Upcoming Results,
+                // Mutual Fund Scheme and IPO because they expose no numeric metric to screen on).
+                const dtFnV4FilterDefFor = (entityType) => {
+                    const def = dtFnEntityDefsByName.get(entityType);
+                    return (def && def.filter && def.filter.table) ? def.filter : null;
+                };
+
+                // Full list of entity types a filter can be built for, Company included.
+                const dtFnV4FilterEntityTypes = () => {
+                    const out = dtFnV4FilterSupportsEntityType("Company") ? ["Company"] : [];
+                    dtFnEntityDefsByName.forEach((def, name) => { if (def && def.filter && def.filter.table) out.push(name); });
+                    return out;
+                };
+
+                // The latest period that actually has REPORTED data on ONE table. Computed with
+                // that table's own forward-data guard already applied, which is the whole point:
+                // "latest" has to mean latest ACTUAL, or a company-financials screen defaults to a
+                // consensus estimate for a year that hasn't happened (a 2029 revenue forecast is
+                // not a screen anybody wants). Returns null when nothing matches at all.
+                //
+                // Takes a plain {table, meta, guardSql} (Company) or {table, filterDef} (registry)
+                // rather than a resolved-metric object — any metric on the table gives the same
+                // answer, so the caller doesn't need to pick a "representative" one.
+                const dtFnV4FilterDefaultPeriod = async (path, tableInfo, colExpr) => {
+                    if (path === "company") {
+                        const meta = tableInfo.meta;
+                        if (!meta || !meta.period) return null;
+                        const guard = tableInfo.guardSql ? tableInfo.guardSql("t1") : null;
+                        const where = [`${colExpr} IS NOT NULL`];
+                        if (guard) where.push(guard);
+                        const sql = `SELECT MAX(${normalizedYearExpr("t1", meta.period.column, meta.period)}) AS y`
+                            + `\nFROM ${tableInfo.table} t1\nWHERE ${where.join(" AND ")}`;
+                        console.log("[Formula v4 filter] default-period SQL:\n" + sql); // diagnostic — remove once confirmed working live
+                        const data = await runGeneratedSql(sql, null, "formula picker: latest actual period");
+                        const v = data.rows && data.rows[0] && data.rows[0][0];
+                        return v == null ? null : Number(v);
+                    }
+                    const f = tableInfo.filterDef;
+                    const pExpr = dtFnV4FilterPeriodExpr(f, "t1");
+                    if (!f || !pExpr) return null;
+                    const sql = `SELECT MAX(${pExpr}) AS p\nFROM ${f.table} t1\nWHERE ${colExpr} IS NOT NULL`;
+                    console.log("[Formula v4 filter] default-period SQL (registry):\n" + sql); // diagnostic — remove once confirmed working live
+                    const data = await runGeneratedSql(sql, null, "formula picker: latest period");
+                    const v = data.rows && data.rows[0] && data.rows[0][0];
+                    return v == null ? null : String(v);
+                };
+
+                // Every period a registry entity actually has data for, newest first — the <datalist>
+                // behind that entity's per-condition period input.
+                //
+                // Deliberately NOT ui_queries.list_periods_for_entity: every entity's copy of that
+                // query is parameterised by {{entityId}}, and a SCREEN has no entity picked yet (the
+                // screen is what picks them). The universe-wide version is derivable from metadata
+                // that already exists — filter.table plus the period expression — so this needs no
+                // new registry field.
+                //
+                // DISTINCT before TOP, not after: "SELECT TOP n DISTINCT" is a hard T-SQL parse
+                // error, and getting that backwards is what took down every registry-entity screen
+                // earlier (see dtFnV4BuildFilterSql's own note).
+                const DT_V4_FILTER_PERIOD_LIST_CAP = 200;
+                const dtFnV4KnownPeriodsCache = new Map(); // entityType -> string[] (resolved)
+                const dtFnV4KnownPeriodsInFlight = new Map(); // entityType -> Promise
+                const dtFnV4FilterKnownPeriods = (entityType) => {
+                    if (dtFnV4KnownPeriodsCache.has(entityType)) return Promise.resolve(dtFnV4KnownPeriodsCache.get(entityType));
+                    if (dtFnV4KnownPeriodsInFlight.has(entityType)) return dtFnV4KnownPeriodsInFlight.get(entityType);
+                    const f = dtFnV4FilterDefFor(entityType);
+                    const pExpr = dtFnV4FilterPeriodExpr(f, "t1");
+                    if (!f || !pExpr) { dtFnV4KnownPeriodsCache.set(entityType, []); return Promise.resolve([]); }
+                    const sql = `SELECT DISTINCT TOP ${DT_V4_FILTER_PERIOD_LIST_CAP} ${pExpr} AS period`
+                        + `\nFROM ${f.table} t1\nWHERE ${pExpr} IS NOT NULL\nORDER BY period DESC`;
+                    const p = runGeneratedSql(sql, null, `formula picker: ${entityType} periods`)
+                        .then((data) => {
+                            const out = ((data && data.rows) || []).map((r) => (r && r[0] != null ? String(r[0]).trim() : "")).filter(Boolean);
+                            dtFnV4KnownPeriodsCache.set(entityType, out);
+                            return out;
+                        })
+                        // Cached as [] on failure so a dead table can't re-fire this query on every
+                        // single re-render of the condition list. The input still accepts free text;
+                        // only the suggestion list and the membership check go away.
+                        .catch((e) => {
+                            console.error(`[Formula v4 filter] period list failed for ${entityType}:`, e);
+                            dtFnV4KnownPeriodsCache.set(entityType, []);
+                            return [];
+                        })
+                        .finally(() => { dtFnV4KnownPeriodsInFlight.delete(entityType); });
+                    dtFnV4KnownPeriodsInFlight.set(entityType, p);
+                    return p;
+                };
+
+                // End-to-end: a filter set in, the entity names it selects out. Returns names so it
+                // drops straight into dtFnV4GetAxisCandidates("entities") alongside the index
+                // filter, which means the checklist, Select All, the chips, the sandbox and Insert
+                // all keep working with no knowledge that filtering exists.
+                //
+                // The result is a SNAPSHOT, not a live view: it resolves once, here, to a fixed
+                // list of names. Everything the picker then inserts is live, so next year "top 10
+                // by revenue" is a different ten companies while the sheet still holds these ten.
+                // That is the intended behaviour; the UI is responsible for saying so.
+                //
+                // filterSet shape: { conditions: [{metric, op, value, value2, periods, compareTo}],
+                // combinator: "AND"|"OR", sort: {metric, dir}, limit, indexVals }. One combinator
+                // applies to the WHOLE condition list (a flat list, not nested groups) — that is
+                // deliberately all the UI offers; see dtFnV4BuildFilterSql's own comment for why a
+                // single flat combinator was chosen over per-pair nesting.
+                //
+                // `periods` is an array of period strings: empty/absent means "latest actual" and
+                // stays on the fast JOIN path below, UNCHANGED from before this capability existed;
+                // one entry pins that condition to a SPECIFIC period; two or more AVERAGES the
+                // metric across them — both of the latter route through a self-contained correlated
+                // subquery instead (see the "Entity filters: specific periods, averages, industry
+                // averages" block above for why a shared join-level period pin can't support
+                // averaging). Supported for Company AND for registry entities that declare
+                // `filter.period_expr_template`; the two differ only in what a period STRING is —
+                // a fiscal year/quarter to be parsed for Company, an already-literal value off the
+                // entity's own period list for a registry entity. `compareTo: "industryAvg"` compares the
+                // condition's own value (plain or averaged) to its industry's average over the
+                // SAME period(s), and also always routes through the subquery path, since T-SQL
+                // forbids referencing a window function in a WHERE clause. Every condition the UI
+                // creates today omits both fields, so every existing screen still resolves exactly
+                // as it did before this capability existed.
+                const dtFnV4ResolveFilter = async (entityType, filterSet) => {
+                    const allConditions = ((filterSet && filterSet.conditions) || []).filter((c) => c && c.metric && c.op);
+                    const combinator = filterSet && filterSet.combinator === "OR" ? "OR" : "AND";
+                    const indexVals = (filterSet && filterSet.indexVals) || [];
+                    const isCompany = entityType === "Company";
+                    const filterDef = isCompany ? null : dtFnV4FilterDefFor(entityType);
+                    if (!isCompany && !filterDef) return { ok: false, reason: `${entityType} can't be filtered by metric.` };
+                    if (!allConditions.length && !(filterSet && filterSet.sort && filterSet.sort.metric)) {
+                        return { ok: false, reason: "Add a condition or a ranking first." };
+                    }
+                    // Company metric resolution reads qdRegistryByKey, which only gets built as a
+                    // side effect of gatherAllMetricNames — previously only ever triggered by
+                    // refreshAutofillSheet's own background startup sequence. Without this await, a
+                    // perfectly real metric ("Revenue") resolved as "couldn't resolve" whenever this
+                    // ran before that unrelated startup call had finished (or if it had silently
+                    // failed) — confirmed live. qdEnsureMetricRegistryLoaded is a cached promise, so
+                    // this is a no-op once either path has already loaded it.
+                    if (isCompany) {
+                        try { await qdEnsureMetricRegistryLoaded(); }
+                        catch (e) {
+                            console.error("[Formula v4 filter] qdEnsureMetricRegistryLoaded failed:", e);
+                            return { ok: false, reason: `Couldn't load the metric catalog — ${e.message || e}` };
+                        }
+                    }
+
+                    // Everything below runs real generated SQL (runGeneratedSql, which THROWS on a
+                    // non-2xx backend response, e.g. the documented /wallet/excel_run_query
+                    // concurrency quirk — see runGeneratedSql's own comment) — every OTHER failure
+                    // path in this function returns a clean { ok: false, reason } the UI already
+                    // renders inline (dtFnV4RenderFilterGridStatus's and dtFnV4RecomputeFilterPreview's
+                    // own "!result.ok" branches), but a thrown exception used to escape uncaught instead, surfacing as
+                    // a raw, generic, duplicated (once per failed query) error toast rather than
+                    // that same inline message — confirmed live, exactly this shape, for PMS's own
+                    // filter right after it was wired up. Wrapping the rest of this function in one
+                    // try/catch makes every failure, thrown or returned, end the same clean way.
+                    try {
+
+                    // A condition routes to the subquery path when it names its OWN period(s) —
+                    // for Company AND for any registry entity whose filter block declares a
+                    // period_expr_template (see dtFnV4FilterPeriodExpr for why the template, not
+                    // the bare expression, is the precondition).
+                    //
+                    // compareTo: "industryAvg" stays Company-only: it needs an industry column on
+                    // basic_info to partition by, and no registry entity declares anything like it.
+                    const periodsAllowed = isCompany || dtFnV4FilterSupportsPeriods(filterDef);
+                    const usesSubquery = (c) =>
+                        (periodsAllowed && (c.periods || []).some((p) => p != null && String(p).trim() !== ""))
+                        || (isCompany && c.compareTo === "industryAvg");
+                    const joinConditions = allConditions.filter((c) => !usesSubquery(c));
+                    const subqueryConditions = allConditions.filter(usesSubquery);
+
+                    // ── join path (unchanged): "latest actual" conditions + the ranking metric ──
+                    // One entry per DISTINCT table a referenced metric resolves to, aliased t1, t2,
+                    // ... in order of first use — "Revenue > 1000cr AND PB < 20" (sc_year_data +
+                    // ratios_ind) gets two entries/two joins; two metrics on the SAME table (e.g.
+                    // Revenue and EBITDA, both sc_year_data) share one. Registry entities only ever
+                    // have one table by construction (their own `filter.table`), so this map never
+                    // grows past size 1 for them.
+                    const tableInfoByTable = new Map();
+                    let nextAliasNum = 0;
+                    // Seeded up front for registry entities, NOT lazily on first metric resolution
+                    // like Company's tables are. dtFnV4BuildFilterSql's registry branch reads its
+                    // whole join path out of tables[0].filterDef, so an all-averaged screen — where
+                    // every condition is a self-contained subquery and nothing ever calls
+                    // resolveMetricRef — would otherwise leave this map empty and build no SQL at
+                    // all. Company's branch has no equivalent problem: it anchors on basic_info
+                    // unconditionally and already tolerates an empty table list.
+                    if (!isCompany && filterDef && filterDef.table) {
+                        tableInfoByTable.set(filterDef.table, { table: filterDef.table, alias: "t1", filterDef });
+                    }
+                    const refCache = new Map();
+                    const resolveMetricRef = async (name) => {
+                        if (refCache.has(name)) return refCache.get(name);
+                        let ref;
+                        if (isCompany) {
+                            const r = await dtFnV4FilterResolveMetric("Company", name, { quarterly: !!filterSet.quarterly, future: !!filterSet.future });
+                            if (!r) { ref = { ok: false, reason: `Couldn't resolve "${name}" to a column to screen on.` }; refCache.set(name, ref); return ref; }
+                            if (!tableInfoByTable.has(r.table)) {
+                                tableInfoByTable.set(r.table, { table: r.table, alias: `t${++nextAliasNum}`, meta: r.meta, guardSql: r.guardSql, joinOn: r.joinOn });
+                            }
+                            const info = tableInfoByTable.get(r.table);
+                            ref = { ok: true, table: r.table, colExpr: dtFnV4FilterColExpr(info.alias, r.columns), unit: r.unit };
+                        } else {
+                            if (!(filterDef.numeric_metrics || []).includes(name)) {
+                                ref = { ok: false, reason: `"${name}" isn't a numeric metric, so it can't be compared.` }; refCache.set(name, ref); return ref;
+                            }
+                            if (!tableInfoByTable.has(filterDef.table)) tableInfoByTable.set(filterDef.table, { table: filterDef.table, alias: "t1", filterDef });
+                            const info = tableInfoByTable.get(filterDef.table);
+                            // Through dtFnV4FilterColExpr (a one-column list) rather than a bare
+                            // colRef, so a text-stored column on a registry entity's own table
+                            // gets the same TRY_CAST treatment Company's do — see its comment for
+                            // why comparing such a column to a number otherwise aborts the query.
+                            ref = { ok: true, table: filterDef.table, colExpr: dtFnV4FilterColExpr(info.alias, [name]), unit: "" };
+                        }
+                        refCache.set(name, ref);
+                        return ref;
+                    };
+
+                    const predicates = [];
+                    for (const cond of joinConditions) {
+                        const ref = await resolveMetricRef(cond.metric);
+                        if (!ref.ok) return ref;
+                        const parsed = dtFnV4ParseFilterValue(cond.value, ref.unit);
+                        if (!parsed.ok) return { ok: false, reason: `"${cond.metric}": ${parsed.reason}` };
+                        const parsed2 = cond.op === "between" ? dtFnV4ParseFilterValue(cond.value2, ref.unit) : null;
+                        if (parsed2 && !parsed2.ok) return { ok: false, reason: `"${cond.metric}": ${parsed2.reason}` };
+                        const pred = dtFnV4BuildMetricPredicate({ colExpr: ref.colExpr, op: cond.op, value: parsed.value, value2: parsed2 ? parsed2.value : undefined });
+                        if (!pred) return { ok: false, reason: `Couldn't build a condition for "${cond.metric}".` };
+                        predicates.push(pred);
+                    }
+                    let sortColExpr = null;
+                    if (filterSet.sort && filterSet.sort.metric) {
+                        const ref = await resolveMetricRef(filterSet.sort.metric);
+                        if (!ref.ok) return ref;
+                        sortColExpr = ref.colExpr;
+                    }
+
+                    // ── subquery path (new): an explicit period / average / industry-average ──
+                    // Each condition here is entirely self-contained — it never joins a table at
+                    // all, just emits a correlated subquery referencing `b` (the outer basic_info
+                    // alias) directly — so these conditions are independent of each other AND of
+                    // whatever period the join path above ends up pinning to.
+                    let subAliasNum = 0, indAliasNum = 0;
+                    const subqueryRefCache = new Map();
+                    // Every period literal any subquery-path condition referenced. Used ONLY by the
+                    // registry path, and only when nothing is left on the join path, to bound the
+                    // outer t1 to the union of screened periods instead of the single latest one —
+                    // see dtFnV4BuildFilterSql's registry branch for why that distinction matters.
+                    const subqueryPeriodLits = new Set();
+                    // Quarterly here is inferred PER CONDITION from its own periods, not read off
+                    // filterSet.quarterly (that flag is a join-path-only leftover from before this
+                    // phase, and no UI ever sets it) — "Q2 2024" in a condition's own period list
+                    // means resolve THIS metric against its quarterly table/columns, while another
+                    // condition in the same screen with a plain "2024" still resolves annual. Cached
+                    // by name+quarterly together since the same metric name could legitimately be
+                    // requested both ways across different conditions in one screen.
+                    //
+                    // The registry branch returns the SAME duck-typed shape Company's resolver
+                    // does — table/columns/joinOn/guardSql, plus periodExpr where Company has
+                    // meta.period.column — so dtFnV4BuildPeriodValueSubquery and
+                    // dtFnV4BuildAverageExpr below consume both without branching.
+                    //
+                    // joinOn correlates on t1's OWN key column rather than on a deduped entity
+                    // universe. That is sound because the registry branch of dtFnV4BuildFilterSql
+                    // always restricts t1 to a bounded period set (one literal, or the union —
+                    // see its comment), so t1 is ~one row per entity, exactly as basic_info is for
+                    // Company. Both shapes were run live against the real server and returned
+                    // identical rows; this one leaves the existing registry SQL path untouched.
+                    const resolveForSubquery = async (name, quarterly) => {
+                        const cacheKey = `${name}|${quarterly ? 1 : 0}`;
+                        if (subqueryRefCache.has(cacheKey)) return subqueryRefCache.get(cacheKey);
+                        let ref;
+                        if (isCompany) {
+                            const r = await dtFnV4FilterResolveMetric("Company", name, { quarterly: !!quarterly, future: !!filterSet.future });
+                            ref = r ? { ok: true, ...r } : { ok: false, reason: `Couldn't resolve "${name}" to a column to screen on${quarterly ? " (quarterly)" : ""}.` };
+                        } else if (!(filterDef.numeric_metrics || []).includes(name)) {
+                            ref = { ok: false, reason: `"${name}" isn't a numeric metric, so it can't be compared.` };
+                        } else {
+                            const keyCol = filterDef.entity_key && filterDef.entity_key.column;
+                            ref = keyCol ? {
+                                ok: true, table: filterDef.table, columns: [name], unit: "",
+                                periodExpr: (alias) => dtFnV4FilterPeriodExpr(filterDef, alias),
+                                joinOn: (alias) => `${colRef(alias, keyCol)} = ${colRef("t1", keyCol)}`,
+                                guardSql: () => null,
+                            } : { ok: false, reason: `"${name}" can't be screened on a period — this entity declares no key column.` };
+                        }
+                        subqueryRefCache.set(cacheKey, ref);
+                        return ref;
+                    };
+                    for (const cond of subqueryConditions) {
+                        // Quarterly is a Company notion (its metrics exist in annual AND quarterly
+                        // tables). A registry entity has exactly one table whose grain is whatever
+                        // its period_expr produces, so there is nothing to infer.
+                        const condQuarterly = isCompany && (cond.periods || []).some((p) => {
+                            const parsed = dtFnV4ParseCompanyPeriod(p);
+                            return Number.isFinite(parsed.year) && parsed.quarter != null;
+                        });
+                        const ref = await resolveForSubquery(cond.metric, condQuarterly);
+                        if (!ref.ok) return ref;
+                        if (isCompany && (!ref.meta || !ref.meta.period)) {
+                            return { ok: false, reason: `"${cond.metric}" has no period to pin, so it can't be screened on a specific period or averaged.` };
+                        }
+
+                        // The literal period value(s) this condition needs — explicit, or (only
+                        // reachable via an industry-average comparison with no period chosen yet)
+                        // the same latest-actual default the join path uses.
+                        const rawPeriods = (cond.periods || []).filter((p) => p != null && String(p).trim() !== "");
+                        let literals;
+                        if (!isCompany) {
+                            // Registry periods are PICKED FROM THE ENTITY'S OWN PERIOD LIST (see
+                            // dtFnV4FilterKnownPeriods), so each one is already literally what
+                            // period_expr evaluates to — "2024-03", "2024-03-27". No parsing, and
+                            // deliberately none: dtFnV4ParseCompanyPeriod only understands fiscal
+                            // years and quarters and would mangle every one of these.
+                            if (!rawPeriods.length) return { ok: false, reason: `"${cond.metric}": no period chosen.` };
+                            literals = rawPeriods.map((p) => String(p).trim());
+                        } else if (rawPeriods.length) {
+                            literals = rawPeriods.map((p) => dtFnV4FilterPeriodLiteral(ref.meta.period, dtFnV4ParseCompanyPeriod(p)));
+                            if (literals.some((l) => l == null)) {
+                                return { ok: false, reason: `"${cond.metric}": one of the chosen periods doesn't fit this metric's reporting frequency.` };
+                            }
+                        } else {
+                            const colExprT1 = dtFnV4FilterColExpr("t1", ref.columns);
+                            const y = await dtFnV4FilterDefaultPeriod("company", { table: ref.table, meta: ref.meta, guardSql: ref.guardSql }, colExprT1);
+                            if (!Number.isFinite(y)) return { ok: false, reason: `"${cond.metric}": couldn't work out which period to screen on.` };
+                            const lit = dtFnV4FilterPeriodLiteral(ref.meta.period, { year: y, quarter: null });
+                            if (lit == null) {
+                                return { ok: false, reason: `"${cond.metric}" is reported quarterly — pick a specific quarter to compare it to its industry average.` };
+                            }
+                            literals = [lit];
+                        }
+
+                        literals.forEach((lit) => subqueryPeriodLits.add(String(lit)));
+                        const valueSubqueries = literals.map((lit) => {
+                            const alias = `x${++subAliasNum}`;
+                            return dtFnV4BuildPeriodValueSubquery({
+                                table: ref.table, alias, columns: ref.columns,
+                                // Company pins a period COLUMN, a registry entity a computed
+                                // EXPRESSION — see dtFnV4BuildPeriodValueSubquery.
+                                periodColumn: ref.meta && ref.meta.period ? ref.meta.period.column : null,
+                                periodExpr: ref.periodExpr ? ref.periodExpr(alias) : null,
+                                periodLiteral: lit,
+                                joinOn: ref.joinOn(alias), guardSql: ref.guardSql(alias),
+                            });
+                        });
+                        if (valueSubqueries.some((s) => !s)) return { ok: false, reason: `Couldn't build a condition for "${cond.metric}".` };
+                        const colExpr = dtFnV4BuildAverageExpr(valueSubqueries);
+
+                        let pred;
+                        // isCompany is re-checked here, not just in usesSubquery: a condition
+                        // carrying BOTH periods and compareTo:"industryAvg" on a registry entity
+                        // would reach the subquery path via its PERIODS (that clause is no longer
+                        // Company-gated) and then fall into this branch, which dereferences
+                        // ref.meta.period — undefined for a registry ref — and would throw rather
+                        // than return a clean reason. The UI never offers the checkbox for a
+                        // registry entity and the filter set resets on an entity-type switch, so
+                        // this is unreachable today; it is one `&&` to keep it unreachable.
+                        if (isCompany && cond.compareTo === "industryAvg") {
+                            const indExprs = literals.map((lit) => {
+                                const n = ++indAliasNum;
+                                return dtFnV4BuildIndustryAvgSubquery({
+                                    table: ref.table, alias: `ix${n}`, columns: ref.columns,
+                                    periodColumn: ref.meta.period.column, periodLiteral: lit,
+                                    guardSql: ref.guardSql(`ix${n}`),
+                                    basicInfoTable: BASIC_INFO_TABLE, basicInfoAlias: `ib${n}`,
+                                    industryColumn: DT_V4_FILTER_INDUSTRY_COLUMN, modeColumn: ref.meta.modeColumn,
+                                    outerAlias: "b",
+                                });
+                            });
+                            if (indExprs.some((e) => !e)) return { ok: false, reason: `Couldn't compare "${cond.metric}" to its industry average.` };
+                            pred = dtFnV4BuildMetricPredicate({ colExpr, op: cond.op, rhsExpr: dtFnV4BuildAverageExpr(indExprs) });
+                        } else {
+                            const parsed = dtFnV4ParseFilterValue(cond.value, ref.unit);
+                            if (!parsed.ok) return { ok: false, reason: `"${cond.metric}": ${parsed.reason}` };
+                            const parsed2 = cond.op === "between" ? dtFnV4ParseFilterValue(cond.value2, ref.unit) : null;
+                            if (parsed2 && !parsed2.ok) return { ok: false, reason: `"${cond.metric}": ${parsed2.reason}` };
+                            pred = dtFnV4BuildMetricPredicate({ colExpr, op: cond.op, value: parsed.value, value2: parsed2 ? parsed2.value : undefined });
+                        }
+                        if (!pred) return { ok: false, reason: `Couldn't build a condition for "${cond.metric}".` };
+                        predicates.push(pred);
+                    }
+
+                    if (!tableInfoByTable.size && !subqueryConditions.length) return { ok: false, reason: "Couldn't build that filter." };
+
+                    // An explicit per-condition period wins; otherwise the latest ACTUAL period,
+                    // resolved against whichever table was referenced FIRST (every joined table
+                    // then gets aligned to that same year in dtFnV4BuildFilterSql). This pin
+                    // applies ONLY to join-path tables — subquery-path conditions above already
+                    // carry their own period(s), independently of this and of each other. When
+                    // every condition resolved via the subquery path (and there's no ranking
+                    // metric either), there's nothing left to join at all, and this is skipped.
+                    let periodYear = null, periodLiteral = null, periodLiterals = null;
+                    // Registry only: when NOTHING reads t1 directly — every condition is an
+                    // averaged/pinned subquery and there's no ranking metric either — t1 is purely
+                    // the entity universe, so bound it by the UNION of the periods actually screened
+                    // rather than by the latest one. dtFnV4BuildFilterSql's registry branch spells
+                    // out the bug this avoids (an entity absent from the single latest period would
+                    // vanish from a screen that never looked at that period).
+                    const registryUniverseOnly = !isCompany && !joinConditions.length && !sortColExpr && subqueryPeriodLits.size > 0;
+                    if (registryUniverseOnly) {
+                        periodLiterals = [...subqueryPeriodLits];
+                    } else if (tableInfoByTable.size) {
+                        const firstTableInfo = tableInfoByTable.values().next().value;
+                        const firstColExpr = joinConditions.length ? (await resolveMetricRef(joinConditions[0].metric)).colExpr : sortColExpr;
+                        if (isCompany) {
+                            periodYear = await dtFnV4FilterDefaultPeriod("company", firstTableInfo, firstColExpr);
+                            if (!Number.isFinite(periodYear)) return { ok: false, reason: "Couldn't work out which period to screen on." };
+                        } else if (firstColExpr) {
+                            periodLiteral = await dtFnV4FilterDefaultPeriod("registry", firstTableInfo, firstColExpr);
+                            if (periodLiteral == null) return { ok: false, reason: "Couldn't work out which period to screen on." };
+                        }
+                    }
+
+                    const built = dtFnV4BuildFilterSql({
+                        path: isCompany ? "company" : "registry",
+                        tables: [...tableInfoByTable.values()],
+                        predicates, combinator, indexVals, periodYear, periodLiteral, periodLiterals,
+                        sort: sortColExpr ? { colExpr: sortColExpr, dir: (filterSet.sort && filterSet.sort.dir) || "desc" } : null,
+                        limit: filterSet.limit || null,
+                    });
+                    if (!built) return { ok: false, reason: "Couldn't build that filter." };
+                    console.log("[Formula v4 filter] list SQL:\n" + built.listSql); // diagnostic — remove once confirmed working live
+                    console.log("[Formula v4 filter] count SQL:\n" + built.countSql); // diagnostic — remove once confirmed working live
+
+                    // Deliberately SEQUENTIAL, not Promise.all — confirmed live (same failure mode
+                    // loadCatalogEntries' own templated-column loop and refreshAutofillSheet's own
+                    // metric+company loading already worked around): /wallet/excel_run_query can't
+                    // reliably handle several simultaneous calls from the same session — even a
+                    // trivial, obviously-valid "SELECT COUNT(*)" came back a flat 400 when fired
+                    // alongside two others at once. One request at a time costs a bit of latency,
+                    // never correctness.
+                    const listData = await runGeneratedSql(built.listSql, null, `formula picker: filter ${entityType}`);
+                    const countData = await runGeneratedSql(built.countSql, null, `formula picker: filter count ${entityType}`);
+                    const universeCount = isCompany ? await dtFnV4FilterUniverseCount(indexVals) : null;
+                    const names = (listData.rows || []).map((r) => String(r[0] == null ? "" : r[0])).filter(Boolean);
+                    const matchCount = Number((countData.rows && countData.rows[0] && countData.rows[0][0]) || names.length);
+                    return {
+                        ok: true, names, matchCount,
+                        universeCount: isCompany ? universeCount : null,
+                        resolvedPeriod: isCompany ? periodYear : periodLiteral,
+                        usedExplicitPeriod: subqueryConditions.length > 0,
+                        cappedAt: matchCount > names.length ? names.length : null,
+                    };
                     } catch (e) {
-                        dtFnStatusEl.className = "fb-status err";
-                        dtFnStatusEl.textContent = e.message || "Couldn't insert the formula — please try again.";
-                        dtFnStatusEl.style.display = "block";
-                    } finally {
-                        dtFnInsertBtn.disabled = false;
+                        console.error("[Formula v4 filter] resolve failed:", e);
+                        return { ok: false, reason: e.message || "Couldn't run that query — try again in a moment." };
+                    }
+                };
+
+                // ── Metric item plumbing, shared by every entity shape ─────────────────────
+                // One metric item can be three different things depending on the entity's own
+                // metric_type, so these few helpers are the ONLY place that difference lives;
+                // everything downstream (checklists, labels, formulas, grids) goes through them.
+                //
+                // Operational (metric_type "dynamic") has no cross-company metric catalog at
+                // all — its metric list only exists once the ONE picked company's JSON is
+                // fetched, so it's cached here by dtFnV4GetAxisCandidates rather than read off
+                // dtFnMetricGroups like every other entity's.
+                let dtFnV4DynamicMetricItems = [];
+                let dtFnV4DynamicMetricItemsFor = null; // which entity+company those items are for
+                const dtFnV4CurrentMetricItems = () => {
+                    const entry = dtFnEntityDefsByName.get(dtFnActiveEntityType);
+                    if (entry && entry.metric_type === "dynamic") return dtFnV4DynamicMetricItems;
+                    const group = dtFnMetricGroups.find((g) => g.key === dtFnActiveEntityType);
+                    return group ? group.items : [];
+                };
+                // The RAW value state.metrics holds for an item — it only has to be unique
+                // within the active entity type, since it's just a checklist identity:
+                //   Company           -> the metric name itself (display === raw)
+                //   "column" entities -> metricColumn (the real column / registry metric key)
+                //   "row"/"dynamic"   -> fullLabel, since those items carry no metricColumn and
+                //                        their own metricLabel isn't unique on its own (two
+                //                        sectors can expose the same metric name)
+                const dtFnV4MetricRawValue = (item) => (
+                    dtFnActiveEntityType === "Company" ? item.display : (item.metricColumn || item.fullLabel)
+                );
+                const dtFnV4FindMetricItem = (raw) => dtFnV4CurrentMetricItems().find((i) => dtFnV4MetricRawValue(i) === raw) || null;
+                // What the FORMULA's own metricName argument has to be for a raw value — NOT
+                // the same thing as the raw value for "row"/"dynamic" entities (whose raw is a
+                // fullLabel), and NOT the same as the display label either.
+                const dtFnV4MetricFormulaArg = (raw) => {
+                    const item = dtFnV4FindMetricItem(raw);
+                    return item ? (item.metricColumn || item.metricLabel || item.display) : raw;
+                };
+                // dtFnV4MetricEntityArg and dtFnV4BuildSingleFormula (the single-cell "Insert
+                // formula" path) lived here — both dead once the checklist's own Insert button,
+                // their only caller, was removed. The grid always builds through
+                // buildLiveFormulaGrid/buildGetFormula/buildEntityFormulaCell instead.
+                // Pretty display labels, keyed by the FORMULA argument (what buildLiveFormulaGrid
+                // puts in its header/row-label cells) rather than the raw checklist value, since
+                // that's the value the grid actually carries.
+                const dtFnV4GridMetricLabels = () => {
+                    const map = new Map();
+                    dtFnV4CurrentMetricItems().forEach((item) => {
+                        const arg = item.metricColumn || item.metricLabel || item.display;
+                        if (arg) map.set(arg, item.display);
+                    });
+                    return map;
+                };
+                // What ONE metric item should be CALLED in the flat table builder.
+                //
+                // Normally just item.display, exactly as the checklist showed it. For a COUPLED
+                // entity (Sector) that isn't enough on its own: a "row" metric's display is only
+                // the metric's name ("Credit Growth"), because the checklist rendered it under a
+                // grey section header naming the sector, which supplied the other half. A table
+                // is flat — one row per metric, no headers — so two sectors that both expose
+                // "Credit Growth" would be indistinguishable in the grid cell, in the
+                // autocomplete AND in the written sheet's own row labels. Prefixing the section
+                // puts back what the header used to say.
+                //
+                // Gated on coupled so PMS's and Operational's sections, which are presentational
+                // rather than identifying, are left alone. Defined here, above both callers
+                // (dtFnV4ResolveRowMetrics for the written sheet, dtFnV4GridLabelMaps for the
+                // on-screen grid), so the two can't drift into labelling the same row differently.
+                // dtFnV4GridEntitiesCoupled is declared further down but only ever called at
+                // render/insert time, long after this module has finished evaluating.
+                const dtFnV4BuilderMetricLabel = (item) => {
+                    if (!item) return "";
+                    return (dtFnV4GridEntitiesCoupled() && item.sectionLabel && item.sectionLabel !== item.display)
+                        ? `${item.sectionLabel} — ${item.display}`
+                        : item.display;
+                };
+                // dtFnV4CurrentMetricLabels (the checklist's own raw->label map),
+                // dtFnV4ExportValuesFor (the Export sub-view's value resolver) and
+                // dtFnV4CurrentMetricDescriptions/dtFnV4CurrentMetricSections (the checklist's
+                // own description/section lookups) lived here — all dead along with the
+                // checklist and export views that were their only callers. The sandbox has its
+                // own label layer (dtFnV4GridLabelMaps/dtFnV4BuilderMetricLabel, above).
+                // Operational's per-metric period gaps: a (metric, period) cell whose metric has
+                // no data for that period renders blank instead of a formula. Keyed by FORMULA
+                // argument, matching what buildLiveFormulaGrid hands this callback.
+                const dtFnV4PeriodsAvailableForRow = () => {
+                    const entry = dtFnEntityDefsByName.get(dtFnActiveEntityType);
+                    if (!entry || entry.metric_type !== "dynamic") return null;
+                    const byArg = new Map();
+                    dtFnV4CurrentMetricItems().forEach((item) => {
+                        const arg = item.metricColumn || item.metricLabel || item.display;
+                        if (arg) byArg.set(arg, new Set(item.periodsFromJson || []));
+                    });
+                    return (metricArg) => byArg.get(metricArg) || null;
+                };
+                // Raw values -> the {entity, metric, display} triples buildLiveFormulaGrid's own
+                // "rowMetric" rows axis expects (a coupled entities axis — see dtFnV4ComputeSpec).
+                const dtFnV4ResolveRowMetrics = (raws) => raws.map((raw) => {
+                    const item = dtFnV4FindMetricItem(raw);
+                    return item
+                        // display feeds buildLiveFormulaGrid's labelFor("rowMetric", …) — i.e.
+                        // the row-label cell actually written into the sheet — so it goes
+                        // through the SAME naming rule the on-screen grid cell uses.
+                        ? { entity: item.entityName, metric: (item.metricColumn || item.metricLabel || item.display), display: dtFnV4BuilderMetricLabel(item) }
+                        : { entity: "", metric: raw, display: raw };
+                });
+                // ONE place that turns a computed spec into buildLiveFormulaGrid's own options —
+                // used by the preview, "Copy formula list" and Insert alike, so all three can
+                // never drift apart in how they translate raw checklist values into formulas.
+                const dtFnV4GridOptsFor = (spec) => {
+                    const axisValues = { ...spec.axisValues };
+                    if (axisValues.rowMetric) axisValues.rowMetric = dtFnV4ResolveRowMetrics(axisValues.rowMetric);
+                    if (axisValues.metrics) axisValues.metrics = axisValues.metrics.map(dtFnV4MetricFormulaArg);
+                    const fixedVals = { ...spec.fixedVals };
+                    if (fixedVals.metrics != null) fixedVals.metrics = dtFnV4MetricFormulaArg(fixedVals.metrics);
+                    // Re-keyed into the SAME vocabulary axisValues.metrics was just mapped into,
+                    // since buildLiveFormulaGrid looks this up by the metric argument it is
+                    // already holding for the cell, not by the grid's own stored identity.
+                    const metricPeriods = {};
+                    Object.keys(spec.metricPeriods || {}).forEach((m) => {
+                        metricPeriods[dtFnV4MetricFormulaArg(m)] = spec.metricPeriods[m];
+                    });
+                    return {
+                        formulaKind: dtFnActiveEntityType === "Company" ? "GET" : "ENTITY",
+                        entityType: dtFnActiveEntityType,
+                        rowsAxis: spec.rowsAxis, colsAxis: spec.colsAxis,
+                        axisValues, fixedVals, metricPeriods,
+                        metricLabels: dtFnV4GridMetricLabels(),
+                        periodsAvailableForRow: dtFnV4PeriodsAvailableForRow(),
+                    };
+                };
+
+                // ── Dialog proxy: make a grid-opts object survive a JSON round trip ──────────
+                // dtFnV4GridOptsFor's output is almost plain, but two fields are not, and both
+                // are also far bigger than the selection needs:
+                //   metricLabels            a Map — JSON.stringify turns it into {} — and
+                //                           dtFnV4GridMetricLabels maps the ENTIRE catalog
+                //                           (708 entries for Company, ~50 KB of pure waste).
+                //   periodsAvailableForRow  a closure returning a Set — dropped outright — and
+                //                           null for every entity whose metric_type isn't
+                //                           "dynamic".
+                // Both are therefore subsetted to the metric args buildLiveFormulaGrid can
+                // actually reach. Those are exactly three places (verified against its body at
+                // :9942): axisValues.metrics and fixedVals.metrics feed labelFor("metrics", …),
+                // and axisValues.rowMetric[].metric feeds metricsRaw. The "rowMetric" axis
+                // labels itself from val.display and never consults the map, but its .metric
+                // DOES reach periodsAvailableForRow — so the union of all three is the correct
+                // key set for both fields, and over-collecting by one field is strictly safe.
+                const dtFnV4GridOptsMetricArgs = (opts) => {
+                    const args = new Set();
+                    const av = (opts && opts.axisValues) || {};
+                    (av.metrics || []).forEach((m) => { if (m != null) args.add(m); });
+                    (av.rowMetric || []).forEach((r) => { if (r && r.metric != null) args.add(r.metric); });
+                    const fv = (opts && opts.fixedVals) || {};
+                    if (fv.metrics != null) args.add(fv.metrics);
+                    return args;
+                };
+
+                const dtFnV4SerializeGridOpts = (opts) => {
+                    const args = dtFnV4GridOptsMetricArgs(opts);
+                    const metricLabels = {};
+                    if (opts.metricLabels) {
+                        args.forEach((a) => {
+                            if (opts.metricLabels.has(a)) metricLabels[a] = opts.metricLabels.get(a);
+                        });
+                    }
+                    // null (not {}) when there is no closure at all, so the far side can tell
+                    // "this entity has no per-metric period restriction" apart from "it has one
+                    // and it restricts nothing" — buildLiveFormulaGrid branches on exactly that.
+                    let periodsAvailable = null;
+                    if (typeof opts.periodsAvailableForRow === "function") {
+                        periodsAvailable = {};
+                        args.forEach((a) => {
+                            const set = opts.periodsAvailableForRow(a);
+                            // An EMPTY Set is meaningful (metric known, no periods declared) and
+                            // must be preserved; only a null/undefined miss is omitted, which the
+                            // rehydrated lookup turns back into null via its own `|| null`.
+                            if (set) periodsAvailable[a] = [...set];
+                        });
+                    }
+                    return {
+                        formulaKind: opts.formulaKind,
+                        entityType: opts.entityType,
+                        rowsAxis: opts.rowsAxis,
+                        colsAxis: opts.colsAxis,
+                        axisValues: opts.axisValues,
+                        fixedVals: opts.fixedVals,
+                        // Plain string->string already, so it survives JSON as-is — but it has to
+                        // be named here, since this builds an explicit shape rather than spreading.
+                        metricPeriods: opts.metricPeriods || {},
+                        metricLabels,
+                        periodsAvailable,
+                    };
+                };
+
+                const dtFnV4RehydrateGridOpts = (flat) => {
+                    const sets = new Map();
+                    if (flat.periodsAvailable) {
+                        Object.keys(flat.periodsAvailable).forEach((a) => {
+                            sets.set(a, new Set(flat.periodsAvailable[a]));
+                        });
+                    }
+                    return {
+                        formulaKind: flat.formulaKind,
+                        entityType: flat.entityType,
+                        rowsAxis: flat.rowsAxis,
+                        colsAxis: flat.colsAxis,
+                        axisValues: flat.axisValues || {},
+                        fixedVals: flat.fixedVals || {},
+                        metricPeriods: flat.metricPeriods || {},
+                        metricLabels: new Map(Object.entries(flat.metricLabels || {})),
+                        periodsAvailableForRow: flat.periodsAvailable
+                            ? ((metricArg) => sets.get(metricArg) || null)
+                            : null,
+                    };
+                };
+
+                // The checklist's own preview/summary rendering (dtFnV4FmtAxisValue,
+                // dtFnRenderGridPreviewHtml, dtFnV4GetCurrentSelectionAddress,
+                // dtFnV4RenderGridPreview, dtFnV4RenderTableViewToggle, dtFnV4RenderBody) lived
+                // here — removed along with the checklist builder UI and its view-toggle switch.
+                // The sandbox renders itself directly via dtFnV4RenderCellGridMode; nothing calls
+                // into this spot any more.
+
+                // Drives BOTH the multi-axis panel and the old single-pick flow from ONE shared
+                // "which entity type is active" selection. Every entity with
+                // formula_picker_v4.enabled gets the panel — what differs between them is only
+                // which axes it renders, straight off their own registry declarations (see
+                // dtFnV4AxesFor). An entity with it disabled keeps the old fields — none do today
+                // (F&O was the last holdout).
+                const dtFnV4ApplyTierVisibility = () => {
+                    // Kept in sync unconditionally — dtFnPopulateMetricModalEntitySelect's own
+                    // "which option is pre-selected" check reads dtFnModalActiveGroupKey
+                    // regardless of which flow is active, so the entity-type picker always opens
+                    // showing the CURRENT selection, whether it was reached via the new pill or
+                    // the old Line Item input.
+                    dtFnModalActiveGroupKey = dtFnActiveEntityType;
+                    if (dtFnV4IsEnabledFor(dtFnActiveEntityType)) {
+                        dtFormulaLegacyFieldsEl.style.display = "none";
+                        // The builder moved into a wide pop-up window (see dtFnV4OpenBuilderDialog).
+                        // In the PANE, therefore, show the launch card INSTEAD of the builder — one
+                        // Insert code path and one layout to maintain, rather than two that drift.
+                        // Everything below still runs (state creation, pill text, re-render) so
+                        // that revealing the panel after a failed launch needs no second init.
+                        const paneLaunchOnly = !QD_DIALOG_MODE && !!dtV4LaunchCardEl;
+                        if (dtV4LaunchCardEl) dtV4LaunchCardEl.style.display = paneLaunchOnly ? "" : "none";
+                        if (dtV4DialogUnsupportedEl) dtV4DialogUnsupportedEl.style.display = "none";
+                        if (dtV4PanelTopRowEl) dtV4PanelTopRowEl.style.display = paneLaunchOnly ? "none" : "";
+                        dtV4PanelEl.style.display = paneLaunchOnly ? "none" : "";
+                        // Switching entity type always starts a fresh state — its axis rules are
+                        // baked in at creation, so a stale state from a differently-shaped entity
+                        // can never leak across (e.g. Sector's coupled entities axis into PMS).
+                        // The metric-filter state rides along with this same reset — it's a module-
+                        // level variable, not part of dtFnV4State, so without this a filter built
+                        // for Company (or for one registry entity) would silently keep "applying"
+                        // (wrong metric names and all) after switching to a different entity type,
+                        // now that filtering isn't Company-only (see dtFnV4FilterSupportsEntityType).
+                        if (!dtFnV4State || dtFnV4State.entityType !== dtFnActiveEntityType) {
+                            dtFnV4State = dtFnV4CreateState(dtFnActiveEntityType, dtFnV4AxesFor(dtFnActiveEntityType));
+                            dtFnV4CompanyMetricFilters = { combinator: "AND", conditions: [] };
+                            dtFnV4CompanyIndexFilter = null;
+                            dtFnV4CompanyFilterResult = null;
+                            // The matched list belongs to the entity type it was resolved for —
+                            // keeping it would let "View all" offer PMS funds as Company rows.
+                            dtFnV4MatchPopNames = [];
+                            dtFnV4MatchPopPicked = new Set();
+                            dtFnV4CloseMatchPop();
+                            // …and so does the status line that offered it, and the inline
+                            // "Filter companies" cell the table itself paints from this (see
+                            // dtFnV4LastFilterSummary) — left set, it would offer a view-all over
+                            // the OLD entity type's matches. Only on a REAL entity-type change:
+                            // this must not fire on an ordinary re-render, or it would wipe the
+                            // "Showing 10 of 47 matches" indicator the instant
+                            // dtFnV4ApplyFiltersToGrid set it.
+                            dtV4GridStatusEl.style.display = "none";
+                            dtFnV4LastFilterSummary = null;
+                        }
+                        dtV4EntityPillNameEl.textContent = dtFnActiveEntityType === "Company" ? "Company Financials" : dtFnActiveEntityType;
+                        // #dtV4GridModeBody is display:none in the markup (so it can't flash
+                        // before this runs), and ONLY this line ever reveals it. It used to be
+                        // dtFnV4RenderBody's job, in the branch that showed the sandbox instead
+                        // of the checklist; when that function went, so did this line, and the
+                        // sandbox rendered correctly into a container that was still hidden —
+                        // a completely blank panel, with no error, since nothing actually threw.
+                        dtV4GridModeBodyEl.style.display = "";
+                        // Likewise dtFnV4RenderBody's own reset: a status left over from the
+                        // previous entity type ("Showing 10 of 47 matches…") must not survive
+                        // a switch to a different one.
+                        dtV4StatusEl.style.display = "none";
+                        dtFnV4RenderCellGridMode();
+                    } else {
+                        dtV4PanelEl.style.display = "none";
+                        if (dtV4LaunchCardEl) dtV4LaunchCardEl.style.display = "none";
+                        if (dtV4PanelTopRowEl) dtV4PanelTopRowEl.style.display = "";
+                        // In the pop-up the legacy picker is not merely cramped, it cannot work:
+                        // it writes to the current selection, and a dialog has neither a selection
+                        // nor Excel.run. So point the user at the pane instead of showing it.
+                        if (QD_DIALOG_MODE) {
+                            if (dtV4DialogUnsupportedEl) dtV4DialogUnsupportedEl.style.display = "";
+                            dtFormulaLegacyFieldsEl.style.display = "none";
+                            dtV4EntityPillBtnEl.style.display = "";   // leave a way back to a supported type
+                            return;
+                        }
+                        // Not hidden for free as a descendant of #dtV4Panel — the entity pill now
+                        // lives outside it, sharing a row ahead of the "Formula Picker" title (see
+                        // that row's own HTML comment) — so this legacy-flow branch has to hide it
+                        // explicitly here.
+                        dtV4EntityPillBtnEl.style.display = "none";
+                        dtFormulaLegacyFieldsEl.style.display = "";
+                    }
+                };
+
+                // ── Shared modal, repurposed for v4 views ──────────────────────────────────
+                // dtFnV4ModalView: null (legacy mode, untouched) | "entityType" | "entities" |
+                // "metrics" | "periods" | "override" | "export". Only ever non-null while THIS
+                // flow has the modal open; the legacy open/close handlers (dtFnOpenMetricModal
+                // etc.) always reset it to null first.
+                let dtFnV4ModalView = null;
+
+                // Index filter for Company's own "entities" axis (GIAStock_Data.dbo.indecies_list/
+                // indecies_company — a company can belong to several indices, e.g. "Nifty 50" AND
+                // "Nifty 100"). null | {val, name, exchange}. Deliberately never auto-reset on its
+                // own (e.g. switching the v4 pill away from Company and back) — if the user picked
+                // one, it stays picked until they clear it themselves via the "✕" on its chip.
+                let dtFnV4CompanyIndexFilter = null;
+                // Cached ONCE per session — the index catalog itself (~180 rows) barely changes.
+                let dtFnV4IndexListPromise = null;
+                const dtFnV4LoadIndexList = () => {
+                    if (!dtFnV4IndexListPromise) {
+                        dtFnV4IndexListPromise = (async () => {
+                            const sql = "SELECT DISTINCT Val, INDICES, exchange FROM GIAStock_Data.dbo.indecies_list ORDER BY exchange, INDICES";
+                            const data = await runGeneratedSql(sql, null, "formula picker: index list");
+                            return (data.rows || []).map((r) => ({ val: r[0], name: String(r[1] == null ? "" : r[1]), exchange: String(r[2] == null ? "" : r[2]) })).filter((i) => i.name);
+                        })();
+                        dtFnV4IndexListPromise.catch(() => { dtFnV4IndexListPromise = null; });
+                    }
+                    return dtFnV4IndexListPromise;
+                };
+                // Companies belonging to ONE index — cached per index Val. Uses b.CompName
+                // directly, NOT the COALESCE(s_name, CompName) convention every other
+                // entity-registry.json query resolving a fincode to a display name uses (e.g.
+                // Upcoming Results' own list_entities) — s_name is a shortened display name (e.g.
+                // "Apollo Hospital Ent." for "Apollo Hospitals Enterprise Ltd."), fine for an
+                // entity type with its own independent lookup, but Company's own GET()/
+                // buildGetFormula only ever LIKE-matches against the real CompName (see
+                // resolveCompanies in functions.js) — a short name here got silently embedded into
+                // the written formula's company argument and never matched anything, confirmed
+                // live as the cause of "Data not available" for index-filtered Company picks.
+                const dtFnV4IndexCompanyCache = new Map();
+                const dtFnV4LoadIndexCompanyNames = (indexVal) => {
+                    const valNum = Number(indexVal);
+                    if (!Number.isFinite(valNum)) return Promise.resolve([]);
+                    if (!dtFnV4IndexCompanyCache.has(valNum)) {
+                        dtFnV4IndexCompanyCache.set(valNum, (async () => {
+                            const sql = `SELECT DISTINCT ic.fincode, b.CompName AS name`
+                                + ` FROM GIAStock_Data.dbo.indecies_company ic`
+                                + ` JOIN GIAStock_Data.dbo.basic_info b ON b.fincode = ic.fincode AND b.isdefault = 'yes'`
+                                + ` WHERE ic.Val = ${valNum} ORDER BY name`;
+                            const data = await runGeneratedSql(sql, null, `formula picker: index ${valNum} companies`);
+                            return (data.rows || []).map((r) => String(r[1] == null ? "" : r[1])).filter(Boolean);
+                        })());
+                        dtFnV4IndexCompanyCache.get(valNum).catch(() => dtFnV4IndexCompanyCache.delete(valNum));
+                    }
+                    return dtFnV4IndexCompanyCache.get(valNum);
+                };
+                // Cached only so the search-input listener can re-filter the index-picker's own
+                // list client-side without re-fetching on every keystroke (same idea as
+                // dtFnV4CurrentAxisCandidates for the checklist axes).
+                let dtFnV4IndexPickerAll = [];
+                const dtFnV4RenderIndexPickerRows = (all) => {
+                    const q = dtFnMetricModalSearchInputEl.value.trim().toLowerCase();
+                    const matches = q ? all.filter((i) => i.name.toLowerCase().includes(q)) : all;
+                    if (!matches.length) { dtFnMetricModalItemsEl.innerHTML = `<li class="fn-suggest-empty">No matching index</li>`; return; }
+                    dtFnMetricModalItemsEl.innerHTML = matches.map((i) => `
+                        <li class="dt-v4-entity-tile" data-v4-pick-index="${dtFnEscapeHtml(String(i.val))}">
+                            <span class="dt-v4-entity-tile-mark" aria-hidden="true">#</span>
+                            <span class="dt-v4-entity-tile-name">${dtFnEscapeHtml(i.name)}</span>
+                            <span class="dt-v4-entity-tile-count">${dtFnEscapeHtml(i.exchange)}</span>
+                        </li>`).join("");
+                };
+                // ── Metric filters for Company's "entities" axis ("companies with revenue >
+                // 1000cr", "top 10 PMS by domestic_aum" once this reaches the tabulate section —
+                // for now this is scoped to the dropdown picker only, per request).
+                //
+                // A FLAT list of conditions + ONE shared combinator for the whole list (not nested
+                // per-pair groups) — exactly what the UI offers: a single AND/OR toggle, not a
+                // toggle between every pair. See dtFnV4BuildFilterSql's own comment for why.
+                // Deliberately never auto-reset on its own, same reasoning as
+                // dtFnV4CompanyIndexFilter just above — picked filters stay picked until cleared.
+                let dtFnV4CompanyMetricFilters = { combinator: "AND", conditions: [] };
+                // The last successful dtFnV4ResolveFilter result for the CURRENT filter set —
+                // reused by both the modal's own live match-count banner and the Companies list's
+                // status line, so applying a filter doesn't re-run the same query a second time.
+                let dtFnV4CompanyFilterResult = null;
+                let dtFnV4FilterResolveSeq = 0;
+                // A condition is "complete" (worth sending to the resolver, worth counting as
+                // active, worth describing) once it has a metric, an operator, and something to
+                // compare against — which is a TYPED VALUE normally, but an industry-average
+                // comparison needs no typed value at all (the resolver supplies the other side
+                // itself). Shared by every place that used to just check `c.value` directly, so
+                // all three agree on what "complete" means now that a condition can be complete
+                // without one.
+                const dtFnV4FilterConditionComplete = (c) => !!(c && c.metric && c.op
+                    && (c.compareTo === "industryAvg" || (c.value != null && c.value !== "")));
+                const dtFnV4MetricFiltersActive = () => dtFnV4CompanyMetricFilters.conditions.some(dtFnV4FilterConditionComplete);
+                // Resolves the CURRENT filter set against whichever entity type is active (Company
+                // or a registry entity with its own `filter` block — see
+                // dtFnV4FilterSupportsEntityType) — metric conditions ANDed/ORed per their shared
+                // combinator, with index membership ANDed in as just another rule if one is also
+                // picked (Company only; index membership is a Company-only concept, see
+                // dtFnV4BuildFilterSql's own comment on why that composition is free). Sequenced
+                // against itself so a stale response from an earlier edit can never overwrite a
+                // newer one. The name stays "Company"-shaped even though this now resolves for
+                // every filter-supporting entity type, to avoid a mechanical rename of every call
+                // site — dtFnV4CompanyMetricFilters/dtFnV4CompanyFilterResult are reset on entity-
+                // type switch (see dtFnV4ApplyTierVisibility) so there's nothing Company-specific
+                // left in what they actually hold at any given moment.
+                const dtFnV4ResolveCompanyFilterCached = async () => {
+                    if (!dtFnV4MetricFiltersActive()) { dtFnV4CompanyFilterResult = null; return null; }
+                    const seq = ++dtFnV4FilterResolveSeq;
+                    const isCompany = dtFnActiveEntityType === "Company";
+                    const indexVals = (isCompany && dtFnV4CompanyIndexFilter) ? [dtFnV4CompanyIndexFilter.val] : [];
+                    const result = await dtFnV4ResolveFilter(dtFnActiveEntityType, {
+                        conditions: dtFnV4CompanyMetricFilters.conditions,
+                        combinator: dtFnV4CompanyMetricFilters.combinator,
+                        indexVals,
+                    });
+                    if (seq !== dtFnV4FilterResolveSeq) return dtFnV4CompanyFilterResult; // superseded by a newer edit
+                    dtFnV4CompanyFilterResult = result;
+                    return result;
+                };
+                // Plain-English summary of the active conditions — "Revenue > 1,000 Cr AND PB < 20"
+                // — for the status line beneath the chips once filters are applied.
+                const DT_V4_FILTER_OP_SYMBOL = { gt: ">", gte: "≥", lt: "<", lte: "≤", eq: "=", neq: "≠", between: "between" };
+                const dtFnV4DescribeFilterConditions = () => {
+                    const parts = dtFnV4CompanyMetricFilters.conditions.filter(dtFnV4FilterConditionComplete).map((c) => {
+                        const sym = DT_V4_FILTER_OP_SYMBOL[c.op] || c.op;
+                        const periodsNote = (c.periods && c.periods.length)
+                            ? ` (${c.periods.length > 1 ? `avg of ${c.periods.join("/")}` : c.periods[0]})`
+                            : "";
+                        const rhs = c.compareTo === "industryAvg" ? "industry avg" : c.value;
+                        return c.op === "between"
+                            ? `${c.metric}${periodsNote} between ${c.value} and ${c.value2 || "?"}`
+                            : `${c.metric}${periodsNote} ${sym} ${rhs}`;
+                    });
+                    return parts.join(` ${dtFnV4CompanyMetricFilters.combinator} `);
+                };
+                // The pill/chip row sitting above the Companies list — a chip for the index filter
+                // AND a chip for the metric filters, side by side (the index filter was here first;
+                // the metric-filter chip follows the exact same add/applied/clear pattern). Lives
+                // OUTSIDE #fnMetricModalItems (a persistent header, not a list row) so it survives
+                // every re-render of the list itself without needing to be re-injected each time.
+                // A second line beneath the chips (#dtV4FilterStatusLine) echoes what's actually
+                // being matched once metric filters are applied — see
+                // dtFnV4UpdateFilterStatusLine, called separately once the resolved count is known
+                // (this function alone can't say "Showing 11 of 50" since resolving is async).
+                // Funnel — the one icon for filtering, used on the button below and as the panel's
+                // own heading mark, so the two visibly belong together.
+                const DT_V4_FILTER_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"></polygon></svg>';
+                // Index membership and metric conditions used to count together as ONE combined
+                // "how many filters are active" badge, back when both lived behind a single
+                // entry point. Split in two now that each has its OWN entry point (the companies
+                // dropdown for the index, the metrics dropdown for conditions — see
+                // dtFnV4GridFilterRowHtml) — each row's own badge should count only the piece
+                // that row actually opens, not the other one too.
+                const dtFnV4ActiveIndexFilterCount = () => (dtFnV4CompanyIndexFilter ? 1 : 0);
+                const dtFnV4ActiveMetricFilterCount = () =>
+                    dtFnV4CompanyMetricFilters.conditions.filter(dtFnV4FilterConditionComplete).length;
+                // dtFnV4RenderIndexFilterRow/dtFnV4UpdateFilterStatusLine used to paint the
+                // "Filters" chip row that sat above the checklist's own Companies list — removed
+                // along with that list (#dtV4IndexFilterRow). The entry points are now the pinned
+                // rows inside the companies and metrics dropdowns themselves
+                // (dtFnV4GridFilterRowHtml, which still uses DT_V4_FILTER_ICON from just above),
+                // and the result status is dtFnV4RenderFilterGridStatus below, which folds
+                // dtFnV4DescribeFilterConditions's own plain-English summary into its own message
+                // instead of a separate line.
+
+                // ── "Filter by metric" modal (dtFnV4ModalView === "filterMetric") ──────────
+                // Scoped to the "entities" axis in the dropdown picker only, per request — the
+                // tabulate sandbox may get this later, as its own separate pass. Available for
+                // Company and any registry entity type with its own `filter` block declared (see
+                // dtFnV4FilterSupportsEntityType). Period-pinning/averaging now works for both —
+                // for a registry entity it needs `filter.period_expr_template` as well (see
+                // dtFnV4FilterPeriodExpr). Industry-average comparison remains Company-only;
+                // dtFnV4FilterCondPeriodRowHtml hides whichever controls don't apply.
+
+                // Every Company metric name, cached once — a plain native <select> rather than a
+                // custom searchable popover (the ~700-metric kind this panel uses elsewhere for
+                // the Line Item picker) is a deliberate v1 simplification: it's fully functional
+                // (native selects handle a long option list fine) even if less polished, and
+                // revisiting it costs nothing since every condition row already carries its own
+                // metric NAME, not a positional index.
+                let dtFnV4FilterMetricOptionsCache = null;
+                const dtFnV4FilterMetricOptionsHtml = () => {
+                    // A registry entity's own filterable metrics are its `filter.numeric_metrics`
+                    // — a small, already-curated list (not the ~700-metric catalog, so no caching
+                    // needed either, and it has to be recomputed per entity type rather than once
+                    // ever, unlike Company's own list below). Shown by their display label (the
+                    // SAME one available_metrics/the metric checklist already uses) while the
+                    // option's VALUE stays the raw column name dtFnV4ResolveFilter actually checks
+                    // against numeric_metrics — label and value intentionally differ here, same as
+                    // Company's own condition rows carry a metric NAME regardless of what's shown.
+                    if (dtFnActiveEntityType !== "Company") {
+                        const entry = dtFnEntityDefsByName.get(dtFnActiveEntityType);
+                        const filterDef = entry && entry.filter;
+                        const labelFor = new Map(((entry && entry.available_metrics) || []).map((m) => [m.column, m.label || m.column]));
+                        const cols = (filterDef && filterDef.numeric_metrics) || [];
+                        return cols.map((c) => `<option value="${dtFnEscapeHtml(c)}">${dtFnEscapeHtml(labelFor.get(c) || c)}</option>`).join("");
+                    }
+                    if (!dtFnV4FilterMetricOptionsCache) {
+                        const names = METRIC_REGISTRY.metrics.map((m) => m.name).sort((a, b) => a.localeCompare(b));
+                        dtFnV4FilterMetricOptionsCache = names.map((n) => `<option value="${dtFnEscapeHtml(n)}">${dtFnEscapeHtml(n)}</option>`).join("");
+                    }
+                    return dtFnV4FilterMetricOptionsCache;
+                };
+                const DT_V4_FILTER_OP_OPTIONS = [["gt", ">"], ["gte", "≥"], ["lt", "<"], ["lte", "≤"], ["eq", "="], ["neq", "≠"], ["between", "between"]];
+                // ONE shared combinator for the whole condition list — rendered between every
+                // CONSECUTIVE pair of rows (reads naturally even with 3+ conditions: "A [AND] B
+                // [AND] C", all driven by the same state), but every instance is just a view onto
+                // the identical dtFnV4CompanyMetricFilters.combinator — clicking any one of them
+                // updates that one shared value and re-renders them all in sync, never a per-pair
+                // choice.
+                const dtFnV4FilterCombinatorHtml = () => {
+                    const c = dtFnV4CompanyMetricFilters.combinator;
+                    return `<div class="dt-v4-filter-combinator">`
+                        + `<span class="dt-v4-filter-combseg ${c === "AND" ? "sel" : ""}" data-combinator="AND">AND</span>`
+                        + `<span class="dt-v4-filter-combseg ${c === "OR" ? "sel" : ""}" data-combinator="OR">OR</span>`
+                        + `</div>`;
+                };
+                // The second, thinner line under each condition row: which period(s) it's
+                // screened on, and whether it's compared to a typed value or its own industry
+                // average. Empty periods ("Latest") stays on the cheap join path exactly as
+                // before this capability existed; one period pins it, two or more average it —
+                // see dtFnV4ResolveFilter's own comment for why that routes through a correlated
+                // subquery instead. Reuses the exact same free-text period entry convention
+                // (type a value, Enter/+ to add, ✕ to remove) the Period axis checklist already
+                // established elsewhere in this panel, so there's only one period-entry idiom in
+                // the whole picker, not two — a registry entity just backs that same input with a
+                // <datalist> of its real periods, since unlike Company's fiscal years those are a
+                // known finite list (see dtFnV4FilterKnownPeriods).
+                //
+                // "vs industry avg" is hidden outright for "between" (two numeric bounds, not one
+                // expression to compare against — see dtFnV4BuildMetricPredicate's own comment on
+                // why that combination is refused) rather than shown disabled, since there's
+                // nothing a user could usefully do with it in that state.
+                const dtFnV4FilterCondPeriodRowHtml = (c, i) => {
+                    // Shown for Company and for any registry entity whose `filter` block declares a
+                    // period_expr_template — the same condition dtFnV4ResolveFilter's own
+                    // usesSubquery gates on, so these controls are never offered where touching
+                    // them would silently do nothing. (A registry entity on an older cached copy of
+                    // the registry, with no template, correctly gets no period row.)
+                    const isCompanyCond = dtFnActiveEntityType === "Company";
+                    if (!isCompanyCond && !dtFnV4FilterSupportsPeriods(dtFnV4FilterDefFor(dtFnActiveEntityType))) return "";
+                    const periods = c.periods || [];
+                    // `periodMode` is REAL STATE, not derived from periods.length — and it has to
+                    // be. Deriving it (`periods.length ? "specific" : "latest"`) made the toggle
+                    // dead on arrival: clicking "Specific" on a fresh condition re-rendered, the
+                    // re-render recomputed mode as "latest" because periods was still empty, and
+                    // the chip adder — which only renders under "specific" — never appeared. There
+                    // was no way to add a FIRST period by hand for ANY entity type, Company
+                    // included; only the natural-language path (which writes `periods` directly)
+                    // ever populated it, which is why it went unnoticed. Reported live by the user
+                    // against PMS: "that latest-specific isnt toggle-able".
+                    //
+                    // periods.length is still honoured as a fallback so a condition built by the NL
+                    // parser (periods set, periodMode never set) still renders as "specific".
+                    const mode = (c.periodMode === "specific" || periods.length) ? "specific" : "latest";
+                    const chips = periods.map((p) => `<span class="dt-v4-filtercond-periodchip" data-cond-idx="${i}" data-period-remove="${dtFnEscapeHtml(p)}">${dtFnEscapeHtml(p)}<span class="dt-v4-filtercond-periodchip-x">✕</span></span>`).join("");
+                    // Company periods are free text (fiscal years/quarters, parsed by
+                    // dtFnV4ParseCompanyPeriod). Registry periods are a KNOWN FINITE LIST straight
+                    // off the entity's own table, so the same input gets a <datalist> of real values
+                    // and the placeholder shows one of them rather than a Company-shaped example.
+                    const known = isCompanyCond ? [] : (dtFnV4KnownPeriodsCache.get(dtFnActiveEntityType) || []);
+                    const listAttr = isCompanyCond ? "" : ` list="dtV4CondPeriodsList"`;
+                    const placeholder = isCompanyCond
+                        ? "e.g. 2024 or Q2 2024"
+                        : (known.length ? `e.g. ${known[0]}` : "pick a period");
+                    // The chips/input/+ live on their OWN line BELOW the Latest/Specific switcher,
+                    // not beside it: beside it they read as a peer control rather than as the thing
+                    // "Specific" just revealed, and on a narrow taskpane the wrapping flex broke
+                    // them onto a second line at an arbitrary point anyway. The "averaged" note
+                    // goes INSIDE this line (trailing the + button) so it stays attached to the
+                    // chips it describes instead of becoming a third stacked line of its own.
+                    const specificBody = mode === "specific"
+                        ? `<div class="dt-v4-filtercond-periodinputs">${chips}`
+                            + `<input type="text" class="dt-v4-filtercond-periodinput" data-cond-idx="${i}"${listAttr} placeholder="${dtFnEscapeHtml(placeholder)}" autocomplete="off">`
+                            + `<span class="dt-v4-filtercond-periodadd" data-cond-idx="${i}" title="Add period">+</span>`
+                            + (periods.length > 1 ? `<span class="dt-v4-filtercond-avgnote">averaged</span>` : "")
+                            + `</div>`
+                        : "";
+                    // Industry-average comparison stays Company-only: it partitions by an industry
+                    // column on basic_info, and no registry entity declares anything equivalent.
+                    const indAvg = (!isCompanyCond || c.op === "between") ? "" : `<label class="dt-v4-filtercond-indavg">`
+                        + `<input type="checkbox" data-cond-idx="${i}" data-cond-field="compareTo" ${c.compareTo === "industryAvg" ? "checked" : ""}> vs industry avg</label>`;
+                    // periodrow is now a COLUMN: the switcher (+ the industry-avg toggle, which
+                    // belongs to the same line) on top, the period entry line under it. The input
+                    // stays a DESCENDANT of the same [data-cond-idx] periodrow, which is what
+                    // dtFnV4AddFilterCondPeriod's own querySelector relies on.
+                    return `<div class="dt-v4-filtercond-periodrow" data-cond-idx="${i}">`
+                        + `<div class="dt-v4-filtercond-periodtop">`
+                        + `<div class="dt-v4-filtercond-periodseg">`
+                        + `<span class="dt-v4-filtercond-periodsegitem ${mode === "latest" ? "sel" : ""}" data-cond-idx="${i}" data-period-mode="latest">Latest</span>`
+                        + `<span class="dt-v4-filtercond-periodsegitem ${mode === "specific" ? "sel" : ""}" data-cond-idx="${i}" data-period-mode="specific">Specific</span>`
+                        + `</div>`
+                        + indAvg
+                        + `</div>`
+                        + specificBody
+                        + `</div>`;
+                };
+
+                // ── Natural-language condition entry ───────────────────────────────────────
+                // The separate NL row below the condition list (see its own markup/comment in
+                // dtFnV4RenderFilterMetricModalBody) accepts a typed sentence instead of forcing
+                // the user through the dropdowns row by row — "revenue above 1000cr and PB under
+                // 20", "average RoE over FY24 and FY23 above the industry average". The model is
+                // deliberately asked for very little: a metric PHRASE (not a name copied from any
+                // enumerated list — qdRegistryByKey already resolves aliases/column names, the
+                // exact same lookup dtFnV4FilterResolveCompanyMetric uses, so the model doesn't
+                // need the ~700-metric catalog in its prompt at all), an operator, a value AS
+                // WRITTEN (unit text and all — dtFnV4ParseFilterValue, already live on every row,
+                // does the unit arithmetic, so the model never converts units itself), explicit
+                // period strings in the SAME format the per-condition period chips already accept,
+                // and whether it's an industry-average comparison. It never invents a number and
+                // never writes SQL — the same division of labor extractPlanAndTables established
+                // for the bigger Table Builder feature.
+                //
+                // Split into a PURE validator (dtFnV4NormalizeNlFilterConditions — everything
+                // after the network call, fully unit-testable with a fake parsed object) and the
+                // thin impure shell around the actual LLM call, same convention as
+                // dtFnV4ResolveFilter/dtFnV4BuildFilterSql.
+                //
+                // Nothing here is ever trusted blindly: an unmatched metric phrase is dropped to
+                // "" (the row still appears, with the metric left for the user to pick manually)
+                // rather than silently inventing a plausible-looking one, every period is
+                // re-validated through the exact same dtFnV4ParseCompanyPeriod the manual chip
+                // input already uses, and "between" + industryAvg (refused everywhere else in this
+                // feature) is normalized the same way here too.
+                const dtFnV4NormalizeNlFilterConditions = (parsed, lookupMetric) => {
+                    const warnings = [];
+                    const combinator = (parsed && parsed.combinator === "OR") ? "OR" : "AND";
+                    const rawConditions = (parsed && Array.isArray(parsed.conditions)) ? parsed.conditions : null;
+                    if (!rawConditions) warnings.push("Couldn't understand that — try rephrasing, or add the condition manually.");
+                    const VALID_OPS = new Set(DT_V4_FILTER_OP_OPTIONS.map(([v]) => v));
+                    const conditions = [];
+                    (rawConditions || []).forEach((rc) => {
+                        if (!rc || typeof rc !== "object") return;
+                        const rawMetric = String(rc.metric == null ? "" : rc.metric).trim();
+                        const canonical = rawMetric ? lookupMetric(rawMetric) : null;
+                        if (rawMetric && !canonical) warnings.push(`Couldn't match "${rawMetric}" to a metric — pick one manually.`);
+                        const opGiven = typeof rc.op === "string" ? rc.op : "";
+                        const op = VALID_OPS.has(opGiven) ? opGiven : "gt";
+                        if (opGiven && !VALID_OPS.has(opGiven)) warnings.push(`Didn't recognize the comparison in "${rawMetric || "one condition"}" — set it to "greater than".`);
+                        // Same incompatible combination dtFnV4BuildMetricPredicate itself refuses
+                        // (BETWEEN needs two numeric bounds, not one expression) — normalized here
+                        // too, rather than handing the UI a condition state it would have to
+                        // silently correct on its own first render.
+                        let compareTo = rc.compareTo === "industryAvg" ? "industryAvg" : "value";
+                        if (op === "between" && compareTo === "industryAvg") compareTo = "value";
+                        const periods = [];
+                        (Array.isArray(rc.periods) ? rc.periods : []).forEach((p) => {
+                            const text = String(p == null ? "" : p).trim();
+                            if (!text) return;
+                            const parsedPeriod = dtFnV4ParseCompanyPeriod(text);
+                            if (Number.isFinite(parsedPeriod.year)) periods.push(text);
+                            else warnings.push(`Ignored "${text}" — not a period I recognize.`);
+                        });
+                        conditions.push({
+                            metric: canonical || "",
+                            op,
+                            value: compareTo === "industryAvg" ? "" : String(rc.value == null ? "" : rc.value).trim(),
+                            value2: (op === "between" && compareTo !== "industryAvg") ? String(rc.value2 == null ? "" : rc.value2).trim() : "",
+                            periods,
+                            compareTo,
+                        });
+                    });
+                    if (!conditions.length && !warnings.length) warnings.push("Didn't find a condition in that — try rephrasing.");
+                    return { combinator, conditions, warnings };
+                };
+                const dtFnV4ParseFilterConditionsNl = async (text) => {
+                    // Same gotcha as dtFnV4ResolveFilter's own await of this: qdRegistryByKey is
+                    // only populated as a side effect of this call, so resolving a metric phrase
+                    // before anything else has ever triggered it would wrongly read as "no match"
+                    // for every metric, not just unrecognized ones.
+                    await qdEnsureMetricRegistryLoaded();
+                    const now = new Date();
+                    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+                    const fy = lastCompletedFiscalYear();
+                    const systemPrompt = "You convert ONE sentence describing a stock-screening condition — or several joined "
+                        + "by \"and\"/\"or\" — into structured JSON. You never write SQL, never invent a number the sentence "
+                        + "doesn't state, and never invent a condition it doesn't support.\n\n"
+                        + "Return ONLY this JSON shape, nothing else:\n"
+                        + `{"combinator":"AND"|"OR","conditions":[{"metric":"<the metric, worded naturally, e.g. `
+                        + `'Revenue', 'ROE', 'PAT margin'>","op":"gt"|"gte"|"lt"|"lte"|"eq"|"neq"|"between",`
+                        + `"value":"<the comparison value AS WRITTEN, unit text included, e.g. '1000 cr', '15%', '1.5x' `
+                        + `— do NOT convert units yourself>","value2":"<only when op is 'between' — the upper bound, same `
+                        + `convention>","periods":["<explicit period strings, e.g. '2024' or 'Q2 2024'>"],`
+                        + `"compareTo":"value"|"industryAvg"}]}\n\n`
+                        + "Rules:\n"
+                        + "- \"periods\": an empty array means \"latest available\" (the default when no period is named). "
+                        + "ONE entry pins that condition to exactly that period. TWO OR MORE means the metric should be "
+                        + "AVERAGED across all of them — \"average revenue over FY24 and FY23\" -> periods: [\"2024\",\"2023\"]. "
+                        + `\"the last N years\" -> expand into N explicit years ending at FY${fy}, e.g. \"the last 2 years\" `
+                        + `-> [\"${fy}\",\"${fy - 1}\"]. A RANGE is likewise expanded to every year it spans, INCLUSIVE of `
+                        + "both ends — \"across FY22-FY25\" / \"from FY22 to FY25\" / \"between 2022 and 2025\" -> "
+                        + "[\"2022\",\"2023\",\"2024\",\"2025\"], never just the two endpoints and never just the first one. "
+                        + "A quarter is written \"Q<n> <year>\" using the SAME fiscal year it "
+                        + "belongs to, e.g. \"Q2 2024\".\n"
+                        + "- \"compareTo\": \"industryAvg\" ONLY when the sentence explicitly compares to the industry/"
+                        + "sector/peer average (\"above its industry average\", \"higher than peers\"). Otherwise \"value\" "
+                        + "— and when it is, also fill in a typed \"value\" (and \"value2\" if \"between\").\n"
+                        + "- \"between\" and \"industryAvg\" can't be combined — if the sentence implies both, pick whichever "
+                        + "it more clearly means and drop the other half.\n"
+                        + `- Today is ${todayStr}; the last fully-reported Indian fiscal year is FY${fy} (Apr-Mar).\n`
+                        + "- List every condition the sentence names, in order, and set \"combinator\" to how they're "
+                        + "joined (\"and\"->\"AND\", \"or\"->\"OR\"; default \"AND\" if unclear).\n"
+                        + "- If nothing in the sentence maps to a real condition, return {\"combinator\":\"AND\",\"conditions\":[]}.";
+                    const parsed = await callQueryDataLLM("Filter: parse condition from text", systemPrompt, text, 700, DOWNLOADTABLE_PLAN_MODEL, "low");
+                    return dtFnV4NormalizeNlFilterConditions(parsed, (name) => {
+                        const entry = qdRegistryByKey.get(normalizeMetricKey(name));
+                        return entry ? entry.name : null;
+                    });
+                };
+                // ── "Filter by index" panel (dtFnV4ModalView === "indexFilter") ───────────
+                // Index membership on its own — reached from the companies dropdown
+                // (dtFnV4GridFilterRowHtml). Company-only, same as the index feature itself
+                // (GIAStock_Data.dbo.indecies_company has no equivalent for a registry entity),
+                // so this view is never opened for anything else — dtFnV4GridFilterRowHtml
+                // already gates the entry point on that.
+                //
+                // Apply here resolves the SAME combined filter dtFnV4ApplyFiltersToGrid always
+                // has — index AND metric conditions together — so a condition set from the
+                // metrics-side panel is still honoured even though this view never shows it;
+                // the cross-note below is purely so that isn't a surprise.
+                const dtFnV4RenderIndexFilterModalBody = () => {
+                    const indexRow = dtFnV4CompanyIndexFilter
+                        ? `<span class="dt-v4-index-chip applied" data-v4-open-index-picker="1">${dtFnEscapeHtml(dtFnV4CompanyIndexFilter.name)}</span>`
+                            + `<span class="dt-v4-index-clear" data-v4-clear-index-filter="1" aria-label="Clear index filter">✕</span>`
+                        : `<span class="dt-v4-index-chip dt-v4-index-chip-dashed" data-v4-open-index-picker="1">+ Choose an index</span>`;
+                    const conditionCount = dtFnV4ActiveMetricFilterCount();
+                    const conditionNote = conditionCount
+                        ? `<div class="dt-v4-filter-crossnote">+ also narrowed by ${conditionCount} metric condition${conditionCount === 1 ? "" : "s"} (metrics dropdown)</div>`
+                        : "";
+                    dtFnMetricModalItemsEl.innerHTML = `<div class="dt-v4-filter-section-label">Index</div>`
+                        + `<div class="dt-v4-filter-indexrow">${indexRow}</div>`
+                        + conditionNote
+                        + `<div class="dt-v4-filter-matchbanner" id="dtV4FilterMatchBanner" style="display:none;"></div>`
+                        + `<button type="button" class="dt-v4-btn-primary dt-v4-filter-apply" id="dtV4FilterApplyBtn">Apply filters</button>`;
+                    dtFnV4RecomputeFilterPreview();
+                };
+                const dtFnV4RenderFilterMetricModalBody = () => {
+                    const filters = dtFnV4CompanyMetricFilters;
+                    if (!filters.conditions.length) filters.conditions.push({ metric: "", op: "gt", value: "", value2: "", periods: [], compareTo: "value" });
+                    const metricOptions = dtFnV4FilterMetricOptionsHtml();
+
+                    // A registry entity's real period list, fetched once per entity type and then
+                    // read synchronously out of the cache by every condition row below. Kicked off
+                    // here rather than awaited, so the panel paints immediately; the one re-render
+                    // when it lands is guarded on the view still being open AND on the cache having
+                    // only just filled, which is what keeps this from looping.
+                    const periodsEntityType = dtFnActiveEntityType;
+                    const needPeriodList = periodsEntityType !== "Company"
+                        && dtFnV4FilterSupportsPeriods(dtFnV4FilterDefFor(periodsEntityType))
+                        && !dtFnV4KnownPeriodsCache.has(periodsEntityType);
+                    if (needPeriodList) {
+                        dtFnV4FilterKnownPeriods(periodsEntityType).then(() => {
+                            if (dtFnV4ModalView === "filterMetric" && dtFnActiveEntityType === periodsEntityType) dtFnV4RenderFilterMetricModalBody();
+                        });
+                    }
+                    const knownPeriods = periodsEntityType === "Company" ? [] : (dtFnV4KnownPeriodsCache.get(periodsEntityType) || []);
+                    // ONE datalist shared by every condition row (they all draw from the same
+                    // entity), referenced by `list="dtV4CondPeriodsList"` in
+                    // dtFnV4FilterCondPeriodRowHtml.
+                    const periodDatalist = knownPeriods.length
+                        ? `<datalist id="dtV4CondPeriodsList">${knownPeriods.map((p) => `<option value="${dtFnEscapeHtml(p)}"></option>`).join("")}</datalist>`
+                        : "";
+
+                    const rowsHtml = filters.conditions.map((c, i) => {
+                        // An industry-average comparison has no typed value at all — the resolver
+                        // supplies the other side of the comparison itself (see
+                        // dtFnV4BuildIndustryAvgSubquery) — so there's nothing for an <input> to
+                        // hold; a plain label stands in its place instead of a disabled/empty box.
+                        const valueField = c.compareTo === "industryAvg"
+                            ? `<span class="dt-v4-filtercond-indavgval">industry avg</span>`
+                            : c.op === "between"
+                                ? `<input type="text" class="dt-v4-filtercond-value" data-cond-field="value" placeholder="e.g. 1,000 Cr" value="${dtFnEscapeHtml(c.value || "")}">`
+                                    + `<span class="dt-v4-filtercond-to">to</span>`
+                                    + `<input type="text" class="dt-v4-filtercond-value" data-cond-field="value2" placeholder="e.g. 2,000 Cr" value="${dtFnEscapeHtml(c.value2 || "")}">`
+                                : `<input type="text" class="dt-v4-filtercond-value" data-cond-field="value" placeholder="e.g. 1,000 Cr" value="${dtFnEscapeHtml(c.value || "")}">`;
+                        return `<div class="dt-v4-filtercond-row" data-cond-idx="${i}">`
+                            + `<select class="dt-v4-filtercond-metric" data-cond-field="metric"><option value="">Metric…</option>${metricOptions}</select>`
+                            + `<select class="dt-v4-filtercond-op" data-cond-field="op">${DT_V4_FILTER_OP_OPTIONS.map(([v, l]) => `<option value="${v}">${l}</option>`).join("")}</select>`
+                            + valueField
+                            + `<span class="dt-v4-filtercond-clear" data-cond-remove="${i}" title="Remove condition">✕</span>`
+                            + `</div>`
+                            + dtFnV4FilterCondPeriodRowHtml(c, i)
+                            + (i < filters.conditions.length - 1 ? dtFnV4FilterCombinatorHtml() : "");
+                    }).join("");
+
+                    const isCompanyFilter = dtFnActiveEntityType === "Company";
+                    // Index membership now has its own panel (dtFnV4RenderIndexFilterModalBody),
+                    // reached from the companies dropdown instead of this one — but Apply here
+                    // still resolves BOTH pieces together (dtFnV4ApplyFiltersToGrid ANDs them
+                    // regardless of which panel you applied from), so a one-line reminder when an
+                    // index is ALSO active keeps that from being a surprise.
+                    const indexNote = (isCompanyFilter && dtFnV4CompanyIndexFilter)
+                        ? `<div class="dt-v4-filter-crossnote">+ also narrowed to ${dtFnEscapeHtml(dtFnV4CompanyIndexFilter.name)} (companies dropdown)</div>`
+                        : "";
+
+                    // "Conditions" and a plain "+ Add condition" button share one row (button
+                    // top-right) — unchanged in what it does, just repositioned. The natural-
+                    // language entry is a SEPARATE control below the condition list, just above
+                    // Apply — physically apart from the everyday add-a-row action, so it reads as
+                    // an optional extra, not a required detour or a second meaning bolted onto the
+                    // same control. See dtFnV4HandleAddCondNlSubmit's own comment.
+                    dtFnMetricModalItemsEl.innerHTML = indexNote
+                        + `<div class="dt-v4-filter-section-label-row">`
+                        + `<span class="dt-v4-filter-section-label">Conditions</span>`
+                        + `<button type="button" class="dt-v4-filter-addcond-btn" id="dtV4FilterAddCondBtn">+ Add condition</button>`
+                        + `</div>`
+                        + `<div class="dt-v4-filtercond-list">${rowsHtml}</div>`
+                        + periodDatalist
+                        // The NL parser's metric lookup (dtFnV4ParseFilterConditionsNl) only ever
+                        // resolves against qdRegistryByKey — Company's own ~700-metric alias map —
+                        // so for a registry entity it would just fail to match every metric phrase.
+                        // Hidden here rather than left to fail every time (same principle as the
+                        // period-row/industry-avg/Index controls above); the dropdown-based row
+                        // above still works exactly the same either way.
+                        + (isCompanyFilter
+                            ? `<div class="dt-v4-filter-nl-row">`
+                                + `<input type="text" class="dt-v4-filter-nl-input" id="dtV4FilterNlInput" placeholder="Or describe one — e.g. avg RoE growth over FY24, FY23 > 5%" autocomplete="off">`
+                                + `<span class="dt-v4-filter-nl-go" id="dtV4FilterNlGoBtn" title="Add from text">+</span>`
+                                + `</div>`
+                            : "")
+                        + `<div class="dt-v4-filter-matchbanner" id="dtV4FilterMatchBanner" style="display:none;"></div>`
+                        + `<button type="button" class="dt-v4-btn-primary dt-v4-filter-apply" id="dtV4FilterApplyBtn">Apply filters</button>`;
+                    // A plain <option value> string can't also carry "selected" without baking a
+                    // per-row copy of the ~700-option list (defeating the whole point of caching
+                    // it once) — setting .value programmatically after the fact does the same job
+                    // for a fraction of the string-building cost.
+                    filters.conditions.forEach((c, i) => {
+                        const row = dtFnMetricModalItemsEl.querySelector(`[data-cond-idx="${i}"]`);
+                        if (!row) return;
+                        row.querySelector(".dt-v4-filtercond-metric").value = c.metric || "";
+                        row.querySelector(".dt-v4-filtercond-op").value = c.op || "gt";
+                    });
+                    dtFnV4RecomputeFilterPreview();
+                };
+                // Debounced so a query isn't fired on every keystroke while typing a value —
+                // same pattern the index/company-search inputs elsewhere in this file already use.
+                let dtFnV4FilterPreviewTimer = null;
+                const dtFnV4ScheduleFilterPreview = () => {
+                    if (dtFnV4FilterPreviewTimer) clearTimeout(dtFnV4FilterPreviewTimer);
+                    dtFnV4FilterPreviewTimer = setTimeout(dtFnV4RecomputeFilterPreview, 500);
+                };
+                const dtFnV4RecomputeFilterPreview = async () => {
+                    const banner = document.getElementById("dtV4FilterMatchBanner");
+                    const applyBtn = document.getElementById("dtV4FilterApplyBtn");
+                    if (!banner || !applyBtn) return;
+                    // An index on its own IS a complete filter — it narrows the list without any
+                    // metric condition, and used to apply the moment it was picked. Now that both
+                    // live behind one Apply button, gating that button on metric conditions alone
+                    // would make an index-only filter impossible to apply at all.
+                    if (!dtFnV4MetricFiltersActive()) {
+                        banner.style.display = "none";
+                        applyBtn.disabled = !dtFnV4CompanyIndexFilter;
+                        return;
+                    }
+                    banner.className = "dt-v4-filter-matchbanner pending";
+                    banner.textContent = "Checking…";
+                    banner.style.display = "block";
+                    applyBtn.disabled = true;
+                    const result = await dtFnV4ResolveCompanyFilterCached();
+                    // Shared by both filter panels now (see #dtV4FilterApplyBtn's own comment) —
+                    // superseded if the user closed/navigated away to EITHER while this was in flight.
+                    if (dtFnV4ModalView !== "filterMetric" && dtFnV4ModalView !== "indexFilter") return;
+                    if (!result || !result.ok) {
+                        banner.className = "dt-v4-filter-matchbanner err";
+                        banner.textContent = (result && result.reason) || "Couldn't resolve that filter.";
+                        banner.style.display = "block";
+                        applyBtn.disabled = true;
+                        return;
+                    }
+                    banner.className = "dt-v4-filter-matchbanner ok";
+                    banner.textContent = result.universeCount != null
+                        ? `Matches ${result.matchCount} of ${result.universeCount} companies`
+                        : `Matches ${result.matchCount}`;
+                    banner.style.display = "block";
+                    applyBtn.disabled = false;
+                };
+
+                // dtFnV4AxisLabel ("Companies"/the entity type/"Metrics"/"Period", used for
+                // modal titles and the Export button's own text) and dtFnV4ExportBtnHtml (the
+                // Export toolrow button) lived here — both dead along with the checklist/export
+                // views that were their only callers. dtFnV4GridAxisLabel (declared later, inside
+                // the sandbox's own section) is a DIFFERENT function the sandbox still uses.
+
+                // Resolves the real candidate list for one axis's checklist. Company's entities
+                // axis is handled separately (dtFnV4RenderModalBody's own search-and-add branch)
+                // since a live company search isn't a small enumerable list the way every other
+                // axis's candidates are.
+                // `overrideState` lets a caller resolve candidates against a DIFFERENT
+                // {entities, metrics} pair than the checklist's own dtFnV4State — e.g. the table-
+                // creation sandbox's own ordered grid arrays, wrapped as one-off Sets. Every
+                // existing caller omits it and gets today's exact behavior unchanged.
+                const dtFnV4GetAxisCandidates = async (axis, overrideState) => {
+                    const stateRef = overrideState || dtFnV4State;
+                    const entityDefNow = dtFnEntityDefsByName.get(dtFnActiveEntityType);
+                    const metricTypeNow = entityDefNow ? entityDefNow.metric_type : null;
+                    if (axis === "metrics") {
+                        // "dynamic" (Operational): there IS no cross-company metric catalog —
+                        // this one company's own JSON has to be fetched and parsed first, which
+                        // is why its entities axis is capped at 1 in the registry. Re-scoped
+                        // automatically whenever that one pick changes, and cached so reopening
+                        // the same company's checklist doesn't refetch.
+                        if (metricTypeNow === "dynamic") {
+                            const entityName = [...stateRef.entities][0];
+                            if (!entityName) return [];
+                            const cacheKey = `${dtFnActiveEntityType}|${entityName}`;
+                            if (dtFnV4DynamicMetricItemsFor !== cacheKey) {
+                                const list = await dtFnLoadEntityList(dtFnActiveEntityType);
+                                const match = list.find((e) => e.name === entityName);
+                                if (!match) return [];
+                                const items = await dtFnLoadDynamicMetricItems({
+                                    entityType: dtFnActiveEntityType, entityId: match.id, entityName,
+                                });
+                                dtFnV4DynamicMetricItems = items;
+                                dtFnV4DynamicMetricItemsFor = cacheKey;
+                            }
+                            return dtFnV4DynamicMetricItems.map((item) => dtFnV4MetricRawValue(item)).filter(Boolean);
+                        }
+                        // Everything else is sourced from dtFnMetricGroups — the exact same list
+                        // dtFnV4CurrentMetricLabels/Descriptions/Sections read, so the checklist,
+                        // the card label and the description text can never disagree.
+                        // dtFnEnsureEntityGroupsLoaded has its own 5-minute cache, so calling it
+                        // here on every open is cheap, not a refetch.
+                        await dtFnEnsureEntityGroupsLoaded();
+                        const group = dtFnMetricGroups.find((g) => g.key === dtFnActiveEntityType);
+                        return (group ? group.items : []).map((item) => dtFnV4MetricRawValue(item)).filter(Boolean);
+                    }
+                    if (axis === "entities") {
+                        // Company has no registry-backed list_entities the way every other
+                        // entity type does — normally a live, paged search instead (see
+                        // dtFnV4RunCompanySearch), with no fixed "candidates" list at all for
+                        // Select All to work against. An active index filter is the one
+                        // exception: that DOES resolve to a real, finite list (see
+                        // dtFnV4LoadIndexCompanyNames), which is exactly what lets Select All /
+                        // the generic checklist apply to it.
+                        if (dtFnActiveEntityType === "Company") {
+                            return dtFnV4CompanyIndexFilter ? dtFnV4LoadIndexCompanyNames(dtFnV4CompanyIndexFilter.val) : [];
+                        }
+                        const list = await dtFnLoadEntityList(dtFnActiveEntityType);
+                        return list.map((e) => e.name);
+                    }
+                    if (axis === "periods") {
+                        // Company has no fixed period catalog at all — same reasoning as the
+                        // entities branch above (no registry-backed list_entities) and the
+                        // checklist's own free-text periods view (dtFnV4RenderModalBody's
+                        // "axis === 'periods' && dtFnActiveEntityType === 'Company'" branch): any
+                        // year is potentially valid, validated at GIA.GET() eval time, not against
+                        // a live list. The sandbox grid and the "Fix: Period" popover both funnel
+                        // through THIS function though (unlike the checklist, which bypasses it
+                        // entirely for Company), and the generic fallback below requires resolving
+                        // stateRef.entities[0] against dtFnLoadEntityList(dtFnActiveEntityType) —
+                        // which Company never populates (it has no list_entities query), so that
+                        // fallback silently returned [] for Company no matter what metrics/entities
+                        // were picked. A small, client-generated set of recent calendar years (no
+                        // backend query, so this never depends on metrics being selected at all)
+                        // gives the dropdown something real to show and filter, while typing any
+                        // other year/quarter still works exactly as before (dtFnV4ParseCompanyPeriod
+                        // accepts free text, these are just suggestions) — but a quarter that only
+                        // ever worked by typing it blind reads as "quarterly periods don't load",
+                        // reported live exactly that way. Each year gets its own annual entry plus
+                        // its four quarters, already in the one spelling dtFnV4NormalizeGridPeriod
+                        // would turn free text into anyway ("Q2 FY2025", not "Q2 2025") — picking a
+                        // suggestion should never go through a second silent rewrite the typed-text
+                        // path does. 7 years x 5 entries (1 annual + 4 quarterly) = 35, still well
+                        // under DT_V4_AC_MAX_ROWS.
+                        if (dtFnActiveEntityType === "Company") {
+                            const currentYear = new Date().getFullYear();
+                            const out = [];
+                            for (let i = 0; i < 7; i++) {
+                                const y = currentYear + 1 - i;
+                                out.push(String(y));
+                                for (let q = 4; q >= 1; q--) out.push(`Q${q} FY${y}`);
+                            }
+                            return out;
+                        }
+                        // "dynamic" (Operational): periods ride along inside each metric item
+                        // already (periodsFromJson) — no query at all. The union across every
+                        // ticked metric is offered; a period only SOME of them have is still
+                        // pickable, and the cells whose own metric lacks it render blank at
+                        // grid-build time (see dtFnV4PeriodsAvailableForRow) — the same "coverage
+                        // gap" convention GIA.GET() already has.
+                        if (metricTypeNow === "dynamic") {
+                            const picked = [...stateRef.metrics].map((raw) => dtFnV4FindMetricItem(raw)).filter(Boolean);
+                            const source = picked.length ? picked : dtFnV4CurrentMetricItems();
+                            const seen = new Set();
+                            const union = [];
+                            source.forEach((item) => (item.periodsFromJson || []).forEach((p) => {
+                                if (!seen.has(p)) { seen.add(p); union.push(p); }
+                            }));
+                            return union;
+                        }
+                        const entityTypes = await getEntityRegistry();
+                        const entityDef = entityTypes.find((e) => e.entity === dtFnActiveEntityType);
+                        const uiQueries = (entityDef && entityDef.ui_queries) || {};
+                        // "row" (Sector): periods are per-METRIC, not per-entity — the entity half
+                        // is coupled into the metric itself, so there's no separate entity to
+                        // scope by. Scoped to the FIRST ticked metric (an approximation, same as
+                        // the entity-scoped case below): the real text format
+                        // (daily/monthly/quarterly/yearly) varies per metric and isn't knowable
+                        // ahead of time, and a (metric, period) pair with no data just renders
+                        // blank rather than erroring.
+                        if (metricTypeNow === "row") {
+                            const firstMetric = [...stateRef.metrics][0];
+                            const item = firstMetric != null ? dtFnV4FindMetricItem(firstMetric) : null;
+                            const query = uiQueries.list_periods_for_metric;
+                            if (!item || item.metricId == null || !query || !query.sql) return [];
+                            const sql = query.sql.replace(/\{\{metricId\}\}/g, `'${escapeSqlLiteral(item.metricId)}'`);
+                            const data = await runGeneratedSql(sql, null, `v4 formula picker: ${dtFnActiveEntityType} periods`);
+                            return (data.rows || []).map((r) => String(r[0])).filter(Boolean);
+                        }
+                        // Approximation, not a union: scoped to the FIRST selected entity only
+                        // (avoids N parallel period queries for N selected entities; any
+                        // entity/period combo without real data just renders blank, same
+                        // "coverage gap" convention GIA.GET() already has).
+                        const firstEntity = [...stateRef.entities][0];
+                        if (!firstEntity) return [];
+                        const list = await dtFnLoadEntityList(dtFnActiveEntityType);
+                        const match = list.find((e) => e.name === firstEntity);
+                        const query = uiQueries.list_periods_for_entity;
+                        if (!match || !query || !query.sql) return [];
+                        const sql = query.sql.replace(/\{\{entityId\}\}/g, `'${escapeSqlLiteral(match.id)}'`);
+                        const data = await runGeneratedSql(sql, null, `v4 formula picker: ${dtFnActiveEntityType} periods`);
+                        return (data.rows || []).map((r) => String(r[0])).filter(Boolean);
+                    }
+                    return [];
+                };
+
+                // dtFnV4CurrentAxisCandidates/DescMap and dtFnV4RenderFilteredEntitiesChecklist
+                // lived here — both only ever served the axis-checklist views, removed along with
+                // the checklist builder UI.
+
+                // Renders whichever v4 view is currently open into the shared modal body
+                // (dtFnMetricModalItemsEl). Three views survive the checklist builder's removal:
+                // "entityType" (the data-source tile list — shared with the legacy flow's own
+                // entity switch), "indexPicker" (the Filters panel's own index sub-view) and
+                // "filterMetric" (the Filters panel itself). Every other view that used to live
+                // here — the override panel, the per-axis export view, and the whole axis-
+                // checklist fallback (Company's own live search, the Company free-text period
+                // view, and the generic candidate checklist every other axis used) — was removed
+                // along with the checklist builder UI that was its only entry point.
+                const dtFnV4RenderModalBody = async () => {
+                    // The shared <select> is a LEGACY-only control and stays hidden throughout the
+                    // v4 flow — a dropdown nested inside a popup is a poor affordance, so the
+                    // entity-type view renders its options as a plain list in the modal body
+                    // instead (see its branch below).
+                    dtFnMetricModalEntitySelectEl.style.display = "none";
+                    dtV4ModalTitleEl.style.display = "";
+                    dtFnMetricModalSearchInputEl.style.display = "none";
+                    dtFnMetricModalSearchInputEl.value = "";
+                    // Footer is hidden for both filter panels, which each render their OWN
+                    // "Apply filters" button inline instead.
+                    dtV4ModalFootEl.style.display = (dtFnV4ModalView === "filterMetric" || dtFnV4ModalView === "indexFilter") ? "none" : "";
+
+                    if (dtFnV4ModalView === "entityType") {
+                        dtV4ModalTitleEl.textContent = "Data source";
+                        // Each type's own item count comes along for the ride — it's the quickest
+                        // read on whether a group actually loaded (an entity whose list query is
+                        // failing shows a flat 0 here instead of looking indistinguishable from a
+                        // healthy one, which is exactly how F&O's broken query hid for so long).
+                        dtFnMetricModalItemsEl.innerHTML = dtFnMetricGroups.map((g) => `
+                            <li class="dt-v4-entity-tile${g.key === dtFnActiveEntityType ? " sel" : ""}" data-v4-pick-entity="${dtFnEscapeHtml(g.key)}">
+                                <span class="dt-v4-entity-tile-mark" aria-hidden="true">▦</span>
+                                <span class="dt-v4-entity-tile-name">${dtFnEscapeHtml(g.label)}</span>
+                                <span class="dt-v4-entity-tile-count">${g.items.length}</span>
+                                <span class="dt-v4-entity-tile-check" aria-hidden="true">✓</span>
+                            </li>`).join("");
+                        return;
+                    }
+
+                    if (dtFnV4ModalView === "indexPicker") {
+                        dtV4ModalTitleEl.textContent = "Filter by index";
+                        dtFnMetricModalSearchInputEl.style.display = "";
+                        dtFnMetricModalSearchInputEl.placeholder = "Search index…";
+                        dtFnMetricModalItemsEl.innerHTML = `<li class="fn-suggest-empty">Loading…</li>`;
+                        const all = await dtFnV4LoadIndexList();
+                        if (dtFnV4ModalView !== "indexPicker") return; // superseded while this await was in flight
+                        dtFnV4IndexPickerAll = all;
+                        dtFnV4RenderIndexPickerRows(all);
+                        return;
+                    }
+
+                    if (dtFnV4ModalView === "indexFilter") {
+                        // "Index filter", not "Filter by index" — the indexPicker sub-view just
+                        // below already uses that title for the actual list of indices.
+                        dtV4ModalTitleEl.textContent = "Index filter";
+                        dtFnV4RenderIndexFilterModalBody();
+                        return;
+                    }
+
+                    if (dtFnV4ModalView === "filterMetric") {
+                        dtV4ModalTitleEl.textContent = "Filter metrics";
+                        dtFnV4RenderFilterMetricModalBody();
+                        return;
+                    }
+                };
+
+                const dtFnV4ChecklistRowHtml = (axis, val, checked, label, desc) => `
+                    <li class="fn-suggest-item dt-v4-checklist-row" data-v4-toggle="${axis}" data-v4-value="${dtFnEscapeHtml(val)}">
+                        <input type="checkbox" ${checked ? "checked" : ""}>
+                        <span class="dt-v4-checklist-row-text"><span class="fn-metric-modal-item-name">${dtFnEscapeHtml(label != null ? label : val)}</span>${desc ? `<span class="fn-metric-modal-item-desc">${dtFnEscapeHtml(desc)}</span>` : ""}</span>
+                    </li>`;
+                // dtFnV4ChecklistToolrowHtml (the Select-all/count/export toolrow) and
+                // dtFnV4RenderChecklist (the generic candidate-list renderer they both served)
+                // lived here — only ever called from the axis-checklist views, removed along with
+                // them. dtFnV4ChecklistRowHtml above SURVIVES: the matching-companies pop-up
+                // (dtFnV4RenderMatchPop) still uses it for its own rows.
+
+                // dtFnV4RescopeAfterEntityChange (invalidated a dynamic entity's checklist
+                // metrics/periods when its one picked company changed) and dtFnV4OnStateChange
+                // (the onChange callback wired to every checklist Set mutator) lived here —
+                // both dead along with the Set mutators that were their only callers. The
+                // sandbox's own per-entity re-scoping already happens inside
+                // dtFnV4GetAxisCandidates itself (keyed on the grid's own filled entities, via
+                // the overrideState parameter), so nothing here needs a sandbox equivalent.
+                let dtFnV4ModalAxis = null;
+
+                const dtFnV4OpenModal = (view, axis) => {
+                    dtFnV4ModalView = view;
+                    dtFnV4ModalAxis = axis || null;
+                    // Bottom-sheet treatment is scoped to v4 views only — dtFnCloseMetricModal
+                    // strips it again so the legacy flow always gets its own centered dialog back.
+                    dtFnMetricModalBackdropEl.classList.add("dt-v4-sheet");
+                    // The two filter panels read as pop-ups (centered card, like the matching-
+                    // companies one) rather than the bottom sheet entityType/indexPicker still
+                    // use — layered on TOP of .dt-v4-sheet's own compact sizing, not instead of it.
+                    dtFnMetricModalBackdropEl.classList.toggle("dt-v4-popup-style", view === "indexFilter" || view === "filterMetric");
+                    dtFnMetricModalBackdropEl.style.display = "flex";
+                    dtFnV4RenderModalBody();
+                };
+                // Just delegates — dtFnCloseMetricModal (declared earlier this closure) already
+                // resets dtFnV4ModalView/dtFnV4ModalAxis itself, so every close path (this one,
+                // the X button, backdrop click, Escape) stays in exactly one place.
+                const dtFnV4CloseModal = () => dtFnCloseMetricModal();
+
+                dtV4ModalDoneBtnEl?.addEventListener("click", () => dtFnV4CloseModal());
+                // The chip row above the checklist's own Companies list (#dtV4IndexFilterRow)
+                // and its "clear everything at once" button went with that list — the filter
+                // entry point is now the pinned row inside the companies dropdown itself
+                // (dtFnV4GridFilterRowHtml), and clearing happens per-piece inside the Filters
+                // panel (the index chip's own "✕", each condition row's own "✕").
+                dtV4EntityPillBtnEl?.addEventListener("click", () => {
+                    dtFnV4OpenModal("entityType");
+                    // Same lazy-load convention dtFnOpenMetricModal already uses — the entity-
+                    // type list opens immediately with whatever's cached, then re-renders once
+                    // every non-Company group has actually loaded (only if this view is still
+                    // the one showing).
+                    dtFnEnsureEntityGroupsLoaded().then(() => { if (dtFnV4ModalView === "entityType") dtFnV4RenderModalBody(); });
+                });
+                // data-v4-edit now lives directly on each card (see dtV4EntitiesCard et al in the
+                // HTML) — there's no separate Edit button any more, the whole row is the click
+                // target. data-v4-export no longer exists at this top level at all: it's rendered
+                // The [data-v4-edit] axis-card/chip click wiring, the chip row's own "✎ Edit"
+                // re-expand button, and the checklist's own rows/columns swap button all lived
+                // here — dead along with the config section/chip row/preview section. The
+                // sandbox's own swap lives on the grid's corner cell (dtFnV4SwapGridAxes).
+
+                // Entity-type <select> change — when Tier-1 is open and reached via the pill,
+                // picking a NEW entity type here just switches the active one and closes
+                // (metric/entity/period picking for it happens via the field cards, not this
+                // modal); for every other tier it falls through to the EXISTING behavior
+                // unchanged (dtFnModalActiveGroupKey + dtFnRenderMetricModalItems).
+                dtFnMetricModalEntitySelectEl.addEventListener("change", () => {
+                    if (dtFnV4ModalView === "entityType") {
+                        dtFnActiveEntityType = dtFnMetricModalEntitySelectEl.value;
+                        dtFnV4ApplyTierVisibility();
+                        dtFnV4CloseModal();
                     }
                 });
+
+                dtFnMetricModalItemsEl.addEventListener("click", (e) => {
+                    // The export view's own entry point, the axis-checklist's row toggle/
+                    // select-all, the override panel's buttons, the Company free-text period
+                    // chip's remove control, the export paste button and the Company period
+                    // Add button all lived here — removed along with the views/rows that
+                    // rendered them. Only "entityType" tile picking and the indexPicker's own row
+                    // pick survive below, plus the filter-panel branches further down.
+                    const pickEntityEl = e.target.closest("[data-v4-pick-entity]");
+                    if (pickEntityEl) {
+                        dtFnActiveEntityType = pickEntityEl.getAttribute("data-v4-pick-entity");
+                        dtFnV4ApplyTierVisibility();
+                        dtFnV4CloseModal();
+                        return;
+                    }
+                    const pickIndexEl = e.target.closest("[data-v4-pick-index]");
+                    if (pickIndexEl) {
+                        const val = pickIndexEl.getAttribute("data-v4-pick-index");
+                        const found = dtFnV4IndexPickerAll.find((i) => String(i.val) === val);
+                        if (found) dtFnV4CompanyIndexFilter = found;
+                        // Reached from inside the matching-companies pop-up (companies already
+                        // matched) rather than the standalone panel — re-apply with the NEW index
+                        // and go straight back to that pop-up instead of the panel it never came
+                        // from. dtFnV4ApplyFiltersToGrid closes whichever modal is open itself.
+                        if (dtFnV4IndexPickerFromMatchPop) {
+                            dtFnV4IndexPickerFromMatchPop = false;
+                            dtFnV4ApplyFiltersToGrid().then(() => dtFnV4OpenMatchPop());
+                            return;
+                        }
+                        // Back to the index filter panel, not straight to the list — the index
+                        // picker is only ever reached FROM that panel now (the metric-conditions
+                        // panel no longer links to it at all, now that the two are separate).
+                        dtFnV4OpenModal("indexFilter", "entities");
+                        return;
+                    }
+                    // ── Index filter panel (dtFnV4ModalView === "indexFilter" only) ──
+                    if (dtFnV4ModalView === "indexFilter" && e.target.closest("[data-v4-clear-index-filter]")) {
+                        dtFnV4CompanyIndexFilter = null;
+                        dtFnV4RenderIndexFilterModalBody();
+                        return;
+                    }
+                    if (dtFnV4ModalView === "indexFilter" && e.target.closest("[data-v4-open-index-picker]")) {
+                        dtFnV4OpenModal("indexPicker", "entities");
+                        return;
+                    }
+                    const condRemoveEl = e.target.closest("[data-cond-remove]");
+                    if (condRemoveEl && dtFnV4ModalView === "filterMetric") {
+                        dtFnV4CompanyMetricFilters.conditions.splice(parseInt(condRemoveEl.getAttribute("data-cond-remove"), 10), 1);
+                        dtFnV4RenderFilterMetricModalBody();
+                        return;
+                    }
+                    const combSegEl = e.target.closest("[data-combinator]");
+                    if (combSegEl && dtFnV4ModalView === "filterMetric") {
+                        dtFnV4CompanyMetricFilters.combinator = combSegEl.getAttribute("data-combinator");
+                        dtFnV4RenderFilterMetricModalBody();
+                        return;
+                    }
+                    // ── Per-condition period control (Latest / Specific, multi = average) ──
+                    const periodModeEl = e.target.closest("[data-period-mode]");
+                    if (periodModeEl && dtFnV4ModalView === "filterMetric") {
+                        const cond = dtFnV4CompanyMetricFilters.conditions[parseInt(periodModeEl.getAttribute("data-cond-idx"), 10)];
+                        if (cond) {
+                            // The clicked mode is RECORDED on the condition. It used to be inferred
+                            // from periods.length at render time, which made "Specific" a no-op on
+                            // a fresh condition and left the chip adder permanently unreachable —
+                            // see dtFnV4FilterCondPeriodRowHtml's own note.
+                            //
+                            // Switching back to "Latest" drops whatever periods were typed, so this
+                            // condition reverts to the cheap join path exactly as it started.
+                            const picked = periodModeEl.getAttribute("data-period-mode");
+                            cond.periodMode = picked === "specific" ? "specific" : "latest";
+                            if (cond.periodMode === "latest") cond.periods = [];
+                            dtFnV4RenderFilterMetricModalBody();
+                        }
+                        return;
+                    }
+                    const periodRemoveEl = e.target.closest("[data-period-remove]");
+                    if (periodRemoveEl && dtFnV4ModalView === "filterMetric") {
+                        const cond = dtFnV4CompanyMetricFilters.conditions[parseInt(periodRemoveEl.getAttribute("data-cond-idx"), 10)];
+                        if (cond) {
+                            cond.periods = (cond.periods || []).filter((p) => p !== periodRemoveEl.getAttribute("data-period-remove"));
+                            dtFnV4RenderFilterMetricModalBody();
+                        }
+                        return;
+                    }
+                    const periodAddEl = e.target.closest(".dt-v4-filtercond-periodadd");
+                    if (periodAddEl && dtFnV4ModalView === "filterMetric") {
+                        dtFnV4AddFilterCondPeriod(parseInt(periodAddEl.getAttribute("data-cond-idx"), 10));
+                        return;
+                    }
+                    if (e.target.closest("#dtV4FilterAddCondBtn") && dtFnV4ModalView === "filterMetric") {
+                        dtFnV4CompanyMetricFilters.conditions.push({ metric: "", op: "gt", value: "", value2: "", periods: [], compareTo: "value" });
+                        dtFnV4RenderFilterMetricModalBody();
+                        return;
+                    }
+                    if (e.target.closest("#dtV4FilterNlGoBtn") && dtFnV4ModalView === "filterMetric") {
+                        dtFnV4HandleAddCondNlSubmit();
+                        return;
+                    }
+                    // This ONE button exists on BOTH filter panels now (dtFnV4RenderFilterMetricModalBody
+                    // and dtFnV4RenderIndexFilterModalBody each render their own copy, same id) —
+                    // Apply always resolves index AND metric conditions together regardless of
+                    // which panel you're looking at when you click it, so it does the same thing
+                    // either way.
+                    if (e.target.closest("#dtV4FilterApplyBtn") && (dtFnV4ModalView === "filterMetric" || dtFnV4ModalView === "indexFilter")) {
+                        // A period typed but never turned into a chip (Enter/+) must still count —
+                        // see dtFnV4CommitPendingFilterCondPeriods's own comment. No-op in the
+                        // indexFilter view, which has no period inputs of its own to find.
+                        dtFnV4CommitPendingFilterCondPeriods();
+                        // Blank rows (never filled in) are dropped on Apply, not kept as a
+                        // silently-ignored no-op condition — a half-filled row has no real meaning.
+                        // An industry-average condition has no typed value to check for (see
+                        // dtFnV4FilterConditionComplete) — dropping on c.value alone would have
+                        // silently discarded every one of those on Apply.
+                        dtFnV4CompanyMetricFilters.conditions = dtFnV4CompanyMetricFilters.conditions.filter(dtFnV4FilterConditionComplete);
+                        // Used to reopen the Companies CHECKLIST with the matches ticked. The
+                        // filtered metrics now become columns and the matches become rows, in
+                        // the table itself — see dtFnV4ApplyFiltersToGrid.
+                        dtFnV4ApplyFiltersToGrid();
+                        return;
+                    }
+                });
+                // Condition-row <select>s (metric/operator) and <input>s (value/value2) — all
+                // delegated on the shared modal body since every row is recreated by innerHTML on
+                // each render, never attached to directly. change vs input split the same way
+                // every other text-vs-select pair in this file already does: a <select> only ever
+                // fires change, a typed value needs input so the debounced preview reacts per
+                // keystroke rather than only on blur.
+                dtFnMetricModalItemsEl.addEventListener("change", (e) => {
+                    if (dtFnV4ModalView !== "filterMetric") return;
+                    const row = e.target.closest("[data-cond-idx]");
+                    const field = e.target.getAttribute("data-cond-field");
+                    if (!row || !field) return;
+                    const idx = parseInt(row.getAttribute("data-cond-idx"), 10);
+                    const cond = dtFnV4CompanyMetricFilters.conditions[idx];
+                    if (!cond) return;
+                    // A checkbox's own .value is always its static attribute ("on"), never the
+                    // checked state — read .checked instead. Toggling it changes whether the
+                    // value input(s) exist at all, so it needs the same full re-render "op" does.
+                    if (field === "compareTo") {
+                        cond.compareTo = e.target.checked ? "industryAvg" : "value";
+                        dtFnV4RenderFilterMetricModalBody();
+                        return;
+                    }
+                    cond[field] = e.target.value;
+                    // Switching to/from "between" changes whether a second value input exists at
+                    // all, so this one field needs a full re-render; every other field doesn't.
+                    // "between" also can't be compared to an industry average (two bounds, not
+                    // one expression — see dtFnV4BuildMetricPredicate) — the checkbox is hidden
+                    // outright in that state, but reset the flag too so a row switched INTO
+                    // "between" while already checked doesn't silently keep a predicate the
+                    // resolver would refuse to build.
+                    if (field === "op") {
+                        if (cond.op === "between") cond.compareTo = "value";
+                        dtFnV4RenderFilterMetricModalBody();
+                        return;
+                    }
+                    dtFnV4ScheduleFilterPreview();
+                });
+                dtFnMetricModalItemsEl.addEventListener("input", (e) => {
+                    if (dtFnV4ModalView !== "filterMetric") return;
+                    const field = e.target.getAttribute("data-cond-field");
+                    if (field !== "value" && field !== "value2") return;
+                    const row = e.target.closest("[data-cond-idx]");
+                    if (!row) return;
+                    dtFnV4CompanyMetricFilters.conditions[parseInt(row.getAttribute("data-cond-idx"), 10)][field] = e.target.value;
+                    dtFnV4ScheduleFilterPreview();
+                });
+                // Enter key in the free-text period input submits the same way the Add button
+                // does — delegated on the shared modal body since this input is recreated by
+                // innerHTML every render, never attached to directly. Same for a condition's own
+                // per-row period input (the "Specific" chip-adder).
+                dtFnMetricModalItemsEl.addEventListener("keydown", (e) => {
+                    if (e.key === "Enter" && e.target && e.target.classList && e.target.classList.contains("dt-v4-filtercond-periodinput")) {
+                        e.preventDefault();
+                        dtFnV4AddFilterCondPeriod(parseInt(e.target.getAttribute("data-cond-idx"), 10));
+                    }
+                    if (e.key === "Enter" && e.target && e.target.id === "dtV4FilterNlInput") { e.preventDefault(); dtFnV4HandleAddCondNlSubmit(); }
+                });
+                // The natural-language add-condition row — separate from (and below) the plain
+                // "+ Add condition" button on purpose, so the everyday manual-dropdown flow is
+                // completely unaffected and this is purely an optional extra a user can ignore.
+                // Submitting empty text is simply a no-op (there's a dedicated button for a blank
+                // row already). In flight, the input/button are disabled rather than hidden, so a
+                // second click can't fire a second parse of the same text.
+                let dtFnV4NlParseInFlight = false;
+                const dtFnV4HandleAddCondNlSubmit = async () => {
+                    if (dtFnV4NlParseInFlight) return;
+                    const inputEl = document.getElementById("dtV4FilterNlInput");
+                    if (!inputEl) return;
+                    const text = inputEl.value.trim();
+                    if (!text) return;
+                    const goBtn = document.getElementById("dtV4FilterNlGoBtn");
+                    dtFnV4NlParseInFlight = true;
+                    inputEl.disabled = true;
+                    if (goBtn) goBtn.textContent = "…";
+                    dtV4StatusEl.className = "fb-status"; dtV4StatusEl.textContent = "Reading that…"; dtV4StatusEl.style.display = "block";
+                    try {
+                        const { combinator, conditions, warnings } = await dtFnV4ParseFilterConditionsNl(text);
+                        if (conditions.length) {
+                            // A never-filled-in placeholder row is replaced rather than left
+                            // dangling alongside the newly parsed ones — same "half-filled row has
+                            // no real meaning" rule Apply already applies.
+                            dtFnV4CompanyMetricFilters.conditions = dtFnV4CompanyMetricFilters.conditions.filter(dtFnV4FilterConditionComplete);
+                            // The shared combinator only gets adopted from the parse when the list
+                            // was empty beforehand — an existing set of conditions keeps whatever
+                            // combinator it already had, the same way manually clicking "+ Add
+                            // condition" never touches it either.
+                            if (!dtFnV4CompanyMetricFilters.conditions.length) dtFnV4CompanyMetricFilters.combinator = combinator;
+                            dtFnV4CompanyMetricFilters.conditions.push(...conditions);
+                            inputEl.value = "";
+                            // Only re-render when the state actually changed — when NOTHING was
+                            // understood (conditions.length === 0, warnings only), re-rendering
+                            // would rebuild this very input from its plain HTML template (which
+                            // carries no typed value) and silently wipe what the user just typed,
+                            // right as they're being asked to fix or reword it.
+                            dtFnV4RenderFilterMetricModalBody();
+                        }
+                        if (warnings.length) {
+                            dtV4StatusEl.className = "fb-status err"; dtV4StatusEl.textContent = warnings.join(" "); dtV4StatusEl.style.display = "block";
+                        } else {
+                            dtV4StatusEl.style.display = "none";
+                        }
+                    } catch (e) {
+                        dtV4StatusEl.className = "fb-status err";
+                        dtV4StatusEl.textContent = `Couldn't read that — ${e.message || e}`;
+                        dtV4StatusEl.style.display = "block";
+                    } finally {
+                        dtFnV4NlParseInFlight = false;
+                        const inputEl2 = document.getElementById("dtV4FilterNlInput");
+                        const goBtn2 = document.getElementById("dtV4FilterNlGoBtn");
+                        if (inputEl2) inputEl2.disabled = false;
+                        if (goBtn2) goBtn2.textContent = "+";
+                    }
+                };
+                // Reads whatever's typed in condition idx's own period input, validates it the
+                // same way the top-level Period axis does (dtFnV4ParseCompanyPeriod — a bare year
+                // or "Q2 2025"), and adds it as a chip. A second (or third) period added this way
+                // is what makes dtFnV4ResolveFilter average the metric across all of them, rather
+                // than screening on just one — see its own comment for that routing.
+                // Apply used to read dtFnV4CompanyMetricFilters.conditions exactly as they stood —
+                // which does NOT include whatever's still sitting, typed but uncommitted, in a
+                // period input: that only becomes a real chip (cond.periods) on Enter or the "+"
+                // button (see dtFnV4AddFilterCondPeriod). Typing "2024" into a Specific condition
+                // and clicking Apply directly (without pressing Enter/+ first) left cond.periods
+                // empty, so the condition quietly matched/resolved as Latest instead — reported
+                // live: a PE condition "specified 2024" came back showing 2026 (that year's
+                // actual Latest), because 2024 had never actually been saved anywhere. Mirrors
+                // dtFnV4AddFilterCondPeriod's own validation but drops anything that doesn't parse
+                // SILENTLY rather than blocking Apply over it — the same convention a blank
+                // condition row already gets (dropped, not an error) just below.
+                const dtFnV4CommitPendingFilterCondPeriods = () => {
+                    dtFnMetricModalItemsEl.querySelectorAll(".dt-v4-filtercond-periodinput").forEach((inputEl) => {
+                        const text = inputEl.value.trim();
+                        if (!text) return;
+                        const idx = parseInt(inputEl.getAttribute("data-cond-idx"), 10);
+                        const cond = dtFnV4CompanyMetricFilters.conditions[idx];
+                        if (!cond) return;
+                        cond.periods = cond.periods || [];
+                        if (dtFnActiveEntityType !== "Company") {
+                            const known = dtFnV4KnownPeriodsCache.get(dtFnActiveEntityType) || [];
+                            if (known.length && !known.includes(text)) return;
+                            if (!cond.periods.includes(text)) cond.periods.push(text);
+                            return;
+                        }
+                        const expanded = dtFnV4ExpandPeriodInput(text);
+                        const bad = expanded.filter((p) => !Number.isFinite(dtFnV4ParseCompanyPeriod(p).year));
+                        if (!expanded.length || bad.length) return;
+                        expanded.forEach((p) => { if (!cond.periods.includes(p)) cond.periods.push(p); });
+                    });
+                };
+                const dtFnV4AddFilterCondPeriod = (idx) => {
+                    const cond = dtFnV4CompanyMetricFilters.conditions[idx];
+                    if (!cond) return;
+                    const inputEl = dtFnMetricModalItemsEl.querySelector(`.dt-v4-filtercond-periodrow[data-cond-idx="${idx}"] .dt-v4-filtercond-periodinput`);
+                    if (!inputEl) return;
+                    const text = inputEl.value.trim();
+                    if (!text) return;
+                    cond.periods = cond.periods || [];
+
+                    // A registry entity's periods are picked from its own finite list, so validation
+                    // is MEMBERSHIP, not parsing — dtFnV4ParseCompanyPeriod understands fiscal years
+                    // and quarters and would mangle "2024-03" into the year 2024. The value stored
+                    // is the literal itself, which is exactly what dtFnV4ResolveFilter's registry
+                    // branch expects (see its "no parsing, and deliberately none" note).
+                    if (dtFnActiveEntityType !== "Company") {
+                        const known = dtFnV4KnownPeriodsCache.get(dtFnActiveEntityType) || [];
+                        // An empty list means the lookup hasn't landed or failed outright; accept
+                        // free text then rather than blocking the user on our own fetch.
+                        if (known.length && !known.includes(text)) {
+                            dtV4StatusEl.className = "fb-status err";
+                            dtV4StatusEl.textContent = `Pick one of this entity's periods, e.g. ${known[0]}.`;
+                            dtV4StatusEl.style.display = "block";
+                            return;
+                        }
+                        if (!cond.periods.includes(text)) cond.periods.push(text);
+                        dtV4StatusEl.style.display = "none";
+                        dtFnV4RenderFilterMetricModalBody();
+                        return;
+                    }
+
+                    // Company: one entry can mean several periods ("FY22-FY25"), each landing as its
+                    // own chip — see dtFnV4ExpandPeriodInput for why the expansion lives there.
+                    const expanded = dtFnV4ExpandPeriodInput(text);
+                    const bad = expanded.filter((p) => !Number.isFinite(dtFnV4ParseCompanyPeriod(p).year));
+                    if (!expanded.length || bad.length) {
+                        dtV4StatusEl.className = "fb-status err";
+                        dtV4StatusEl.textContent = "Enter a valid year or range, e.g. 2024, Q2 2024, FY24 or FY22-FY25.";
+                        dtV4StatusEl.style.display = "block";
+                        return;
+                    }
+                    expanded.forEach((p) => { if (!cond.periods.includes(p)) cond.periods.push(p); });
+                    dtV4StatusEl.style.display = "none";
+                    dtFnV4RenderFilterMetricModalBody();
+                };
+                // dtFnV4AddCompanyPeriod lived here — the checklist's own Company free-text
+                // period view's "Add" button, dead along with that view.
+
+                // indexPicker is the ONLY surviving view with a search box — entityType has
+                // its own plain tile list, and filterMetric doesn't show this input at all (see
+                // dtFnV4RenderModalBody's top-of-function reset). The axis-checklist re-filtering
+                // that used to live here went with the views it served.
+                dtFnMetricModalSearchInputEl.addEventListener("input", () => {
+                    if (dtFnV4ModalView === "indexPicker") dtFnV4RenderIndexPickerRows(dtFnV4IndexPickerAll);
+                });
+
+                // dtFnV4RenderCompanyEntityRows/dtFnV4RunCompanySearch (the checklist's own
+                // live Company search, paged against /goindiastock/company_search) lived here —
+                // dead along with the "entities" axis-checklist view. The sandbox's own Company
+                // dropdown is backed by the local company cache instead (dtFnV4CompanyDefaultNames,
+                // further down), with a live search fallback of its own
+                // (dtFnV4RunGridEntityLiveSearch) only when that cache is unavailable.
+
+                // ══════════════════════════════════════════════════════════════════════════
+                // Table-creation sandbox — the ONE builder surface (the checklist that used to
+                // sit alongside it, with its own entities/metrics/periods Sets, has been removed).
+                //
+                // Excel is a flat grid, so at most two axes can be multi-valued at once: exactly
+                // one of Companies/Metrics/Period is always the single FIXED axis
+                // (dtFnV4State.gridFixedAxis), picked via a small "Fix:" selector inside the fixed
+                // pill's own popover (dtFnV4SetGridFixedAxis) rather than guessed from typed text —
+                // nothing about typed text reliably tells a company name from a metric name or a
+                // period. The other two axes are typed into the grid's rows/columns, in whichever
+                // order dtFnV4State.gridAxesSwapped picks (see dtFnV4GridRowsColsAxes) — e.g.
+                // typing companies into columns instead of rows. A coupled entity (Sector) is the
+                // one exception — see dtFnV4GridEntitiesCoupled further down.
+                //
+                // Raw metric identities typed/picked here are the SAME raw values
+                // dtFnV4GetAxisCandidates("metrics") already produces, so dtFnV4MetricFormulaArg/
+                // dtFnV4FindMetricItem/dtFnV4GridMetricLabels/dtFnV4PeriodsAvailableForRow all work
+                // unchanged. buildLiveFormulaGrid needs no sandbox-specific case either — it's
+                // already generic over rowsAxis/colsAxis/fixedVals; dtFnV4GridSpec just builds that
+                // same shape from this section's own ordered arrays.
+                // ── Display labels for the sandbox's metric cells ────────────────────────
+                // The grid's arrays hold RAW metric identities (dtFnV4MetricRawValue), because
+                // everything downstream is keyed on them: dtFnV4GridSpec -> dtFnV4GridOptsFor ->
+                // dtFnV4MetricFormulaArg -> buildLiveFormulaGrid. For Company raw IS the display
+                // name, so there was never anything to see; but for every `metric_type:"column"`
+                // entity raw is the literal DATABASE COLUMN ("domestic_aum"), and for
+                // "row"/"dynamic" it's a fullLabel. That was tolerable while the sandbox sat
+                // behind the checklist as a secondary surface — as the ONLY surface, and with its
+                // lists now opening untyped, it would put a page of DB column names in front of
+                // the user and make searching "Domestic AUM" match nothing.
+                //
+                // So raw stays the stored identity and these are the ONLY two places the sandbox
+                // converts: raw -> something a person reads, and what a person typed -> an
+                // identity. Nothing else in the grid pipeline changes shape.
+                //
+                // Cached because dtFnV4CurrentMetricLabels() walks the whole catalog (708 items
+                // for Company) and the grid re-renders on every keystroke. The cache key is the
+                // ITEM ARRAY'S IDENTITY: dtFnV4CurrentMetricItems() hands back the stable
+                // `group.items` for a catalog entity, and a freshly-assigned array whenever
+                // Operational's per-company JSON is refetched — so reference equality is exactly
+                // the right invalidation signal, with no manual cache-busting to forget.
+                let dtFnV4GridLabelCache = null;
+                const dtFnV4GridLabelMaps = () => {
+                    const items = dtFnV4CurrentMetricItems();
+                    if (dtFnV4GridLabelCache && dtFnV4GridLabelCache.items === items && dtFnV4GridLabelCache.type === dtFnActiveEntityType) {
+                        return dtFnV4GridLabelCache;
+                    }
+                    // raw -> what the builder calls it; see dtFnV4BuilderMetricLabel, which the
+                    // written sheet's own row labels go through too.
+                    const byRaw = new Map();
+                    dtFnV4CurrentMetricItems().forEach((item) => {
+                        const raw = dtFnV4MetricRawValue(item);
+                        if (raw) byRaw.set(raw, dtFnV4BuilderMetricLabel(item));
+                    });
+                    // Lower-cased lookup for free text. Labels are registered first so that what
+                    // the user SEES always wins a tie; a raw value is accepted too, so anyone who
+                    // knows the real column name can still type it.
+                    const byLower = new Map();
+                    byRaw.forEach((label, raw) => {
+                        const l = String(label).toLowerCase();
+                        if (l && !byLower.has(l)) byLower.set(l, raw);
+                    });
+                    byRaw.forEach((label, raw) => {
+                        const r = String(raw).toLowerCase();
+                        if (r && !byLower.has(r)) byLower.set(r, raw);
+                    });
+                    dtFnV4GridLabelCache = { type: dtFnActiveEntityType, items, byRaw, byLower };
+                    return dtFnV4GridLabelCache;
+                };
+                const dtFnV4GridMetricDisplay = (raw) => {
+                    if (raw == null || raw === "") return "";
+                    return dtFnV4GridLabelMaps().byRaw.get(raw) || raw;
+                };
+                const dtFnV4GridMetricRawFromInput = (text) => {
+                    const t = String(text == null ? "" : text).trim();
+                    if (!t) return t;
+                    // Unrecognised text falls through unchanged rather than being rejected —
+                    // dtFnV4MetricFormulaArg already passes an unknown raw straight to the
+                    // formula, which is how a metric the catalog hasn't loaded yet still works.
+                    return dtFnV4GridLabelMaps().byLower.get(t.toLowerCase()) || t;
+                };
+                // Axis-aware, so callers don't have to branch: entities and periods are already
+                // plain text the user picked themselves and are returned untouched.
+                const dtFnV4GridCellDisplay = (axis, raw) => (axis === "metrics" ? dtFnV4GridMetricDisplay(raw) : (raw == null ? "" : raw));
+
+                // ── Period cells: expansion and normalisation at the input boundary ──────
+                // Two live bugs, both Company-only. Every registry entity has its own period
+                // vocabulary ("2024-03-27", "Mar2025") and its own always-quoted period
+                // argument, so none of this applies there — and none of it runs there.
+                //
+                //   1. A QUARTER typed into a grid period cell produced =GIA.GET(…, NaN).
+                //      buildLiveFormulaGrid's fixed-period branch did String(parseInt(raw, 10))
+                //      and parseInt("Q2 2025") is NaN; nothing validated the cell on the way in
+                //      (dtFnV4CommitGridEdit accepted any string at all). In an AXIS position
+                //      the cell's own text is what reaches GIA.GET, and parseFiscalLabel there
+                //      recognises "Q2 FY2025" — not "Q2 2025". Quarter support existed only in
+                //      dtFnV4BuildSingleFormula, which the single-formula mode took with it.
+                //   2. A RANGE ("FY22-FY25") was accepted as one opaque cell and then read as a
+                //      single year — the same silent truncation dtFnV4ExpandPeriodInput was
+                //      written to stop for the filter's own period chips, which the grid simply
+                //      never called.
+                //
+                // Both are fixed where the value ENTERS the grid, so the arrays only ever hold
+                // periods every downstream consumer already understands, and no second parser
+                // has to exist further down.
+                const dtFnV4GridPeriodsAreCompany = () => dtFnActiveEntityType === "Company";
+                const dtFnV4NormalizeGridPeriod = (text) => {
+                    const s = String(text == null ? "" : text).trim();
+                    if (!s || !dtFnV4GridPeriodsAreCompany()) return s;
+                    const { year, quarter } = dtFnV4ParseCompanyPeriod(s);
+                    // Unparseable text is left exactly as typed rather than rejected: GIA.GET
+                    // reports an unknown period as a readable GET_ERROR, and silently rewriting
+                    // or dropping what someone typed is worse than letting it fail there.
+                    if (!Number.isFinite(year)) return s;
+                    // "Q2 FY2025" is the ONE quarterly spelling parseFiscalLabel accepts, which
+                    // is what makes a quarter work in an axis cell at all — the formula
+                    // references the cell, so the cell's own text has to be self-describing.
+                    if (quarter) return `Q${quarter} FY${year}`;
+                    // A bare "2025" already works in both positions and is what the Company
+                    // suggestion list offers, so it is left alone; only an FY spelling is
+                    // widened to four digits, which removes parseFiscalLabel's own two-digit
+                    // century guess from the picture.
+                    if (/fy/i.test(s)) return `FY${year}`;
+                    return s;
+                };
+                // One typed period cell -> the list of period cells it means.
+                const dtFnV4ExpandGridPeriodInput = (text) => {
+                    const s = String(text == null ? "" : text).trim();
+                    if (!s) return [];
+                    const parts = dtFnV4GridPeriodsAreCompany() ? dtFnV4ExpandPeriodInput(s) : [s];
+                    return parts.map(dtFnV4NormalizeGridPeriod).filter(Boolean);
+                };
+
+                const DT_V4_GRID_AXIS_KEYS = ["entities", "metrics", "periods"];
+                const dtFnV4GridArrayFor = (axis) => (axis === "entities" ? dtFnV4State.gridEntities : axis === "metrics" ? dtFnV4State.gridMetrics : dtFnV4State.gridPeriods);
+                const dtFnV4GridFilledFor = (axis) => dtFnV4GridArrayFor(axis).filter(Boolean);
+                const dtFnV4GridAxisNoun = (axis) => (axis === "entities" ? (dtFnActiveEntityType === "Company" ? "company" : dtFnActiveEntityType.toLowerCase()) : axis === "metrics" ? "metric" : "period");
+                const dtFnV4GridAxisLabel = (axis) => (axis === "entities" ? (dtFnActiveEntityType === "Company" ? "Companies" : dtFnActiveEntityType) : axis === "metrics" ? "Metrics" : "Period");
+
+                // ── Coupled entities (Sector) ────────────────────────────────────────────────
+                // Sector declares its entities axis as "coupled": picking a metric picks its
+                // sector too, because a "row" metric_type's catalog is one row per
+                // (sector, metric) pair to begin with. dtFnV4SelectableAxes therefore reports
+                // just TWO axes for it — metrics and periods — and dtFnV4ComputeSpec turns the
+                // metrics axis into the pseudo-axis "rowMetric", each value carrying its own
+                // entity so the pair can never be split across rows and columns.
+                //
+                // The sandbox has to do the same, which is why Sector had no working grid at all
+                // before this: dtFnV4GridSpec demanded a filled entities axis, and Sector has no
+                // list_entities query to fill one from, so Insert stayed disabled forever while
+                // the checklist was its only usable surface.
+                //
+                // Consequences, all of them falling out of "there are only two axes":
+                //   - no fixed axis, so the pill + cycle arrows are hidden wholesale;
+                //   - no entities axis is rendered at all;
+                //   - no swap, since rowMetric can only ever be the ROWS axis (buildLiveFormulaGrid
+                //     resolves it for rows only, and splitting entity from metric is precisely
+                //     what coupling exists to prevent).
+                const dtFnV4GridEntitiesCoupled = () => {
+                    const axes = dtFnV4AxesFor(dtFnActiveEntityType);
+                    return !!(axes && axes.entities && axes.entities.mode === "coupled");
+                };
+
+                // Which two axes are currently typed into the grid (rows/cols) — whatever's left
+                // after dtFnV4State.gridFixedAxis — and in which order (gridAxesSwapped flips it).
+                const dtFnV4GridNonFixedAxes = () => DT_V4_GRID_AXIS_KEYS.filter((a) => a !== dtFnV4State.gridFixedAxis);
+                const dtFnV4GridRowsColsAxes = () => {
+                    // Coupled: both axes there are ARE the grid, in a fixed order — see above.
+                    if (dtFnV4GridEntitiesCoupled()) return { rowsAxis: "metrics", colsAxis: "periods" };
+                    const [a, b] = dtFnV4GridNonFixedAxes();
+                    return dtFnV4State.gridAxesSwapped ? { rowsAxis: b, colsAxis: a } : { rowsAxis: a, colsAxis: b };
+                };
+
+                // ── Per-metric periods ──────────────────────────────────────────────────────
+                // Every cell in a metric's column shares ONE period — formulas make that the only
+                // honest shape, since a column header is the only place a period could be read
+                // from and there is exactly one of those per metric. The default is the single
+                // period the whole table was given (gridPeriods[0]); a metric can be broken away
+                // from it, and that break then applies to every cell under that metric.
+                //
+                // Only live while Period IS the fixed axis: with Period as a grid axis each cell
+                // already reads its period off its own row/column, and with Metrics fixed there is
+                // exactly one metric, so "override just this one" and "change the period" are the
+                // same action.
+                const dtFnV4GridMetricPeriodsActive = () =>
+                    !dtFnV4GridEntitiesCoupled() && dtFnV4State.gridFixedAxis === "periods";
+                // The period every metric follows unless it carries its own. Empty until the user
+                // picks one — the first pick (from any metric's own chip) sets THIS, not an
+                // override, so one choice lands on every metric at once.
+                const dtFnV4GridGlobalPeriod = () => dtFnV4GridFilledFor("periods")[0] || "";
+                const dtFnV4GridMetricPeriodOverride = (metric) => {
+                    const map = dtFnV4State.gridMetricPeriods || {};
+                    const val = map[metric];
+                    // An override that has drifted back to matching the shared period is not an
+                    // override any more — treated as absent everywhere rather than being special-
+                    // cased at each call site.
+                    return val && val !== dtFnV4GridGlobalPeriod() ? val : "";
+                };
+                const dtFnV4GridPeriodForMetric = (metric) =>
+                    dtFnV4GridMetricPeriodOverride(metric) || dtFnV4GridGlobalPeriod();
+                // Drops overrides whose metric is no longer in the grid (or that now match the
+                // shared period) so they can't come back to life if that metric is re-added, and
+                // so the spec never carries an override no column exists for.
+                const dtFnV4PruneGridMetricPeriods = () => {
+                    const map = dtFnV4State.gridMetricPeriods;
+                    // Only while they're live: with Period as a grid axis there is no shared
+                    // period to compare against, so "matches the shared one" would be meaningless
+                    // and would quietly drop overrides the user still gets back on switching
+                    // Period back to fixed.
+                    if (!map || !dtFnV4GridMetricPeriodsActive()) return;
+                    const live = new Set(dtFnV4GridFilledFor("metrics"));
+                    Object.keys(map).forEach((m) => {
+                        if (!live.has(m) || !dtFnV4GridMetricPeriodOverride(m)) delete map[m];
+                    });
+                };
+
+                // The exact {mode, rowsAxis, colsAxis, fixedVals, axisValues, coupledEntities}
+                // shape dtFnV4ComputeSpec produces for a 2-independent-axis grid — built straight
+                // from the sandbox's own arrays instead, so dtFnV4GridOptsFor/buildLiveFormulaGrid
+                // work completely unchanged. null (mirroring buildLiveFormulaGrid's own "nothing
+                // to build" null) until all three axes have at least one value.
+                const dtFnV4GridSpec = () => {
+                    const { rowsAxis, colsAxis } = dtFnV4GridRowsColsAxes();
+                    const rowsVals = dtFnV4GridFilledFor(rowsAxis);
+                    const colsVals = dtFnV4GridFilledFor(colsAxis);
+                    if (!rowsVals.length || !colsVals.length) return null;
+                    if (dtFnV4GridEntitiesCoupled()) {
+                        // Exactly the shape dtFnV4ComputeSpec's own coupled branch emits: the
+                        // metrics axis is reported as "rowMetric", periods are the columns, and
+                        // fixedVals is EMPTY because there is no third axis. axisValues keeps
+                        // `metrics` alongside `rowMetric` for the same reason that branch does —
+                        // dtFnV4ComputeSpec populates every selectable axis — so the two specs
+                        // stay comparable and dtFnV4GridOptsFor needs no coupled-specific case.
+                        return {
+                            mode: "grid",
+                            rowsAxis: "rowMetric",
+                            colsAxis: "periods",
+                            axisValues: { metrics: rowsVals, rowMetric: rowsVals, periods: colsVals },
+                            fixedVals: {},
+                            coupledEntities: true,
+                        };
+                    }
+                    const fixed = dtFnV4State.gridFixedAxis;
+                    const fixedVal = dtFnV4GridFilledFor(fixed)[0];
+                    if (!fixedVal) return null;
+                    const axisValues = {};
+                    axisValues[rowsAxis] = rowsVals;
+                    axisValues[colsAxis] = colsVals;
+                    axisValues[fixed] = [fixedVal];
+                    const fixedVals = {};
+                    fixedVals[fixed] = fixedVal;
+                    // Only the metrics that were deliberately broken away from fixedVals.periods
+                    // (see dtFnV4GridMetricPeriodOverride) — an empty object for the ordinary
+                    // "one period for the whole table" case, which is what buildLiveFormulaGrid
+                    // treats as "nothing to override".
+                    const metricPeriods = {};
+                    if (dtFnV4GridMetricPeriodsActive()) {
+                        dtFnV4GridFilledFor("metrics").forEach((m) => {
+                            const over = dtFnV4GridMetricPeriodOverride(m);
+                            if (over) metricPeriods[m] = over;
+                        });
+                    }
+                    return { mode: "grid", rowsAxis, colsAxis, axisValues, fixedVals, metricPeriods, coupledEntities: false };
+                };
+
+                // ── Inline cell editing — the grid's own rows/cols axes ONLY; the fixed axis
+                // has its own dedicated pill+popover below, never this inline-edit flow. ──
+                const dtFnV4GridEditInputHtml = () => {
+                    const val = dtFnEscapeHtml(dtFnV4State.gridEditValue || "");
+                    return `<input type="text" id="dtV4GridEditInput" class="dt-v4-gridcellinput" value="${val}" autocomplete="off">`;
+                };
+                const dtFnV4StartGridEdit = (axis, index) => {
+                    dtFnV4State.gridEditing = { axis, index };
+                    // Display text, not the raw identity — this string goes straight into the
+                    // <input> the user reads and edits (dtFnV4GridEditInputHtml); whatever comes
+                    // back out of it is mapped to an identity again by dtFnV4CommitGridEdit.
+                    dtFnV4State.gridEditValue = dtFnV4GridCellDisplay(axis, dtFnV4GridArrayFor(axis)[index] || "");
+                    dtFnV4RenderCellGridMode();
+                    // Focus/select has to happen AFTER the render above puts the <input> in the
+                    // DOM — same setTimeout(…, 0) convention the legacy dynamic-metric field uses
+                    // for the identical reason.
+                    setTimeout(() => {
+                        const el = document.getElementById("dtV4GridEditInput");
+                        if (!el) return;
+                        el.focus();
+                        el.select();
+                        // Show the candidate list IMMEDIATELY, before a single keystroke. Until
+                        // now dtFnV4RunGridCellSearch had exactly one call site — the "input"
+                        // listener just below — so clicking a cell gave an empty box and no
+                        // popover on every axis, even though the metrics and periods branches
+                        // already handle an empty query correctly. The missing event was the
+                        // whole bug for those two.
+                        //
+                        // Deliberately "" rather than el.value: the existing text is select()ed
+                        // above, so typing replaces it — the user clicked to CHANGE this cell, and
+                        // pre-filtering to the value already in it would show them only the one
+                        // thing they are trying to move away from.
+                        dtFnV4RunGridCellSearch(axis, "");
+                        el.addEventListener("input", () => {
+                            dtFnV4State.gridEditValue = el.value;
+                            dtFnV4RunGridCellSearch(dtFnV4State.gridEditing.axis, el.value);
+                        });
+                        el.addEventListener("keydown", (e) => {
+                            if (e.key === "Enter") { e.preventDefault(); dtFnV4CommitGridEdit(el.value); }
+                            else if (e.key === "Escape") { e.preventDefault(); dtFnV4CancelGridEdit(); }
+                        });
+                        // Clicking an autocomplete row uses mousedown+preventDefault (see
+                        // dtV4GridAcPopEl's own listener below) specifically so focus never leaves
+                        // this input in the first place — blur here only ever means a GENUINE
+                        // "clicked elsewhere", so committing unconditionally is correct.
+                        el.addEventListener("blur", () => { if (dtFnV4State.gridEditing) dtFnV4CommitGridEdit(el.value); });
+                    }, 0);
+                };
+                const dtFnV4HideGridAcPop = () => { dtV4GridAcPopEl.style.display = "none"; dtV4GridAcPopEl.innerHTML = ""; };
+                // `alreadyRaw` is set by the autocomplete/pick paths, whose rows carry the raw
+                // identity in their data attribute. Free text from the <input> goes through the
+                // label->raw resolver instead; routing a known-raw value through it too would
+                // risk a raw being shadowed by a DIFFERENT metric's label in the lower-cased
+                // lookup, which is exactly the ambiguity picking from the list avoids.
+                const dtFnV4CommitGridEdit = (value, alreadyRaw) => {
+                    if (!dtFnV4State.gridEditing) return;
+                    const { axis, index } = dtFnV4State.gridEditing;
+                    // A hand-edited entities cell means the user is curating this axis directly —
+                    // Insert substituting the full filtered set back in over that edit would
+                    // silently discard it. See dtFnV4GridFullFilteredEntities.
+                    if (axis === "entities") dtFnV4State.gridEntitiesFilterCapped = false;
+                    const arr = dtFnV4GridArrayFor(axis);
+                    // ONE cell can now mean SEVERAL values: a period range expands (see
+                    // dtFnV4ExpandGridPeriodInput). Entities and metrics always yield exactly
+                    // one, so they go down the same path with a one-element list and behave
+                    // exactly as they did.
+                    const vals = axis === "periods"
+                        ? dtFnV4ExpandGridPeriodInput(value)
+                        : [(!alreadyRaw && axis === "metrics")
+                            ? dtFnV4GridMetricRawFromInput(value)
+                            : String(value || "").trim()].filter(Boolean);
+                    if (!vals.length) {
+                        // Clearing a non-last slot removes it outright; clearing the trailing
+                        // add-slot (nothing was ever typed there) just leaves it as-is.
+                        if (index < arr.length - 1) arr.splice(index, 1);
+                    } else {
+                        // This axis's own cap — dtFnV4AxisMax, the SAME cap the checklist
+                        // respects (e.g. Operational's entities axis capped at 1). This axis is
+                        // never the CURRENTLY fixed one here (the fixed axis never reaches this
+                        // function — see its own pill/popover below), so no override is needed.
+                        const max = dtFnV4AxisMax(dtFnV4State, axis);
+                        // Values already sitting elsewhere on the axis are dropped rather than
+                        // duplicated: a range that overlaps cells you already have must not
+                        // produce two identical columns. Picking from the autocomplete could
+                        // never do this (it excludes what's already filled), but typing a range
+                        // can, so the guard belongs here too.
+                        const taken = new Set(arr.filter((v, i) => v && i !== index));
+                        const priorCount = taken.size;
+                        let fresh = vals.filter((v) => { if (taken.has(v)) return false; taken.add(v); return true; });
+                        if (max) fresh = fresh.slice(0, Math.max(0, max - priorCount));
+                        if (!fresh.length) {
+                            // Everything typed is already on the axis, or the axis is at its
+                            // cap — the cell is left as it was rather than silently blanked.
+                            dtFnV4State.gridEditing = null;
+                            dtFnV4State.gridEditValue = "";
+                            dtFnV4HideGridAcPop();
+                            dtFnV4RenderCellGridMode();
+                            return;
+                        }
+                        // Replaces this one cell with however many values the input meant.
+                        arr.splice(index, 1, ...fresh);
+                        // Grows a fresh trailing add-slot only if the splice consumed the old
+                        // one and there's still room under the cap.
+                        if (arr[arr.length - 1] !== "" && (!max || arr.filter(Boolean).length < max)) arr.push("");
+                    }
+                    dtFnV4State.gridEditing = null;
+                    dtFnV4State.gridEditValue = "";
+                    dtFnV4HideGridAcPop();
+                    dtFnV4RenderCellGridMode();
+                };
+                const dtFnV4CancelGridEdit = () => {
+                    dtFnV4State.gridEditing = null;
+                    dtFnV4State.gridEditValue = "";
+                    dtFnV4HideGridAcPop();
+                    dtFnV4RenderCellGridMode();
+                };
+
+                // ── Autocomplete, scoped by entity type exactly like the checklist's own ──
+                const dtFnV4HighlightGridMatch = (name, query) => {
+                    if (!query) return dtFnEscapeHtml(name);
+                    const i = name.toLowerCase().indexOf(query.toLowerCase());
+                    if (i < 0) return dtFnEscapeHtml(name);
+                    return dtFnEscapeHtml(name.slice(0, i)) + "<b>" + dtFnEscapeHtml(name.slice(i, i + query.length)) + "</b>" + dtFnEscapeHtml(name.slice(i + query.length));
+                };
+                // ── The filter entry points (plan section D) ────────────────────────────────
+                // Two pinned rows now, not one: index membership opens from the COMPANIES
+                // dropdown ("indexFilter" view), metric conditions open from the METRICS dropdown
+                // ("filterMetric" view) — previously both lived behind a single combined panel
+                // reached only from the companies side. The panels, the index picker and the
+                // whole resolve/SQL pipeline are untouched; dtFnV4ApplyFiltersToGrid still
+                // resolves BOTH pieces together regardless of which door you walked through, so
+                // Apply from either view does the same thing.
+                //
+                // Index membership is Company-only (GIAStock_Data.dbo.indecies_company has no
+                // equivalent for a registry entity) — gated on dtFnActiveEntityType directly, not
+                // on dtFnV4FilterSupportsEntityType, which is broader (PMS/MTF/... support metric
+                // conditions but not index membership). Metric conditions use the broader check,
+                // same as before.
+                const dtFnV4GridFilterRowHtml = (axis) => {
+                    if (axis === "entities") {
+                        if (dtFnActiveEntityType !== "Company") return "";
+                        const n = dtFnV4ActiveIndexFilterCount();
+                        return `<div class="dt-v4-acfilter" data-v4-open-filters="1">`
+                            + DT_V4_FILTER_ICON
+                            + `<span>Filter companies by index…</span>`
+                            + (n ? `<span class="dt-v4-filters-count">${n}</span>` : "")
+                            + `</div>`;
+                    }
+                    if (axis === "metrics") {
+                        if (!dtFnV4FilterSupportsEntityType(dtFnActiveEntityType)) return "";
+                        const n = dtFnV4ActiveMetricFilterCount();
+                        const noun = dtFnActiveEntityType === "Company" ? "" : `${dtFnEscapeHtml(dtFnActiveEntityType)} `;
+                        return `<div class="dt-v4-acfilter" data-v4-open-filters="1">`
+                            + DT_V4_FILTER_ICON
+                            + `<span>Filter ${noun}metrics…</span>`
+                            + (n ? `<span class="dt-v4-filters-count">${n}</span>` : "")
+                            + `</div>`;
+                    }
+                    return "";
+                };
+
+                const dtFnV4RenderGridAcPop = (matches, query, loading) => {
+                    const cell = document.getElementById("dtV4GridEditingCell");
+                    const editing = dtFnV4State.gridEditing;
+                    const filterRow = editing ? dtFnV4GridFilterRowHtml(editing.axis) : "";
+                    // The filter row still shows with ZERO matches — "no company matches what you
+                    // typed" is exactly when reaching for a filter makes sense, and hiding the
+                    // popover outright would take the entry point away at that moment. `loading`
+                    // keeps it showing too, for the one synchronous call a search function makes
+                    // before its candidate list has actually arrived (see dtFnV4RunGridMetricSearch/
+                    // dtFnV4RunGridPeriodSearch) — without it, the pinned row (and the popover
+                    // itself) stayed invisible until that fetch resolved, which on a cold registry
+                    // cache made clicking the cell look like nothing happened at all.
+                    if (!editing || !cell || (!matches.length && !filterRow && !loading)) { dtFnV4HideGridAcPop(); return; }
+                    // A match is either a plain string (entities, periods — what the user picks
+                    // IS what's stored) or a {value, label} pair (metrics, where the two differ —
+                    // see dtFnV4GridMetricDisplay). data-grid-pick always carries the stored
+                    // identity; only the text shown is the label.
+                    dtV4GridAcPopEl.innerHTML = filterRow
+                        + (matches.length ? `<div class="ach">Matches</div>` : loading ? `<div class="ach">Loading…</div>` : `<div class="ach">No match</div>`)
+                        + matches.map((m) => {
+                            const value = (m && typeof m === "object") ? m.value : m;
+                            const label = (m && typeof m === "object") ? m.label : m;
+                            return `<div class="acrow" data-grid-pick="${dtFnEscapeHtml(value)}">${dtFnV4HighlightGridMatch(label, query)}</div>`;
+                        }).join("");
+                    // display:block BEFORE measuring offsetHeight below — a display:none element
+                    // always measures 0.
+                    dtV4GridAcPopEl.style.display = "block";
+                    // getBoundingClientRect (viewport-relative) rather than offsetTop/offsetLeft
+                    // (relative to #dtV4GridWrap's own SCROLLED content, and clipped by its
+                    // overflow:auto) — see .dt-v4-acpop's own CSS comment for why this is needed:
+                    // a cell near the bottom of the grid's own scroll window pushed its popover
+                    // below the visible area entirely, confirmed live.
+                    const rect = cell.getBoundingClientRect();
+                    const popH = dtV4GridAcPopEl.offsetHeight;
+                    // Opens upward instead when there isn't room below — the cell sitting near the
+                    // bottom of the whole task pane now, not just the grid's own scroll area, same
+                    // reasoning against a different edge.
+                    const openUp = rect.bottom + popH > window.innerHeight && rect.top - popH >= 0;
+                    dtV4GridAcPopEl.style.top = openUp ? `${rect.top - popH}px` : `${rect.bottom}px`;
+                    dtV4GridAcPopEl.style.left = `${rect.left}px`;
+                };
+                // How many rows an autocomplete popover offers. Was a hardcoded 6 at each call
+                // site, which suited a 160px popover in a 350px task pane; now that the builder
+                // runs in a wide pop-up and these lists open UNTYPED, 6 of several thousand is not
+                // a list anyone can pick from. The popover scrolls (see .dt-v4-acpop).
+                const DT_V4_AC_MAX_ROWS = 50;
+
+                // The company universe an UNTYPED companies dropdown should show, from whichever
+                // source this context can actually afford:
+                //   1. an active index filter — just that index's members (cached per index), which
+                //      is the whole visible point of picking an index;
+                //   2. the dialog — whatever the task pane pushed over the `ready` handshake;
+                //   3. the pane — getCompanyNames(), a localStorage read when warm.
+                // Always resolves to an array, never throws, and never triggers the cold
+                // 50-sequential-call fetch inside the dialog (see qdCompanyNamesFromPane).
+                const dtFnV4CompanyDefaultNames = async () => {
+                    if (dtFnV4CompanyIndexFilter) {
+                        try { return await dtFnV4LoadIndexCompanyNames(dtFnV4CompanyIndexFilter.val); }
+                        catch (e) { return []; }
+                    }
+                    if (QD_DIALOG_MODE) return qdCompanyNamesFromPane || [];
+                    try { return await getCompanyNames(); }
+                    catch (e) { console.warn("[Formula v4 grid] couldn't load the company list:", e.message); return []; }
+                };
+
+                let dtFnV4GridEntitySearchTimer = null;
+                let dtFnV4GridEntitySearchSeq = 0;
+                // Company: the same live, debounced /goindiastock/company_search fetch
+                // dtFnV4RunCompanySearch already does, just rendered into this sandbox's own
+                // popover instead of the checklist. Every other entity type: dtFnLoadEntityList's
+                // full, finite, client-side-cached list, filtered locally — no fetch at all.
+                const dtFnV4RunGridEntitySearch = (q) => {
+                    const existing = new Set(dtFnV4GridFilledFor("entities"));
+                    if (dtFnActiveEntityType !== "Company") {
+                        const editingAtCall = dtFnV4State.gridEditing;
+                        dtFnLoadEntityList(dtFnActiveEntityType).then((list) => {
+                            if (dtFnV4State.gridEditing !== editingAtCall) return;
+                            const query = q.trim().toLowerCase();
+                            const matches = list.map((e) => e.name).filter((n) => !existing.has(n) && (!query || n.toLowerCase().includes(query))).slice(0, DT_V4_AC_MAX_ROWS);
+                            dtFnV4RenderGridAcPop(matches, q.trim());
+                        });
+                        return;
+                    }
+                    if (dtFnV4GridEntitySearchTimer) clearTimeout(dtFnV4GridEntitySearchTimer);
+                    const query = q.trim();
+                    // Company used to be the one axis that showed NOTHING until you typed, because
+                    // it has no finite registry list. It does have a finite list though — the
+                    // company cache the in-sheet dropdown is built from — so prefer that: it opens
+                    // instantly, filters locally with no network at all, and is strictly the right
+                    // universe (raw basic_info.CompName, exactly what GIA.GET LIKE-matches). It
+                    // also sidesteps a known company_search ranking quirk, where an exact name can
+                    // rank BELOW a DVR/variant listing of itself.
+                    //
+                    // The live search stays as the fallback for when no local list is available —
+                    // a cold dialog whose handshake has not landed yet, or a cold pane.
+                    const editingAtEntityCall = dtFnV4State.gridEditing;
+                    const localSeq = ++dtFnV4GridEntitySearchSeq;
+                    dtFnV4CompanyDefaultNames().then((all) => {
+                        if (dtFnV4State.gridEditing !== editingAtEntityCall) return;
+                        if (localSeq !== dtFnV4GridEntitySearchSeq) return;
+                        if (!all.length) { dtFnV4RunGridEntityLiveSearch(query, existing); return; }
+                        const lq = query.toLowerCase();
+                        const matches = all.filter((n) => !existing.has(n) && (!lq || n.toLowerCase().includes(lq)));
+                        dtFnV4RenderGridAcPop(matches.slice(0, DT_V4_AC_MAX_ROWS), query);
+                    });
+                };
+
+                // The original per-keystroke /goindiastock/company_search path, unchanged apart
+                // from being lifted out into its own function so the local-list path above can
+                // fall back to it. Debounced at 220ms and sequence-guarded exactly as before.
+                const dtFnV4RunGridEntityLiveSearch = (query, existing) => {
+                    // Was dtFnV4HideGridAcPop(). Rendering an EMPTY match list instead keeps
+                    // the pinned "Filter…" row reachable in the one case this path runs at
+                    // all — a cold dialog whose company list has not arrived yet — where
+                    // hiding the popover would leave the user with no entry point at all.
+                    if (!query) { dtFnV4RenderGridAcPop([], ""); return; }
+                    const seq = ++dtFnV4GridEntitySearchSeq;
+                    dtFnV4GridEntitySearchTimer = setTimeout(async () => {
+                        try {
+                            const res = await fetch("https://api.goindiastocks.com/goindiastock/company_search", {
+                                method: "POST", headers: gapiHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ searchtxt: query }),
+                            });
+                            const data = await res.json();
+                            if (seq !== dtFnV4GridEntitySearchSeq) return;
+                            const names = (data?.data || []).map((d) => d.label).filter((n) => n && !existing.has(n));
+                            dtFnV4RenderGridAcPop(names.slice(0, DT_V4_AC_MAX_ROWS), query);
+                        } catch (e) {
+                            console.warn("[Formula v4 grid] entity search failed:", e.message);
+                        }
+                    }, 220);
+                };
+                // Reuses dtFnV4GetAxisCandidates's own per-metric_type resolution (dynamic/row/
+                // column), scoped to the sandbox's own gridEntities via the overrideState param
+                // (see dtFnV4GetAxisCandidates's own comment) rather than dtFnV4State.entities.
+                const dtFnV4RunGridMetricSearch = async (q) => {
+                    const editingAtCall = dtFnV4State.gridEditing;
+                    // Paint the pinned "Filter metrics…" row NOW — dtFnV4GetAxisCandidates awaits
+                    // dtFnEnsureEntityGroupsLoaded below, which is a real network fetch on a cold
+                    // cache. Without this, clicking the cell showed nothing at all until that
+                    // fetch resolved, and a keystroke right after looked (wrongly) like what
+                    // finally made the row appear.
+                    dtFnV4RenderGridAcPop([], q.trim(), true);
+                    const all = await dtFnV4GetAxisCandidates("metrics", { entities: new Set(dtFnV4GridFilledFor("entities")), metrics: new Set() });
+                    if (dtFnV4State.gridEditing !== editingAtCall) return; // a newer edit superseded this while the await was in flight
+                    const existing = new Set(dtFnV4GridFilledFor("metrics"));
+                    const query = q.trim().toLowerCase();
+                    // Matches on the LABEL (what's on screen) and still on the raw value, so a
+                    // typed column name keeps working; offers the label, commits the raw.
+                    const matches = all
+                        .filter((raw) => !existing.has(raw))
+                        .map((raw) => ({ value: raw, label: dtFnV4GridMetricDisplay(raw) }))
+                        .filter((m) => !query || m.label.toLowerCase().includes(query) || String(m.value).toLowerCase().includes(query))
+                        .slice(0, DT_V4_AC_MAX_ROWS);
+                    dtFnV4RenderGridAcPop(matches, q.trim());
+                };
+                // Periods as a GRID axis now (previously periods was always the fixed one) — same
+                // per-metric_type resolution as the checklist's own Period axis, just scoped to
+                // the sandbox's own current gridEntities/gridMetrics rather than dtFnV4State's.
+                const dtFnV4RunGridPeriodSearch = async (q) => {
+                    const editingAtCall = dtFnV4State.gridEditing;
+                    // Same reason dtFnV4RunGridMetricSearch paints before its own await — a
+                    // registry-backed period query is a real fetch too.
+                    dtFnV4RenderGridAcPop([], q.trim(), true);
+                    const all = await dtFnV4GetAxisCandidates("periods", { entities: new Set(dtFnV4GridFilledFor("entities")), metrics: new Set(dtFnV4GridFilledFor("metrics")) });
+                    if (dtFnV4State.gridEditing !== editingAtCall) return;
+                    const existing = new Set(dtFnV4GridFilledFor("periods"));
+                    const query = q.trim().toLowerCase();
+                    const matches = all.filter((raw) => !existing.has(raw) && (!query || raw.toLowerCase().includes(query))).slice(0, DT_V4_AC_MAX_ROWS);
+                    dtFnV4RenderGridAcPop(matches, q.trim());
+                };
+                const dtFnV4RunGridCellSearch = (axis, q) => {
+                    if (axis === "entities") dtFnV4RunGridEntitySearch(q);
+                    else if (axis === "metrics") dtFnV4RunGridMetricSearch(q);
+                    else dtFnV4RunGridPeriodSearch(q);
+                };
+
+                // ── Fixed-axis pill + popover — WHICH axis (Companies/Metrics/Period) this fixes
+                // is picked via the axis tabs above the table (dtFnV4SetGridFixedAxis) — the
+                // popover below holds ONLY that axis's own candidate list (metric names, or
+                // period values, or company names — never a mix, and never a second selector for
+                // switching among them, which would just be two ways to do the tabs' one job).
+                // The candidate list itself reflects whichever axis is currently fixed, via the
+                // SAME per-metric_type logic the checklist's own axes already use
+                // (dtFnV4GetAxisCandidates), scoped to the sandbox's own current
+                // gridEntities/gridMetrics. ──
+                let dtFnV4GridFixedAllCandidates = null; // null | string[] — cached per-open, filtered locally as the user types
+                const dtFnV4RenderGridFixedList = (matches, query) => {
+                    const listEl = document.getElementById("dtV4GridFixedList");
+                    if (!listEl) return;
+                    const fixedVal = dtFnV4GridFilledFor(dtFnV4State.gridFixedAxis)[0] || "";
+                    const fixedAxis = dtFnV4State.gridFixedAxis;
+                    // Same split as the cell autocomplete: data-grid-pick-fixed carries the
+                    // stored identity (dtFnV4PickGridFixedValue writes it straight into the grid
+                    // array), the text is the label.
+                    listEl.innerHTML = matches.length
+                        ? matches.slice(0, 60).map((c) => `<div class="prow ${c === fixedVal ? "sel" : ""}" data-grid-pick-fixed="${dtFnEscapeHtml(c)}">${dtFnEscapeHtml(dtFnV4GridCellDisplay(fixedAxis, c))}</div>`).join("")
+                        : `<div class="prow">${query ? `No match for "${dtFnEscapeHtml(query)}".` : `No ${dtFnEscapeHtml(dtFnV4GridAxisNoun(dtFnV4State.gridFixedAxis))} found yet.`}</div>`;
+                };
+                // Company has no finite "give me all" list (see dtFnV4GetAxisCandidates's own
+                // comment) — filtering there means a fresh live search instead of a local filter.
+                // Every other case (non-Company entities, metrics, periods) filters the ONE
+                // candidate list already fetched when the popover opened.
+                // Company no longer has a live-search-only carve-out here: dtFnV4LoadGridFixedCandidates
+                // now returns a real list for it too, so every axis filters the one list that was
+                // fetched when the popover opened. The debounced per-keystroke company_search this
+                // used to run is gone — it was the reason the list sat empty reading "Type to
+                // search…" until you typed.
+                const dtFnV4FilterGridFixedList = (query) => {
+                    const all = dtFnV4GridFixedAllCandidates || [];
+                    const q = query.trim().toLowerCase();
+                    const axis = dtFnV4State.gridFixedAxis;
+                    // Matches the label the user can actually see, and still the raw value, for
+                    // the same reason dtFnV4RunGridMetricSearch does.
+                    const hit = (c) => String(c).toLowerCase().includes(q)
+                        || String(dtFnV4GridCellDisplay(axis, c)).toLowerCase().includes(q);
+                    dtFnV4RenderGridFixedList(q ? all.filter(hit) : all, query.trim());
+                };
+                const dtFnV4LoadGridFixedCandidates = async (axis) => {
+                    if (axis === "entities") {
+                        // Company has no registry list_entities query, which is why this used to
+                        // return null ("live search only"). It does have the company cache though
+                        // — see dtFnV4CompanyDefaultNames, which also narrows to the picked index
+                        // when one is set.
+                        if (dtFnActiveEntityType === "Company") return dtFnV4CompanyDefaultNames();
+                        const list = await dtFnLoadEntityList(dtFnActiveEntityType);
+                        return list.map((e) => e.name);
+                    }
+                    return dtFnV4GetAxisCandidates(axis, { entities: new Set(dtFnV4GridFilledFor("entities")), metrics: new Set(dtFnV4GridFilledFor("metrics")) });
+                };
+                const dtFnV4OpenGridFixedPopover = async () => {
+                    const axis = dtFnV4State.gridFixedAxis;
+                    // Same pinned filter entry point the cell-editor popover carries (see
+                    // dtFnV4GridFilterRowHtml) — the fixed-axis pill is the OTHER way to pick a
+                    // company, so leaving it out would make the feature depend on which of two
+                    // equivalent dropdowns the user happened to open.
+                    dtV4GridFixedPopEl.innerHTML = dtFnV4GridFilterRowHtml(axis) + `
+                        <input type="text" class="dt-v4-grid-fixed-search" id="dtV4GridFixedSearchInput" placeholder="Filter…" autocomplete="off">
+                        <div id="dtV4GridFixedList"><div class="prow">Loading…</div></div>
+                    `;
+                    dtV4GridFixedPopEl.style.display = "block";
+                    const searchInput = document.getElementById("dtV4GridFixedSearchInput");
+                    searchInput.addEventListener("input", () => dtFnV4FilterGridFixedList(searchInput.value));
+                    searchInput.focus();
+                    dtFnV4GridFixedAllCandidates = null;
+                    const openedState = dtFnV4State;
+                    const list = await dtFnV4LoadGridFixedCandidates(axis);
+                    if (dtFnV4State !== openedState || dtFnV4State.gridFixedAxis !== axis || !dtFnV4State.gridFixedPopoverOpen) return;
+                    dtFnV4GridFixedAllCandidates = list || [];
+                    dtFnV4RenderGridFixedList(dtFnV4GridFixedAllCandidates, "");
+                };
+                const dtFnV4ToggleGridFixedPopover = () => {
+                    dtFnV4State.gridFixedPopoverOpen = !dtFnV4State.gridFixedPopoverOpen;
+                    if (!dtFnV4State.gridFixedPopoverOpen) { dtV4GridFixedPopEl.style.display = "none"; return; }
+                    dtFnV4OpenGridFixedPopover();
+                };
+                // Switches WHICH axis is fixed — the newly-fixed axis keeps only its first
+                // already-filled value (if any), discarding the rest (it's no longer a grid axis,
+                // so extra values have nowhere to go); the axis that WAS fixed is simply left as
+                // its own single value (or blank "+ add" slot), now free to grow in the grid.
+                // Only refreshes the popover if it was ALREADY open (the "Fix:" tabs live inside
+                // it, so a tab click always qualifies) — does not force it open on its own, so the
+                // cycle arrows below can call this while the popover is closed without springing
+                // it open as a side effect.
+                const dtFnV4SetGridFixedAxis = (axis) => {
+                    if (dtFnV4State.gridFixedAxis === axis) return;
+                    dtFnV4State.gridFixedAxis = axis;
+                    const key = axis === "entities" ? "gridEntities" : axis === "metrics" ? "gridMetrics" : "gridPeriods";
+                    const filled = dtFnV4State[key].filter(Boolean);
+                    dtFnV4State[key] = filled.length ? [filled[0]] : [""];
+                    // The axis that was fixed is a GRID axis now, so it needs its trailing "+ add"
+                    // slot back. A fixed axis is stored as a bare [value] (no slot — there is
+                    // nothing to add to a single value), and nothing used to restore it on the way
+                    // out: the axis arrived in the grid with no way to add a second value to it,
+                    // for as long as that fixed pick stood. Capped like every other add-slot.
+                    DT_V4_GRID_AXIS_KEYS.filter((a) => a !== axis).forEach((a) => {
+                        const arr = dtFnV4GridArrayFor(a);
+                        const max = dtFnV4AxisMax(dtFnV4State, a);
+                        if (arr[arr.length - 1] !== "" && (!max || arr.filter(Boolean).length < max)) arr.push("");
+                    });
+                    dtFnV4RenderCellGridMode();
+                    if (dtFnV4State.gridFixedPopoverOpen) dtFnV4OpenGridFixedPopover();
+                };
+                // The two cycle arrows that used to flank the table (dtFnV4CycleGridFixedAxis,
+                // stepping through DT_V4_GRID_AXIS_KEYS) are gone — removed by request now that
+                // the axis tabs above the table already do this job, explicitly rather than by
+                // guesswork. dtFnV4SetGridFixedAxis (just above) is what the tabs call directly.
+                const dtFnV4PickGridFixedValue = (val) => {
+                    const key = dtFnV4State.gridFixedAxis === "entities" ? "gridEntities" : dtFnV4State.gridFixedAxis === "metrics" ? "gridMetrics" : "gridPeriods";
+                    dtFnV4State[key] = [val];
+                    dtFnV4State.gridFixedPopoverOpen = false;
+                    dtV4GridFixedPopEl.style.display = "none";
+                    dtFnV4RenderCellGridMode();
+                };
+
+                // ── Which-axis-is-fixed tabs ────────────────────────────────────────────────
+                // Named for what picking that tab actually GIVES you, not just which axis is
+                // pinned — "Period" told you the mechanism, not the result. A non-Company entity
+                // type names itself in the entities tab ("PMS view"), same as everywhere else its
+                // own noun is used.
+                const dtFnV4GridAxisTabLabel = (axis) => {
+                    if (axis === "entities") return `${dtFnActiveEntityType === "Company" ? "Company" : dtFnActiveEntityType} view`;
+                    if (axis === "metrics") return "Metric trend";
+                    return "Screener"; // periods
+                };
+                const dtFnV4RenderAxisTabs = () => {
+                    if (!dtV4GridAxisTabsEl) return;
+                    dtV4GridAxisTabsEl.innerHTML = DT_V4_GRID_AXIS_KEYS.map((a) => {
+                        const sel = a === dtFnV4State.gridFixedAxis;
+                        return `<button type="button" role="tab" aria-selected="${sel}" class="dt-v4-axistab${sel ? " sel" : ""}" data-v4-axistab="${a}">${dtFnEscapeHtml(dtFnV4GridAxisTabLabel(a))}</button>`;
+                    }).join("");
+                };
+
+                // The worked example shown while a tab is hovered — a miniature of the table that
+                // tab produces, which is the thing the old cycle arrows could never say. Sample
+                // values are illustrative only; nothing here reads the grid's real contents, so it
+                // reads the same on an empty builder as on a full one.
+                const dtFnV4AxisPreviewSample = (axis, i) => (
+                    axis === "periods" ? ["FY24", "FY25", "FY26"][i]
+                    : axis === "metrics" ? ["Revenue", "PAT", "EBITDA"][i]
+                    : dtFnActiveEntityType === "Company" ? ["Infosys", "TCS", "Wipro"][i]
+                    : `${dtFnActiveEntityType} ${i + 1}`
+                );
+                const dtFnV4AxisPreviewHtml = (axis) => {
+                    // Same resolution dtFnV4GridRowsColsAxes does, but for the HYPOTHETICAL fixed
+                    // axis rather than the current one — including the swap, so the example
+                    // matches what picking this tab would actually draw.
+                    const [a, b] = DT_V4_GRID_AXIS_KEYS.filter((k) => k !== axis);
+                    const rowsAxis = dtFnV4State.gridAxesSwapped ? b : a;
+                    const colsAxis = dtFnV4State.gridAxesSwapped ? a : b;
+                    const cols = [0, 1].map((i) => dtFnV4AxisPreviewSample(colsAxis, i));
+                    const head = `<tr><th class="corner"></th>${cols.map((c) => `<th>${dtFnEscapeHtml(c)}</th>`).join("")}</tr>`;
+                    const body = [0, 1, 2].map((i) =>
+                        `<tr><td class="rl">${dtFnEscapeHtml(dtFnV4AxisPreviewSample(rowsAxis, i))}</td>`
+                        + cols.map(() => `<td class="v"></td>`).join("") + `</tr>`).join("");
+                    const foot = axis === "periods"
+                        ? "Every cell shares one period — a metric can be given its own below its name."
+                        : axis === "metrics"
+                            ? "Every cell is the same metric."
+                            : `Every cell is about a single ${dtFnV4GridAxisNoun("entities")}.`;
+                    return `<div class="dt-v4-axistab-preview-head">${dtFnEscapeHtml(dtFnV4GridAxisTabLabel(axis))}`
+                        + ` — one ${dtFnEscapeHtml(dtFnV4GridAxisNoun(axis))} pinned</div>`
+                        + `<div class="dt-v4-axistab-preview-sub">${dtFnEscapeHtml(dtFnV4GridAxisLabel(rowsAxis))} down, ${dtFnEscapeHtml(dtFnV4GridAxisLabel(colsAxis).toLowerCase())} across</div>`
+                        + `<table class="dt-v4-axistab-minitable">${head}${body}</table>`
+                        + `<div class="dt-v4-axistab-preview-foot">${dtFnEscapeHtml(foot)}</div>`;
+                };
+                const dtFnV4ShowAxisPreview = (axis) => {
+                    if (!dtV4AxisTabPreviewEl) return;
+                    dtV4AxisTabPreviewEl.innerHTML = dtFnV4AxisPreviewHtml(axis);
+                    dtV4AxisTabPreviewEl.style.display = "block";
+                };
+                const dtFnV4HideAxisPreview = () => {
+                    if (dtV4AxisTabPreviewEl) dtV4AxisTabPreviewEl.style.display = "none";
+                };
+
+                // ── A metric's own period ───────────────────────────────────────────────────
+                // The chip under each metric's name while Period is the fixed axis. Reads as the
+                // metric's period either way; only an OVERRIDE is marked (pinned + coloured),
+                // because the shared case is the norm and marking it would make every column
+                // look like an exception.
+                const dtFnV4MetricPeriodChipHtml = (metricRaw) => {
+                    if (!dtFnV4GridMetricPeriodsActive() || !metricRaw) return "";
+                    const over = dtFnV4GridMetricPeriodOverride(metricRaw);
+                    const eff = dtFnV4GridPeriodForMetric(metricRaw);
+                    const shared = dtFnV4GridGlobalPeriod();
+                    const title = over
+                        ? `This metric uses ${over}; the rest of the table uses ${shared}. Click to change it back or pick another.`
+                        : eff
+                            ? `${eff} — shared with every metric. Click to give this one its own period.`
+                            : "Pick a period. The first one picked applies to every metric.";
+                    return `<span class="dt-v4-mperiod${over ? " over" : ""}${eff ? "" : " empty"}" data-v4-metric-period="${dtFnEscapeHtml(metricRaw)}" title="${dtFnEscapeHtml(title)}">`
+                        + (over ? `<span class="dt-v4-mperiod-pin" aria-hidden="true">&#128204;</span>` : "")
+                        + `<span class="dt-v4-mperiod-text">${dtFnEscapeHtml(eff || "Period")}</span>`
+                        + `<span class="dt-v4-mperiod-chev" aria-hidden="true">&#9662;</span></span>`;
+                };
+
+                let dtFnV4MetricPeriodPopFor = null;       // null | the metric whose chip is open
+                let dtFnV4MetricPeriodCandidates = [];     // cached per open, filtered locally
+                const dtFnV4CloseMetricPeriodPop = () => {
+                    dtFnV4MetricPeriodPopFor = null;
+                    if (dtV4MetricPeriodPopEl) dtV4MetricPeriodPopEl.style.display = "none";
+                };
+                const dtFnV4RenderMetricPeriodPopList = (query) => {
+                    const listEl = document.getElementById("dtV4MetricPeriodList");
+                    if (!listEl || dtFnV4MetricPeriodPopFor == null) return;
+                    const q = String(query || "").trim().toLowerCase();
+                    const matches = q ? dtFnV4MetricPeriodCandidates.filter((c) => String(c).toLowerCase().includes(q)) : dtFnV4MetricPeriodCandidates;
+                    const eff = dtFnV4GridPeriodForMetric(dtFnV4MetricPeriodPopFor);
+                    const shared = dtFnV4GridGlobalPeriod();
+                    // Only offered once this metric has actually broken away — otherwise it would
+                    // read as a second way to pick the period it is already on.
+                    const resetRow = dtFnV4GridMetricPeriodOverride(dtFnV4MetricPeriodPopFor)
+                        ? `<div class="acrow dt-v4-mperiodpop-reset" data-v4-metric-period-pick="${dtFnEscapeHtml(shared)}">Use ${dtFnEscapeHtml(shared)} — same as every other metric</div>`
+                        : "";
+                    listEl.innerHTML = resetRow + (matches.length
+                        ? matches.slice(0, 60).map((c) => `<div class="acrow${c === eff ? " sel" : ""}" data-v4-metric-period-pick="${dtFnEscapeHtml(c)}">${dtFnEscapeHtml(c)}</div>`).join("")
+                        : `<div class="acrow dt-v4-mperiodpop-empty">${q ? `Press Enter to use "${dtFnEscapeHtml(query)}".` : "No periods to suggest — type one."}</div>`);
+                };
+                const dtFnV4OpenMetricPeriodPop = async (metricRaw, anchorEl) => {
+                    if (!dtV4MetricPeriodPopEl) return;
+                    // A second click on the same chip closes it, like every other popover here.
+                    if (dtFnV4MetricPeriodPopFor === metricRaw) { dtFnV4CloseMetricPeriodPop(); return; }
+                    dtFnV4MetricPeriodPopFor = metricRaw;
+                    dtFnV4MetricPeriodCandidates = [];
+                    dtV4MetricPeriodPopEl.innerHTML = `<div class="ach">Period for ${dtFnEscapeHtml(dtFnV4GridCellDisplay("metrics", metricRaw))}</div>`
+                        + `<input type="text" class="dt-v4-mperiodpop-search" id="dtV4MetricPeriodSearch" placeholder="Filter or type a period…" autocomplete="off">`
+                        + `<div id="dtV4MetricPeriodList"><div class="acrow">Loading…</div></div>`;
+                    // Same reason .dt-v4-acpop is position:fixed — the grid scrolls, and an
+                    // absolutely-positioned popover inside it is clipped by that scroll box.
+                    const r = anchorEl.getBoundingClientRect();
+                    dtV4MetricPeriodPopEl.style.top = `${Math.round(r.bottom + 4)}px`;
+                    dtV4MetricPeriodPopEl.style.left = `${Math.round(Math.max(8, Math.min(r.left, window.innerWidth - 248)))}px`;
+                    dtV4MetricPeriodPopEl.style.display = "block";
+                    const searchEl = document.getElementById("dtV4MetricPeriodSearch");
+                    searchEl.addEventListener("input", () => dtFnV4RenderMetricPeriodPopList(searchEl.value));
+                    // Free text matters here for the same reason it does in a period CELL: any
+                    // year/quarter is potentially valid and the suggestion list is only ever a
+                    // convenience (see dtFnV4NormalizeGridPeriod).
+                    searchEl.addEventListener("keydown", (e) => {
+                        if (e.key !== "Enter") return;
+                        e.preventDefault();
+                        dtFnV4PickMetricPeriod(metricRaw, searchEl.value);
+                    });
+                    searchEl.focus();
+                    // Scoped to THIS metric, not the grid's whole metric set — a metric's own
+                    // period list is the only one that can be right for its own column.
+                    const openedState = dtFnV4State;
+                    const list = await dtFnV4GetAxisCandidates("periods", {
+                        entities: new Set(dtFnV4GridFilledFor("entities")),
+                        metrics: new Set([metricRaw]),
+                    });
+                    if (dtFnV4State !== openedState || dtFnV4MetricPeriodPopFor !== metricRaw) return;
+                    dtFnV4MetricPeriodCandidates = list || [];
+                    dtFnV4RenderMetricPeriodPopList(searchEl.value);
+                };
+                const dtFnV4PickMetricPeriod = (metricRaw, typed) => {
+                    const val = dtFnV4NormalizeGridPeriod(typed);
+                    if (!val) return;
+                    const shared = dtFnV4GridGlobalPeriod();
+                    if (!shared) {
+                        // The FIRST period anyone picks belongs to the whole table, not to the
+                        // metric it was picked from — which is what makes "one period everywhere"
+                        // the default and an override a deliberate second step.
+                        dtFnV4State.gridPeriods = [val];
+                    } else if (val === shared) {
+                        delete dtFnV4State.gridMetricPeriods[metricRaw];
+                    } else {
+                        dtFnV4State.gridMetricPeriods[metricRaw] = val;
+                    }
+                    dtFnV4CloseMetricPeriodPop();
+                    dtFnV4RenderCellGridMode();
+                };
+
+                // ══ Filters drive the table (plan section E) ═══════════════════════════════
+                // Applying a filter used to drop the user back on the entities checklist with the
+                // matches ticked. With the checklist gone, Apply writes straight into the grid:
+                // each filtered metric becomes a COLUMN, and the matched companies become ROWS.
+                // Nothing in the resolve/SQL pipeline changes — this is purely what happens to
+                // the result afterwards.
+
+                // How many matched companies go straight into the grid. The grid re-renders every
+                // cell on each keystroke (innerHTML, one <tr> per row), so a 300-match filter
+                // written out in full would make the builder unusable. The rest are a click away
+                // in the matching-companies pop-up, where ticking is cheap.
+                const DT_V4_FILTER_ROWS_INTO_GRID = 5;
+
+                // A filter condition's metric -> the identity the GRID stores for that metric.
+                //
+                // These are NOT the same vocabulary in general. For Company both are the
+                // METRIC_REGISTRY name, so it matches outright. For most "column" entities both
+                // are available_metrics[].column, which also matches outright. But an entity that
+                // sources its metrics from a LIVE list_available_metrics query (Mutual Fund
+                // Scheme) stores LABELS as its grid identity while filter.numeric_metrics are
+                // column names — so a plain assignment would quietly add a column whose formula
+                // can never resolve. Hence a resolver, with "" meaning "no column for this".
+                const dtFnV4FilterMetricToGridRaw = (metricName) => {
+                    const name = String(metricName == null ? "" : metricName).trim();
+                    if (!name) return "";
+                    if (dtFnV4FindMetricItem(name)) return name; // already a grid identity
+                    const items = dtFnV4CurrentMetricItems();
+                    // filter column -> available_metrics label -> the item carrying that label.
+                    const entry = dtFnEntityDefsByName.get(dtFnActiveEntityType);
+                    const declared = ((entry && entry.available_metrics) || []).find((m) => m.column === name);
+                    const label = declared ? (declared.label || declared.column) : null;
+                    if (label) {
+                        const hit = items.find((i) => i.display === label || i.metricLabel === label);
+                        if (hit) return dtFnV4MetricRawValue(hit);
+                    }
+                    // Last resort: match what the user would SEE, case-insensitively.
+                    const ci = items.find((i) => String(i.display).toLowerCase() === name.toLowerCase());
+                    return ci ? dtFnV4MetricRawValue(ci) : "";
+                };
+
+                // The companies a filter currently matches, whatever KIND of filter it is.
+                // An index on its own is a complete filter that narrows the list without any
+                // metric condition (dtFnV4ResolveCompanyFilterCached returns null for it, since
+                // there is no SQL to run) — treating that as "no matches" would make an index-only
+                // filter apply nothing at all.
+                const dtFnV4FilterMatchedNames = async () => {
+                    if (dtFnV4MetricFiltersActive()) {
+                        const r = await dtFnV4ResolveCompanyFilterCached();
+                        if (!r || !r.ok) return { ok: false, reason: (r && r.reason) || "Couldn't resolve that filter." };
+                        // resolvedPeriod carries through now too — a Latest condition's own period
+                        // (dtFnV4ApplyFilterConditionPeriods) reads straight off this; without it,
+                        // every Latest condition silently resolved to "" instead.
+                        return { ok: true, names: r.names || [], matchCount: r.matchCount, universeCount: r.universeCount, cappedAt: r.cappedAt, resolvedPeriod: r.resolvedPeriod };
+                    }
+                    if (dtFnV4CompanyIndexFilter) {
+                        try {
+                            const names = await dtFnV4LoadIndexCompanyNames(dtFnV4CompanyIndexFilter.val);
+                            return { ok: true, names, matchCount: names.length, universeCount: null, cappedAt: null };
+                        } catch (e) {
+                            return { ok: false, reason: e.message || "Couldn't load that index." };
+                        }
+                    }
+                    return { ok: true, names: [], matchCount: 0, universeCount: null, cappedAt: null };
+                };
+
+                // Writes `names` into the entities axis, keeping the trailing add-slot. The ONE
+                // place rows arrive from a filter, used by Apply and by the pop-up's Done alike,
+                // so the two can't disagree about the shape they leave behind.
+                const dtFnV4SetGridEntitiesFromFilter = (names) => {
+                    const max = dtFnV4AxisMax(dtFnV4State, "entities");
+                    const capped = max ? names.slice(0, max) : names.slice();
+                    dtFnV4State.gridEntities = capped.concat([""]);
+                };
+
+                // The full matched/ticked company list, for whenever the on-screen preview is
+                // still exactly the untouched capped sample dtFnV4SetGridEntitiesFromFilter wrote
+                // during Apply (gridEntitiesFilterCapped) — null otherwise, meaning "use
+                // gridEntities as it stands, there is nothing bigger behind it (or the user has
+                // already taken over curating it by hand)". Same axis cap
+                // dtFnV4SetGridEntitiesFromFilter itself respects, no trailing add-slot — callers
+                // decide that shape themselves (Insert never needs one; the end-cell count just
+                // needs a length).
+                const dtFnV4GridFullFilteredEntities = () => {
+                    if (!dtFnV4State.gridEntitiesFilterCapped || !dtFnV4MatchPopNames.length) return null;
+                    // Entities isn't even a rows/cols axis while IT is the one that's fixed (one
+                    // pinned company, not a list) — substituting the full match set in for
+                    // gridEntities here would be read back as THAT company (gridEntities[0]),
+                    // silently pinning a different one than the tab actually shows.
+                    if (dtFnV4State.gridFixedAxis === "entities") return null;
+                    const full = dtFnV4MatchPopNames.filter((n) => dtFnV4MatchPopPicked.has(n));
+                    const max = dtFnV4AxisMax(dtFnV4State, "entities");
+                    return max ? full.slice(0, max) : full;
+                };
+
+                // What a filter apply leaves behind. A successful match now shows inline, in the
+                // table next to the corner (see dtFnV4LastFilterSummary and the cell it feeds in
+                // dtFnV4RenderCellGridMode) rather than in the status line below the table — but
+                // failures (a bad filter, or nothing matched) have no row to attach to, so they
+                // still use dtV4GridStatusEl, same element the insert-result messages share.
+                const dtFnV4RenderFilterGridStatus = (res, skipped) => {
+                    if (!res.ok) {
+                        dtV4GridStatusEl.className = "fb-status err";
+                        dtV4GridStatusEl.textContent = res.reason;
+                        dtV4GridStatusEl.style.display = "block";
+                        dtFnV4LastFilterSummary = null;
+                        return;
+                    }
+                    const total = res.universeCount != null ? res.universeCount : res.matchCount;
+                    const shown = dtFnV4GridFilledFor("entities").length;
+                    if (!res.names.length) {
+                        dtV4GridStatusEl.className = "fb-status err";
+                        dtV4GridStatusEl.textContent = "No companies matched that filter.";
+                        dtV4GridStatusEl.style.display = "block";
+                        dtFnV4LastFilterSummary = null;
+                        return;
+                    }
+                    const skipNote = skipped.length
+                        ? ` (no column for ${skipped.map((m) => `"${m}"`).join(", ")})`
+                        : "";
+                    // Empty for an index-only filter (no metric conditions to describe) —
+                    // dtFnV4DescribeFilterConditions already returns "" there, so the clause is
+                    // simply left off rather than reading "matching ".
+                    const conditionsText = dtFnV4DescribeFilterConditions();
+                    const matchingNote = conditionsText ? ` — matching ${conditionsText}` : "";
+                    dtV4GridStatusEl.style.display = "none";
+                    dtFnV4LastFilterSummary = { shown, matchCount: res.matchCount, total, skipNote, matchingNote };
+                };
+
+                // Plain-text rendering of dtFnV4LastFilterSummary, shared by the inline table cell
+                // and the status-line fallback for when entities isn't a grid axis to attach to.
+                const dtFnV4FilterSummaryText = (s) =>
+                    `${s.shown} of ${s.matchCount}${s.total !== s.matchCount ? ` (of ${s.total})` : ""} matches${s.skipNote}${s.matchingNote}`;
+
+                // What a condition's OWN period choice means for the grid column it becomes —
+                // Specific already carries its own typed period(s) (the LAST chip, for an
+                // averaged multi-period condition: the filter screened on all of them, but a grid
+                // cell is one formula against one period, so there's no single period that would
+                // represent an average — the most recent typed one is the least surprising single
+                // answer). Latest has no period of its own; it takes whatever dtFnV4ResolveFilter
+                // actually found for the whole join path (every Latest condition in one apply
+                // shares that SAME resolved year — see its own comment — so this is one value, not
+                // a per-condition guess). Normalised through the same path a typed period cell
+                // gets, so a Company quarter/FY spelling comes out exactly as GIA.GET expects.
+                const dtFnV4FilterConditionPeriodValue = (cond, resolvedPeriod) => {
+                    const periods = (cond.periods || []).filter(Boolean);
+                    if (periods.length) return dtFnV4NormalizeGridPeriod(periods[periods.length - 1]);
+                    return resolvedPeriod != null ? dtFnV4NormalizeGridPeriod(String(resolvedPeriod)) : "";
+                };
+                // Applying a metric filter used to leave the table's period exactly where it was
+                // — Apply added the column, and picking a period for it was a second, separate
+                // step in the dropdown. Now the condition's OWN period choice (Latest/Specific)
+                // drives it directly: the FIRST metric this apply adds becomes the table's one
+                // shared period (exactly as if it had been picked by hand), UNLESS one is already
+                // set — a filter shouldn't silently drag an existing table onto a new period just
+                // because one more metric joined it. Every metric after that (by request: multiple
+                // AND/OR conditions almost never share a period on purpose) becomes an override on
+                // its OWN column instead, never the shared one.
+                const dtFnV4ApplyFilterConditionPeriods = (added, resolvedPeriod) => {
+                    added.forEach(({ raw, cond }) => {
+                        const period = dtFnV4FilterConditionPeriodValue(cond, resolvedPeriod);
+                        if (!period) return;
+                        if (!dtFnV4GridGlobalPeriod()) dtFnV4State.gridPeriods = [period];
+                        else if (period !== dtFnV4GridGlobalPeriod()) dtFnV4State.gridMetricPeriods[raw] = period;
+                    });
+                };
+
+                const dtFnV4ApplyFiltersToGrid = async () => {
+                    dtFnCloseMetricModal();
+                    // ── Columns: every filtered metric becomes one, in the order conditioned,
+                    // skipping any already in the grid so re-applying doesn't duplicate. Each
+                    // metric NEWLY added here is remembered alongside its own condition, so its
+                    // period can be set below — reapplying an unchanged filter must not re-touch a
+                    // metric (and the period it may since have been given) that was already there.
+                    const skipped = [];
+                    const added = [];
+                    const arr = dtFnV4State.gridMetrics;
+                    const maxMetrics = dtFnV4AxisMax(dtFnV4State, "metrics");
+                    dtFnV4CompanyMetricFilters.conditions.filter(dtFnV4FilterConditionComplete).forEach((c) => {
+                        const raw = dtFnV4FilterMetricToGridRaw(c.metric);
+                        if (!raw) { skipped.push(c.metric); return; }
+                        if (arr.includes(raw)) return;
+                        if (maxMetrics && arr.filter(Boolean).length >= maxMetrics) { skipped.push(c.metric); return; }
+                        // Insert BEFORE the trailing add-slot so it stays last.
+                        const at = arr[arr.length - 1] === "" ? arr.length - 1 : arr.length;
+                        arr.splice(at, 0, raw);
+                        added.push({ raw, cond: c });
+                    });
+                    if (arr[arr.length - 1] !== "" && (!maxMetrics || arr.filter(Boolean).length < maxMetrics)) arr.push("");
+
+                    const res = await dtFnV4FilterMatchedNames();
+                    // ── Rows. Three reasons not to touch them:
+                    //   - the resolve failed, so there is no result to apply;
+                    //   - a coupled entity (Sector) has no entities axis at all — its filtered
+                    //     metrics still become columns;
+                    //   - NOTHING matched. Writing an empty result would clear whatever rows the
+                    //     user had typed themselves, destroying work to report a null result.
+                    //     dtFnV4RenderFilterGridStatus says so instead.
+                    if (res.ok && res.names.length && !dtFnV4GridEntitiesCoupled()) {
+                        dtFnV4MatchPopNames = res.names;
+                        // The MATCH is every name the filter resolved — all of them start ticked,
+                        // since the filter itself selected all of them, not just the first 10.
+                        // The grid's own 10-row cap is a rendering limit on the LIVE table (it
+                        // re-renders the whole thing on every keystroke), not a limit on what the
+                        // filter actually matched — so it must not shrink the tick set that
+                        // "View all" opens to. Writing the grid's own rows from `res.names`
+                        // directly (not from this Set) keeps the two independent.
+                        dtFnV4MatchPopPicked = new Set(res.names);
+                        dtFnV4SetGridEntitiesFromFilter(res.names.slice(0, DT_V4_FILTER_ROWS_INTO_GRID));
+                        // The rows just written are the capped SAMPLE, not the whole match —
+                        // Insert substitutes the full ticked set back in for itself (see
+                        // dtFnV4GridFullFilteredEntities), so "Insert table" doesn't silently
+                        // write only the 5 shown here.
+                        dtFnV4State.gridEntitiesFilterCapped = true;
+                        // Entities x metrics as the two grid axes, with the period fixed — the
+                        // shape a screener result reads as.
+                        dtFnV4State.gridFixedAxis = "periods";
+                        dtFnV4State.gridAxesSwapped = false;
+                    }
+                    // Only once Period is actually the fixed axis (the ordinary outcome just
+                    // above) — a coupled entity, or a resolve that never got that far, has no
+                    // shared-period concept for a per-condition period to drive at all.
+                    if (res.ok && added.length && dtFnV4GridMetricPeriodsActive()) {
+                        dtFnV4ApplyFilterConditionPeriods(added, res.resolvedPeriod);
+                    }
+                    // Status/summary first — dtFnV4RenderCellGridMode reads
+                    // dtFnV4LastFilterSummary synchronously, so it must already be set by the
+                    // time the table paints, or the inline cell would be one render behind.
+                    dtFnV4RenderFilterGridStatus(res, skipped);
+                    dtFnV4RenderCellGridMode();
+                };
+
+                // ── The matching-companies pop-up ───────────────────────────────────────────
+                // Ticks here ARE the grid's rows. Opened from "View all" in the status line
+                // above; its own Set is the source of truth while it's open, written back into
+                // gridEntities on Done.
+                let dtFnV4MatchPopNames = [];
+                let dtFnV4MatchPopPicked = new Set();
+                // What the LAST successful filter apply found, for the inline "Filter companies"
+                // cell dtFnV4RenderCellGridMode paints next to the corner — replaces the old
+                // below-the-table status line for this one case; errors still use that line (see
+                // dtFnV4RenderFilterGridStatus). Cleared wherever dtFnV4MatchPopNames is, so the
+                // two can't point at different filters.
+                let dtFnV4LastFilterSummary = null;
+
+                // Set while the shared index-PICKER modal was opened FROM inside this pop-up
+                // (see dtV4MatchPopIndexRowEl's own click handler below) rather than from the
+                // companies dropdown's standalone index-filter panel — read by the
+                // [data-v4-pick-index] handler to decide where picking an index sends the user
+                // back to.
+                let dtFnV4IndexPickerFromMatchPop = false;
+
+                // Company-only — same gate dtFnV4GridFilterRowHtml uses for the index entry point
+                // (index membership has no registry equivalent). Once companies are matched, this
+                // pop-up is the ONLY place left to change the index — the standalone panel is
+                // reached from the companies dropdown only while nothing has been matched yet
+                // (see dtFnV4OpenIndexFilterOrMatchPop).
+                const dtFnV4RenderMatchPopIndexRow = () => {
+                    if (!dtV4MatchPopIndexRowEl) return;
+                    dtV4MatchPopIndexRowEl.innerHTML = dtFnActiveEntityType !== "Company" ? "" : (
+                        dtFnV4CompanyIndexFilter
+                            ? `<span class="dt-v4-index-chip applied" data-v4-matchpop-open-index="1">${dtFnEscapeHtml(dtFnV4CompanyIndexFilter.name)}</span>`
+                                + `<span class="dt-v4-index-clear" data-v4-matchpop-clear-index="1" aria-label="Clear index filter">✕</span>`
+                            : `<span class="dt-v4-index-chip dt-v4-index-chip-dashed" data-v4-matchpop-open-index="1">+ Choose an index</span>`
+                    );
+                };
+
+                const dtFnV4RenderMatchPop = () => {
+                    if (!dtV4MatchPopListEl) return;
+                    dtFnV4RenderMatchPopIndexRow();
+                    const q = (dtV4MatchPopSearchEl.value || "").trim().toLowerCase();
+                    const matches = q ? dtFnV4MatchPopNames.filter((n) => n.toLowerCase().includes(q)) : dtFnV4MatchPopNames;
+                    const picked = dtFnV4MatchPopPicked.size;
+                    const total = dtFnV4MatchPopNames.length;
+                    // Select all / Clear all act on the MATCHED list, not on a re-resolved
+                    // candidate set — the long-standing bug in the checklist's own Select all,
+                    // where a filtered list selected the index's members (or nothing) instead of
+                    // what was actually on screen.
+                    dtV4MatchPopToolsEl.innerHTML = `<span>${picked} of ${total} selected</span>`
+                        + `<span class="dt-v4-checklist-selectall" data-v4-matchpop-selectall="1">${picked === total && total ? "Clear all" : "Select all"}</span>`;
+                    dtV4MatchPopListEl.innerHTML = matches.length
+                        ? [...matches]
+                            .sort((a, b) => Number(dtFnV4MatchPopPicked.has(b)) - Number(dtFnV4MatchPopPicked.has(a)))
+                            .map((n) => dtFnV4ChecklistRowHtml("matchpop", n, dtFnV4MatchPopPicked.has(n), n, null))
+                            .join("")
+                        : `<li class="fn-suggest-empty">${dtFnEscapeHtml(q ? `No match for "${q}".` : "Nothing matched that filter.")}</li>`;
+                    dtV4MatchPopDoneBtnEl.disabled = !picked;
+                };
+
+                const dtFnV4OpenMatchPop = () => {
+                    if (!dtV4MatchPopBackdropEl || !dtFnV4MatchPopNames.length) return;
+                    dtV4MatchPopTitleEl.textContent = `Matching ${dtFnV4GridAxisLabel("entities").toLowerCase()}`;
+                    dtV4MatchPopSearchEl.value = "";
+                    dtV4MatchPopBackdropEl.style.display = "flex";
+                    dtFnV4RenderMatchPop();
+                    dtV4MatchPopSearchEl.focus();
+                };
+                // The companies dropdown's own pinned filter row (dtFnV4GridFilterRowHtml): once
+                // a filter has already matched something, the index control moved into the
+                // matching pop-up above — reopening that is more useful than a second, now-stale
+                // index-only panel. Nothing matched yet (the ordinary "set up a filter" case)
+                // still gets the standalone panel, same as before.
+                const dtFnV4OpenIndexFilterOrMatchPop = () =>
+                    dtFnV4MatchPopNames.length ? dtFnV4OpenMatchPop() : dtFnV4OpenModal("indexFilter", "entities");
+                const dtFnV4CloseMatchPop = () => {
+                    if (dtV4MatchPopBackdropEl) dtV4MatchPopBackdropEl.style.display = "none";
+                };
+
+                // Counts whichever axis actually governs rows/columns — entities reads the FULL
+                // filtered count when that's what Insert will actually write (see
+                // dtFnV4GridFullFilteredEntities), so this range never promises fewer rows than
+                // Insert is about to produce.
+                const dtFnV4GridAxisCountForInsert = (axis) =>
+                    (axis === "entities" ? dtFnV4GridFullFilteredEntities() : null) || dtFnV4GridFilledFor(axis);
+                const dtFnV4RenderGridEndCell = () => {
+                    const typed = dtV4GridStartCellInputEl.value.trim();
+                    const parsed = (typed && dtFnV4ParseCellAddress(typed)) || { row: 2, col: 2 };
+                    const { rowsAxis, colsAxis } = dtFnV4GridRowsColsAxes();
+                    const rowCount = Math.max(1, dtFnV4GridAxisCountForInsert(rowsAxis).length);
+                    const colCount = Math.max(1, dtFnV4GridAxisCountForInsert(colsAxis).length);
+                    dtV4GridEndCellDisplayEl.textContent = blockAddress(parsed.row, parsed.col, rowCount + 1, colCount).split(":")[1];
+                };
+
+                // Renders the sandbox's whole body: the editable grid table (column-header row +
+                // row-label column, whichever two axes dtFnV4GridRowsColsAxes currently picks),
+                // the fixed-axis pill text, and the Insert button's enabled state. The preview
+                // cells are the SAME buildLiveFormulaGrid output Insert will actually write (a
+                // {row:1,col:1} probe anchor, identical convention the checklist flow's own
+                // preview/Insert-size-probe already use) — never a second, separately-maintained
+                // formula-text builder.
+                const dtFnV4RenderCellGridMode = () => {
+                    const state = dtFnV4State;
+                    // Before the spec is built, so a period left behind by a metric that is no
+                    // longer in the grid can never reach a formula or a chip.
+                    dtFnV4PruneGridMetricPeriods();
+                    const { rowsAxis, colsAxis } = dtFnV4GridRowsColsAxes();
+                    const rowsArr = dtFnV4GridArrayFor(rowsAxis);
+                    const colsArr = dtFnV4GridArrayFor(colsAxis);
+                    const spec = dtFnV4GridSpec();
+                    const grid = spec ? buildLiveFormulaGrid(dtFnV4GridOptsFor(spec), { row: 1, col: 1 }) : null;
+                    // A coupled entity (Sector) has nothing to swap and no entities axis in the
+                    // grid at all, so it never carries the filter indicator below either.
+                    const coupled = dtFnV4GridEntitiesCoupled();
+
+                    // Labeled now (axis name, not just a bare "+") — a dashed circle alone read as
+                    // "add something" with no indication of WHAT, forcing a hover just to learn
+                    // whether a given slot adds a company or a metric; the label makes that visible
+                    // up front, same name the swap-axes control itself uses.
+                    const addCircleHtml = (axis) => `<span class="dt-v4-addslot"><span class="dt-v4-addcircle" aria-hidden="true">+</span><span class="dt-v4-addlabel">${dtFnEscapeHtml(dtFnV4GridAxisLabel(axis))}</span></span>`;
+                    const headerCells = colsArr.map((m, ci) => {
+                        const editing = state.gridEditing && state.gridEditing.axis === colsAxis && state.gridEditing.index === ci;
+                        const isAddSlot = ci === colsArr.length - 1 && m === "";
+                        if (editing) return `<th class="metric editing" id="dtV4GridEditingCell">${dtFnV4GridEditInputHtml()}</th>`;
+                        if (isAddSlot) return `<th class="metric add" data-grid-start="${colsAxis}:${ci}" title="Add ${dtFnEscapeHtml(dtFnV4GridAxisNoun(colsAxis))}">${addCircleHtml(colsAxis)}</th>`;
+                        // The add-slot / data-cell tests above and below stay on the RAW value
+                        // (`m === ""`); only the text rendered is the label.
+                        const mLabel = dtFnV4GridCellDisplay(colsAxis, m);
+                        // The metric's own period sits UNDER its name (metrics as columns) — see
+                        // dtFnV4MetricPeriodChipHtml, which renders nothing for any other axis or
+                        // while Period is not the fixed one.
+                        const chip = colsAxis === "metrics" ? dtFnV4MetricPeriodChipHtml(m) : "";
+                        return `<th class="metric${chip ? " has-mperiod" : ""}" data-grid-start="${colsAxis}:${ci}" title="${dtFnEscapeHtml(mLabel)}">`
+                            + `<span class="dt-v4-cellname">${dtFnEscapeHtml(mLabel.length > 14 ? mLabel.slice(0, 12) + "…" : mLabel)}</span>${chip}</th>`;
+                    }).join("");
+
+                    const rows = rowsArr.map((e, ri) => {
+                        const editingRow = state.gridEditing && state.gridEditing.axis === rowsAxis && state.gridEditing.index === ri;
+                        const isAddSlot = ri === rowsArr.length - 1 && e === "";
+                        let labelCell;
+                        if (editingRow) labelCell = `<td class="entity editing" id="dtV4GridEditingCell">${dtFnV4GridEditInputHtml()}</td>`;
+                        else if (isAddSlot) labelCell = `<td class="add" data-grid-start="${rowsAxis}:${ri}" title="Add ${dtFnEscapeHtml(dtFnV4GridAxisNoun(rowsAxis))}">${addCircleHtml(rowsAxis)}</td>`;
+                        else {
+                            const eLabel = dtFnV4GridCellDisplay(rowsAxis, e);
+                            // Same chip as the column headers get, for the swapped layout where
+                            // metrics are the ROWS instead.
+                            const chip = rowsAxis === "metrics" ? dtFnV4MetricPeriodChipHtml(e) : "";
+                            labelCell = `<td class="entity${chip ? " has-mperiod" : ""}" data-grid-start="${rowsAxis}:${ri}" title="${dtFnEscapeHtml(eLabel)}">`
+                                + `<span class="dt-v4-cellname">${dtFnEscapeHtml(eLabel.length > 18 ? eLabel.slice(0, 16) + "…" : eLabel)}</span>${chip}</td>`;
+                        }
+
+                        const filledRowIdx = rowsArr.slice(0, ri).filter(Boolean).length;
+                        const dataCells = colsArr.map((m, ci) => {
+                            const colAddSlot = ci === colsArr.length - 1 && m === "";
+                            if (!grid || e === "" || m === "") return `<td class="${isAddSlot || colAddSlot ? "add" : "empty"}"></td>`;
+                            const filledColIdx = colsArr.slice(0, ci).filter(Boolean).length;
+                            const text = (grid.rows[filledRowIdx] && grid.rows[filledRowIdx][filledColIdx + 1]) || "";
+                            return `<td class="formula" title="${dtFnEscapeHtml(text)}">${dtFnEscapeHtml(text)}</td>`;
+                        }).join("");
+                        return `<tr>${labelCell}${dataCells}</tr>`;
+                    }).join("");
+
+                    // The corner cell is the ONLY swap rows/columns control now (see the "corner"
+                    // click delegation further down) — labeled, not just the bare icon, for the
+                    // same reason the add-slots are: a lone "⇄" didn't say what it did. A coupled
+                    // entity has nothing to swap (rowMetric is always the rows axis), so it gets
+                    // the plain axis name in the corner instead of a control that would do
+                    // nothing.
+                    const cornerHtml = coupled
+                        ? `<span class="dt-v4-cornerslot"><span class="dt-v4-cornerlabel">${dtFnEscapeHtml(dtFnV4GridAxisLabel("metrics"))}</span></span>`
+                        : `<span class="dt-v4-cornerslot"><span class="dt-v4-cornericon" aria-hidden="true">&#8644;</span><span class="dt-v4-cornerlabel">Swap</span></span>`;
+                    // The last filter apply's match gets its OWN dedicated cell, next to the
+                    // corner on whichever side companies sit — "below Swap" when entities is the
+                    // rows axis (a whole extra row, before any real company row), "to the right of
+                    // Swap" when it's the columns axis (a whole extra column, before any real
+                    // company column). Entirely separate from rowsArr/colsArr — a plain prepend to
+                    // the assembled HTML — so it never shifts the filled-index math the data cells
+                    // above rely on.
+                    // The whole cell is ONE click target (dtFnV4OpenMatchPop — see the "corner"
+                    // click delegation further down, which checks .filtercell before falling
+                    // through to data-grid-start) rather than two separate hotspots inside it.
+                    const hasFilterCell = !coupled && !!dtFnV4LastFilterSummary;
+                    const filterBtnHtml = hasFilterCell
+                        ? `<span class="dt-v4-cellfilter-btn">${DT_V4_FILTER_ICON}Filter companies</span>` : "";
+                    const filterCountHtml = hasFilterCell
+                        ? `<span class="dt-v4-cellfilter-count">${dtFnEscapeHtml(dtFnV4FilterSummaryText(dtFnV4LastFilterSummary))}</span>` : "";
+                    // As a ROW (companies down the side) the match reads across the table, in the
+                    // space the data cells of that row would occupy — there is nothing else to
+                    // put there, and stacking it under the button instead made one narrow cell
+                    // carry a sentence. As a COLUMN there is no row to spread into, so the two
+                    // stack in the one header cell.
+                    const filterColHtml = (hasFilterCell && colsAxis === "entities")
+                        ? `<th class="metric filtercell"><span class="dt-v4-cellfilter">${filterBtnHtml}${filterCountHtml}</span></th>` : "";
+                    const filterRowHtml = (hasFilterCell && rowsAxis === "entities")
+                        ? `<tr><td class="entity filtercell">${filterBtnHtml}</td>`
+                            + `<td class="filtercell filtersummary" colspan="${colsArr.length}">${filterCountHtml}</td></tr>`
+                        : "";
+                    dtV4SimTableEl.innerHTML = `<tr><th class="corner" title="${coupled ? "" : "Swap rows/columns"}">${cornerHtml}</th>${filterColHtml}${headerCells}</tr>${filterRowHtml}${rows}`;
+                    // No third axis to fix when the entities axis is coupled into the metric — the
+                    // axis-tabs row would be a control over nothing, so it hides wholesale (never
+                    // the table itself). The Range/pill row below it stays up regardless: Range is
+                    // needed either way, and its own pill side already hides itself (pillWanted).
+                    if (dtV4GridAxisTabsRowEl) dtV4GridAxisTabsRowEl.style.display = coupled ? "none" : "flex";
+                    dtFnV4RenderAxisTabs();
+                    // With Period fixed, its value is picked from the chip under each metric
+                    // instead (one shared period, overridable per metric) — so this pill would be
+                    // a second control for the same thing. Every other fixed axis still needs it:
+                    // a single company or a single metric has nowhere else to be chosen.
+                    const pillWanted = !coupled && state.gridFixedAxis !== "periods";
+                    if (dtV4GridFixedPillWrapEl) dtV4GridFixedPillWrapEl.style.display = pillWanted ? "" : "none";
+                    if (!pillWanted && state.gridFixedPopoverOpen) {
+                        state.gridFixedPopoverOpen = false;
+                        dtV4GridFixedPopEl.style.display = "none";
+                    }
+                    dtV4GridFixedPillTextEl.textContent = dtFnV4GridCellDisplay(state.gridFixedAxis, dtFnV4GridFilledFor(state.gridFixedAxis)[0]) || dtFnV4GridAxisLabel(state.gridFixedAxis);
+                    dtFnV4RenderGridEndCell();
+                    dtV4GridInsertBtnEl.disabled = !spec;
+                    dtFnV4RenderGridFixedLockHint();
+                };
+
+                // Period's own candidate list is scoped by whichever metric(s) are in the grid
+                // (dtFnV4GetAxisCandidates's "periods" branch) — with none typed in yet there is
+                // nothing real for the popover to offer, which reads as a silently broken dropdown
+                // rather than an empty one waiting on input. Shown only when Period IS the fixed
+                // axis (every other axis's own candidates don't depend on metrics this way).
+                const dtFnV4RenderGridFixedLockHint = () => {
+                    // Never locked for a coupled entity: its period axis is a real grid
+                    // axis, not the fixed pill, and the pill row is hidden anyway.
+                    const locked = !dtFnV4GridEntitiesCoupled()
+                        && dtFnV4State.gridFixedAxis === "periods" && !dtFnV4GridFilledFor("metrics").length;
+                    dtV4GridFixLockHintEl.style.display = locked ? "flex" : "none";
+                    dtV4GridFixedPillEl.classList.toggle("locked", locked);
+                };
+
+                dtV4SimTableEl.addEventListener("click", (e) => {
+                    // A coupled entity has no swap: rowMetric can only be the rows axis.
+                    if (e.target.closest(".corner")) { if (!dtFnV4GridEntitiesCoupled()) dtFnV4SwapGridAxes(); return; }
+                    // The dedicated "Filter companies [N of M]" cell (see filterColHtml/
+                    // filterRowHtml in dtFnV4RenderCellGridMode) — checked before the
+                    // data-grid-start fallback below since it has no data-grid-start of its own
+                    // anyway, but kept explicit for the same reason the corner check above is.
+                    // The WHOLE cell opens the matching-companies pop-up, which now carries the
+                    // index filter too (dtFnV4RenderMatchPop) — not a separate hotspot per piece.
+                    if (e.target.closest(".filtercell")) { dtFnV4OpenMatchPop(); return; }
+                    // A metric's own period chip lives INSIDE that metric's cell, which carries
+                    // data-grid-start — so this has to win, or clicking the chip would start
+                    // renaming the metric instead of opening its period list.
+                    const mPeriodEl = e.target.closest("[data-v4-metric-period]");
+                    if (mPeriodEl) {
+                        dtFnV4OpenMetricPeriodPop(mPeriodEl.getAttribute("data-v4-metric-period"), mPeriodEl);
+                        return;
+                    }
+                    const cell = e.target.closest("[data-grid-start]");
+                    if (!cell) return;
+                    const [axis, idxStr] = cell.getAttribute("data-grid-start").split(":");
+                    dtFnV4StartGridEdit(axis, parseInt(idxStr, 10));
+                });
+                dtV4GridAcPopEl.addEventListener("mousedown", (e) => {
+                    // The pinned "Filter…" row. preventDefault for the same reason the pick rows
+                    // below do it: the cell <input> must not blur, or dtFnV4CommitGridEdit would
+                    // fire on whatever half-typed text is in it before the panel even opens.
+                    if (e.target.closest("[data-v4-open-filters]")) {
+                        e.preventDefault();
+                        // Which panel opens depends on which axis's own dropdown this row was
+                        // pinned to: entities -> the index-only view, metrics -> the metric-
+                        // conditions view (see dtFnV4GridFilterRowHtml, which renders ONE or the
+                        // OTHER row depending on this same axis — never both).
+                        const filterAxis = dtFnV4State.gridEditing.axis;
+                        dtFnV4CancelGridEdit();
+                        if (filterAxis === "entities") dtFnV4OpenIndexFilterOrMatchPop();
+                        else dtFnV4OpenModal("filterMetric", filterAxis);
+                        return;
+                    }
+                    const row = e.target.closest("[data-grid-pick]");
+                    if (!row) return;
+                    e.preventDefault(); // keeps focus on the <input> so blur never fires at all
+                    dtFnV4CommitGridEdit(row.getAttribute("data-grid-pick"), true);
+                });
+                dtV4GridFixedPillEl.addEventListener("click", () => dtFnV4ToggleGridFixedPopover());
+                if (dtV4GridAxisTabsEl) {
+                    dtV4GridAxisTabsEl.addEventListener("click", (e) => {
+                        const tab = e.target.closest("[data-v4-axistab]");
+                        if (!tab) return;
+                        dtFnV4HideAxisPreview();
+                        dtFnV4SetGridFixedAxis(tab.getAttribute("data-v4-axistab"));
+                    });
+                    // Delegated rather than bound per tab: dtFnV4RenderAxisTabs replaces this
+                    // strip's innerHTML on every render, so per-element listeners would be lost
+                    // (and re-bound) constantly. mouseover/mouseout bubble, mouseenter/leave
+                    // don't — which is why these two are the pair used here.
+                    dtV4GridAxisTabsEl.addEventListener("mouseover", (e) => {
+                        const tab = e.target.closest("[data-v4-axistab]");
+                        if (tab) dtFnV4ShowAxisPreview(tab.getAttribute("data-v4-axistab"));
+                    });
+                    dtV4GridAxisTabsEl.addEventListener("mouseout", (e) => {
+                        // Only when the pointer has actually left the strip — moving BETWEEN two
+                        // tabs fires mouseout on the first one too, and hiding there would make
+                        // the preview flicker on its way across.
+                        if (!e.relatedTarget || !dtV4GridAxisTabsEl.contains(e.relatedTarget)) dtFnV4HideAxisPreview();
+                    });
+                }
+                if (dtV4MetricPeriodPopEl) {
+                    dtV4MetricPeriodPopEl.addEventListener("click", (e) => {
+                        const row = e.target.closest("[data-v4-metric-period-pick]");
+                        if (!row || dtFnV4MetricPeriodPopFor == null) return;
+                        dtFnV4PickMetricPeriod(dtFnV4MetricPeriodPopFor, row.getAttribute("data-v4-metric-period-pick"));
+                    });
+                    document.addEventListener("click", (e) => {
+                        if (dtFnV4MetricPeriodPopFor == null) return;
+                        if (dtV4MetricPeriodPopEl.contains(e.target) || e.target.closest("[data-v4-metric-period]")) return;
+                        dtFnV4CloseMetricPeriodPop();
+                    });
+                }
+                dtV4GridFixedPopEl.addEventListener("click", (e) => {
+                    if (e.target.closest("[data-v4-open-filters]")) {
+                        const filterAxis = dtFnV4State.gridFixedAxis;
+                        dtFnV4State.gridFixedPopoverOpen = false;
+                        dtV4GridFixedPopEl.style.display = "none";
+                        if (filterAxis === "entities") dtFnV4OpenIndexFilterOrMatchPop();
+                        else dtFnV4OpenModal("filterMetric", filterAxis);
+                        return;
+                    }
+                    const row = e.target.closest("[data-grid-pick-fixed]");
+                    if (row) dtFnV4PickGridFixedValue(row.getAttribute("data-grid-pick-fixed"));
+                });
+                document.addEventListener("click", (e) => {
+                    if (dtV4GridFixedPopEl.style.display === "none") return;
+                    if (dtV4GridFixedPillEl.contains(e.target) || dtV4GridFixedPopEl.contains(e.target)) return;
+                    dtFnV4State.gridFixedPopoverOpen = false;
+                    dtV4GridFixedPopEl.style.display = "none";
+                });
+                // The grid's own corner cell (see dtV4SimTableEl's click delegation above) is the
+                // ONLY entry point for this now — a separate "Swap rows/columns" chip used to sit
+                // below the table too, calling this same function; removed by request since it
+                // duplicated the corner cell's own control rather than doing anything distinct.
+                const dtFnV4SwapGridAxes = () => {
+                    dtFnV4State.gridAxesSwapped = !dtFnV4State.gridAxesSwapped;
+                    dtFnV4RenderCellGridMode();
+                };
+                dtV4GridStartCellInputEl.addEventListener("input", () => {
+                    dtFnV4State.gridStartCell = dtV4GridStartCellInputEl.value;
+                    dtFnV4RenderGridEndCell();
+                });
+                dtV4GridInsertBtnEl.addEventListener("click", async () => {
+                    // Reported live: Apply said "5 of 156" and Insert wrote only the 5 shown — the
+                    // preview's own row cap (DT_V4_FILTER_ROWS_INTO_GRID) is a rendering limit on
+                    // the LIVE table, never a cap on what actually gets written. Swap the full
+                    // matched/ticked set in for JUST the spec/opts build below, then restore —
+                    // the on-screen preview itself must stay exactly as it was, untouched.
+                    const fullEntities = dtFnV4GridFullFilteredEntities();
+                    const restoreEntities = dtFnV4State.gridEntities;
+                    if (fullEntities) dtFnV4State.gridEntities = fullEntities.concat([""]);
+                    const spec = dtFnV4GridSpec();
+                    const opts = spec ? dtFnV4GridOptsFor(spec) : null;
+                    if (fullEntities) dtFnV4State.gridEntities = restoreEntities;
+
+                    dtV4GridStatusEl.style.display = "none";
+                    if (!spec) {
+                        dtV4GridStatusEl.className = "fb-status err";
+                        dtV4GridStatusEl.textContent = "Add values for companies, metrics, and a period before inserting.";
+                        dtV4GridStatusEl.style.display = "block";
+                        return;
+                    }
+                    try {
+                        const res = await dtFnV4Insert({
+                            kind: "grid",
+                            opts,
+                            startCell: dtV4GridStartCellInputEl.value.trim(),
+                        });
+                        dtV4GridStatusEl.className = `fb-status ${res.ok ? "ok" : "err"}`;
+                        dtV4GridStatusEl.textContent = res.message;
+                        dtV4GridStatusEl.style.display = "block";
+                    } catch (e) {
+                        dtV4GridStatusEl.className = "fb-status err"; dtV4GridStatusEl.textContent = e.message || "Insert failed."; dtV4GridStatusEl.style.display = "block";
+                    }
+                });
+                // Resets the sandbox back to its just-opened shape so the user can lay out a
+                // fresh table without switching entity type or reopening the panel — everything
+                // reset here mirrors dtFnV4CreateState's own grid* initial values exactly.
+                // "View all" used to live in this status line; it's now the .filtercell's own
+                // click handler, on dtV4SimTableEl above.
+                if (dtV4MatchPopListEl) {
+                    dtV4MatchPopListEl.addEventListener("click", (e) => {
+                        const row = e.target.closest("[data-v4-toggle]");
+                        if (!row) return;
+                        const name = row.getAttribute("data-v4-value");
+                        if (dtFnV4MatchPopPicked.has(name)) dtFnV4MatchPopPicked.delete(name);
+                        else dtFnV4MatchPopPicked.add(name);
+                        dtFnV4RenderMatchPop();
+                    });
+                    dtV4MatchPopToolsEl.addEventListener("click", (e) => {
+                        if (!e.target.closest("[data-v4-matchpop-selectall]")) return;
+                        // Acts on the full matched list, NOT on whatever the in-pop-up search box
+                        // has narrowed it to — "Select all" after typing a search would otherwise
+                        // silently discard every tick outside that search.
+                        if (dtFnV4MatchPopPicked.size === dtFnV4MatchPopNames.length) dtFnV4MatchPopPicked.clear();
+                        else dtFnV4MatchPopPicked = new Set(dtFnV4MatchPopNames);
+                        dtFnV4RenderMatchPop();
+                    });
+                    dtV4MatchPopSearchEl.addEventListener("input", dtFnV4RenderMatchPop);
+                    if (dtV4MatchPopIndexRowEl) {
+                        dtV4MatchPopIndexRowEl.addEventListener("click", (e) => {
+                            if (e.target.closest("[data-v4-matchpop-clear-index]")) {
+                                dtFnV4CompanyIndexFilter = null;
+                                // Re-apply immediately rather than waiting on a separate "Apply" —
+                                // this pop-up is a live view of the current match, not a staging
+                                // area, so the chip's own removal takes effect at once.
+                                dtFnV4ApplyFiltersToGrid().then(() => dtFnV4OpenMatchPop());
+                                return;
+                            }
+                            if (e.target.closest("[data-v4-matchpop-open-index]")) {
+                                dtFnV4IndexPickerFromMatchPop = true;
+                                dtFnV4CloseMatchPop();
+                                dtFnV4OpenModal("indexPicker", "entities");
+                            }
+                        });
+                    }
+                    dtV4MatchPopDoneBtnEl.addEventListener("click", () => {
+                        // Ticks are the source of truth for the rows — written back in the
+                        // matched list's own order, not the order they were clicked.
+                        dtFnV4SetGridEntitiesFromFilter(dtFnV4MatchPopNames.filter((n) => dtFnV4MatchPopPicked.has(n)));
+                        // gridEntities now already IS the (curated) full set — Insert substituting
+                        // dtFnV4GridFullFilteredEntities back in on top of this would just redo
+                        // the same work, or worse, re-include a tick the user had just cleared.
+                        dtFnV4State.gridEntitiesFilterCapped = false;
+                        dtFnV4CloseMatchPop();
+                        dtFnV4RenderCellGridMode();
+                    });
+                    // Dismissing without Done leaves the rows exactly as they were — the ticks
+                    // are discarded, not half-applied.
+                    dtV4MatchPopCloseBtnEl.addEventListener("click", dtFnV4CloseMatchPop);
+                    dtV4MatchPopBackdropEl.addEventListener("mousedown", (e) => {
+                        if (e.target === dtV4MatchPopBackdropEl) dtFnV4CloseMatchPop();
+                    });
+                }
+
+                dtV4GridClearBtnEl.addEventListener("click", () => {
+                    const state = dtFnV4State;
+                    state.gridEntities = [""];
+                    state.gridMetrics = [""];
+                    state.gridPeriods = [""];
+                    state.gridFixedAxis = "periods";
+                    state.gridAxesSwapped = false;
+                    state.gridMetricPeriods = {};
+                    state.gridEntitiesFilterCapped = false;
+                    state.gridStartCell = "";
+                    state.gridEditing = null;
+                    state.gridEditValue = "";
+                    state.gridFixedPopoverOpen = false;
+                    dtFnV4CloseMetricPeriodPop();
+                    // The matched list is only meaningful alongside the rows it produced.
+                    dtFnV4MatchPopNames = [];
+                    dtFnV4MatchPopPicked = new Set();
+                    dtFnV4CloseMatchPop();
+                    dtFnV4LastFilterSummary = null;
+                    dtV4GridStartCellInputEl.value = "";
+                    dtV4GridStatusEl.style.display = "none";
+                    dtV4GridFixedPopEl.style.display = "none";
+                    dtFnV4RenderCellGridMode();
+                });
+
+                // dtFnV4DoExportPaste lived here — the Export view's own "Paste into sheet"
+                // button, dead along with that view. Its insert kind ("axis") is gone from
+                // dtFnV4PerformInsert too — see that function's own comment.
+
+                // "B2" -> {row:2, col:2} — a plain typed address, NOT a sheet-qualified one
+                // (always the active sheet, same scope every other Formula Picker write already
+                // has). Returns null for anything that doesn't parse as a bare column+row.
+                const dtFnV4ParseCellAddress = (text) => {
+                    const m = String(text || "").trim().toUpperCase().match(/^([A-Z]+)(\d+)$/);
+                    if (!m) return null;
+                    let col = 0;
+                    for (const ch of m[1]) col = col * 26 + (ch.charCodeAt(0) - 64);
+                    return { col, row: parseInt(m[2], 10) };
+                };
+                const dtFnV4ResolveWriteTarget = async ({ row, col }) => {
+                    let sheetName;
+                    await Excel.run(async (ctx) => {
+                        const sheet = ctx.workbook.worksheets.getActiveWorksheet();
+                        sheet.load("name");
+                        await ctx.sync();
+                        sheetName = sheet.name;
+                    });
+                    return { sheetName, row, col };
+                };
+
+                // ── The builder-dialog proxy ─────────────────────────────────────────────────
+                // The builder also runs in a wide Office dialog (see QD_DIALOG_MODE at the top of
+                // this file), which has its own JavaScript context and CANNOT call Excel.run at
+                // all. Everything the builder does is network or pure — except the write. So the
+                // dialog owns the UI, the task pane owns Excel, and the only thing crossing the
+                // boundary is one of the JSON requests below.
+                //
+                // The DIALOG must never build the grid itself. Every formula in it embeds absolute
+                // A1 references derived from the write anchor (see buildLiveFormulaGrid), and the
+                // anchor is only knowable on the Excel side — which is also why the insert path
+                // builds twice, once with a throwaway {row:1,col:1} to measure how big a blank
+                // block to find. That constraint is what keeps the payload small as a side effect:
+                // a 500x20 SPEC is ~13 KB, while the grid it builds is 600-700 KB.
+                //
+                // Both halves run this same function. In the pane it is called directly; in the
+                // dialog the request is sent over messageParent and the pane calls it on arrival.
+                // That is deliberate — one Insert code path, not two that can drift.
+                // "single" (a bare 1-cell formula insert, the checklist's own single-formula
+                // mode) and "axis" (dtFnV4DoExportPaste's export-list paste) lived here as the
+                // other two request kinds — both dead along with their only producers. "grid" is
+                // the only shape the sandbox ever sends.
+                const dtFnV4PerformInsert = async (req) => {
+                    if (!req || !req.kind) return { ok: false, message: "Nothing to insert." };
+
+                    if (req.kind !== "grid") return { ok: false, message: `Unknown request "${req.kind}".` };
+
+                    // Accepts EITHER a live opts object (the in-pane call, which still holds the
+                    // real Map and closure) or the flattened payload a dialog sent. Detected by
+                    // the Map, not by a flag, so neither side can forget to set one.
+                    const opts = (req.opts && req.opts.metricLabels instanceof Map)
+                        ? req.opts
+                        : dtFnV4RehydrateGridOpts(req.opts || {});
+                    const typed = String(req.startCell || "").trim();
+                    const parsedAddr = typed ? dtFnV4ParseCellAddress(typed) : null;
+                    let writeTarget;
+                    if (parsedAddr) writeTarget = await dtFnV4ResolveWriteTarget(parsedAddr);
+                    else {
+                        const probe = buildLiveFormulaGrid(opts, { row: 1, col: 1 });
+                        const neededRows = (probe ? probe.rows.length : 1) + 1 + QD_TABLE_META_ROWS + (probe && probe.singleCompanyName ? 1 : 0);
+                        const neededCols = probe ? probe.columns.length : 1;
+                        writeTarget = (await getSelectedCellAnchor(neededRows, neededCols)) || (await findFirstBlankBlock(neededRows, neededCols));
+                    }
+                    const grid = buildLiveFormulaGrid(opts, writeTarget);
+                    if (!grid) return { ok: false, message: "Nothing to insert." };
+                    const sheetName = await writeDownloadedTableToSheet(grid, writeTarget, grid.singleCompanyName ? { companyName: grid.singleCompanyName } : null, true);
+                    return {
+                        ok: true,
+                        message: `✓ Wrote ${grid.rows.length} row${grid.rows.length === 1 ? "" : "s"} to "${sheetName}" at ${blockAddress(writeTarget.row, writeTarget.col, grid.rows.length + 1, grid.columns.length)}.`,
+                    };
+                };
+
+                // Every message both ways carries this tag, so the Google sign-in dialog's own
+                // messageParent traffic (taskpane.html) can never be mistaken for ours — that
+                // dialog posts a bare token string, not JSON, and would otherwise land here.
+                const QD_BUILDER_MSG_TAG = "giaTableBuilder";
+                // How long the dialog waits for a reply before telling the user to look at the
+                // pane. Only reached when the host has no messageChild (DialogApi < 1.2), where
+                // the pane completes the write and reports there instead — the write is NOT lost,
+                // which is the only thing that actually matters.
+                const QD_BUILDER_REPLY_TIMEOUT_MS = 45000;
+
+                let dtFnV4DialogSeq = 0;
+                const dtFnV4DialogPending = new Map();
+
+                // Dialog side: ship a request to the pane and wait for its verdict. Resolves —
+                // never rejects — so every caller can render the message the same way whether the
+                // write succeeded, failed in Excel, or never got there at all.
+                const dtFnV4RequestInsert = (req) => new Promise((resolve) => {
+                    const id = `q${++dtFnV4DialogSeq}`;
+                    const timer = setTimeout(() => {
+                        dtFnV4DialogPending.delete(id);
+                        resolve({ ok: true, message: "Sent to Excel — see the task pane for the result." });
+                    }, QD_BUILDER_REPLY_TIMEOUT_MS);
+                    dtFnV4DialogPending.set(id, (reply) => { clearTimeout(timer); resolve(reply); });
+                    try {
+                        Office.context.ui.messageParent(JSON.stringify({ tag: QD_BUILDER_MSG_TAG, id, req }));
+                    } catch (e) {
+                        clearTimeout(timer);
+                        dtFnV4DialogPending.delete(id);
+                        resolve({ ok: false, message: `Couldn't reach Excel: ${e.message}` });
+                    }
+                });
+
+                // Routes one insert to whichever side can actually perform it. The three call
+                // sites below use ONLY this, so neither side has a code path the other lacks.
+                // Flattening happens HERE, not at the call sites: they always hand over the live
+                // opts object, and only the boundary needs to know that a Map and a closure cannot
+                // cross it. (In-pane, nothing is flattened at all — the round trip is provably
+                // lossless, but skipping it keeps the common path free of pointless work.)
+                const dtFnV4Insert = async (req) => {
+                    if (!QD_DIALOG_MODE) return dtFnV4PerformInsert(req);
+                    const wire = (req.kind === "grid" && req.opts)
+                        ? Object.assign({}, req, { opts: dtFnV4SerializeGridOpts(req.opts) })
+                        : req;
+                    return dtFnV4RequestInsert(wire);
+                };
+
+                // Dialog side: receive the pane's replies. Guarded by a typeof check rather than
+                // isSetSupported, matching the house style elsewhere in this file — a host that
+                // lacks the event simply never resolves, and the timeout above covers it.
+                if (QD_DIALOG_MODE) {
+                    try {
+                        if (Office.context.ui && typeof Office.context.ui.addHandlerAsync === "function"
+                            && Office.EventType && Office.EventType.DialogParentMessageReceived) {
+                            Office.context.ui.addHandlerAsync(Office.EventType.DialogParentMessageReceived, (arg) => {
+                                let msg = null;
+                                try { msg = JSON.parse(arg.message); } catch (e) { return; }
+                                if (!msg || msg.tag !== QD_BUILDER_MSG_TAG) return;
+                                const settle = dtFnV4DialogPending.get(msg.id);
+                                if (!settle) return; // already timed out, or not ours
+                                dtFnV4DialogPending.delete(msg.id);
+                                settle(msg.reply || { ok: false, message: "Excel sent an empty reply." });
+                            });
+                        }
+                    } catch (e) {
+                        console.warn("[TableBuilder] couldn't listen for parent messages:", e.message);
+                    }
+                }
+
+                // ── Dialog side: the identity handshake ──────────────────────────────────────
+                // Resolves once the pane has pushed identity in (or once it is clear none is
+                // coming). The builder's only identity-bearing call — runGeneratedSql, which
+                // meters against the user's wallet — awaits this, so a slow handshake surfaces as
+                // a brief wait rather than a query billed to user_id: null.
+                if (QD_DIALOG_MODE) {
+                    dtFnV4IdentityReady = (async () => {
+                        const reply = await dtFnV4RequestInsert({ kind: "ready" });
+                        if (reply && reply.identity) qdIdentityOverride = reply.identity;
+                        else console.warn("[TableBuilder] no identity from the task pane — queries will be unattributed.");
+                        if (reply && Array.isArray(reply.companyNames)) qdCompanyNamesFromPane = reply.companyNames;
+                    })();
+                }
+
+                // ── Pane side: launch the dialog and serve its requests ─────────────────────
+                let dtFnV4BuilderDialog = null;
+
+                const dtFnV4OpenBuilderDialog = (statusEl) => {
+                    if (QD_DIALOG_MODE) return;            // a dialog cannot open a dialog
+                    const say = (cls, text) => {
+                        if (!statusEl) return;
+                        statusEl.className = `fb-status ${cls}`;
+                        statusEl.textContent = text;
+                        statusEl.style.display = "block";
+                    };
+                    // "You can open only one dialog box from a host window. An attempt to open
+                    // another dialog box generates an error." — so a second click must not reach
+                    // displayDialogAsync, and must not increment the contention gate a second time
+                    // either (the close handler only ever releases one). The Google sign-in dialog
+                    // shares this one slot, which is a non-issue in practice: signing in and
+                    // building a table are not things a user does at the same moment.
+                    if (dtFnV4BuilderDialog) {
+                        say("ok", "The table builder is already open — look for its window.");
+                        return;
+                    }
+
+                    // Built from the CURRENT page URL, not a hardcoded path: the add-in is served
+                    // out of a versioned dist/v{VERSION}/ directory, so anything hardcoded breaks
+                    // on the next release. view=downloadtable is load-bearing, not cosmetic — see
+                    // QD_DIALOG_MODE's own note at the top of this file.
+                    const url = `${location.href.split("?")[0]}?view=downloadtable&mode=tablebuilder`;
+
+                    // Section C: hold the Excel request-channel gate for as long as the dialog is
+                    // open. A dialog does NOT hide the task pane, so qdPaneHidden stays false here
+                    // and all three background polls would otherwise keep competing for the single
+                    // Office.js channel while the user builds — and then the insert they are
+                    // actually waiting on queues behind that backlog. All three already check this
+                    // counter, so this needs no new plumbing.
+                    qdExcelBusy++;
+                    let released = false;
+                    const release = () => { if (!released) { released = true; qdExcelBusy--; } };
+
+                    // displayInIframe: TRUE, unlike the Google sign-in dialog a few hundred lines
+                    // up in taskpane.html, which must use false because Google refuses to be
+                    // framed. Nothing here is framed-hostile — same page, same domain — so the
+                    // in-app form is strictly preferable:
+                    //   - Office on the web: a floating overlay inside the page rather than a
+                    //     separate browser pop-up. Genuinely "inside Excel", opens faster (per
+                    //     Microsoft's own note), and sidesteps browser pop-up handling entirely.
+                    //   - Excel on Windows/Mac: IGNORED. Desktop Office always opens an
+                    //     independent window; there is no in-app dialog option on those hosts.
+                    //     That window is an Office-owned one, not a browser window.
+                    // Sizes are percentages, 99.5% being the effective maximum.
+                    Office.context.ui.displayDialogAsync(url, { height: 95, width: 60, displayInIframe: true }, (res) => {
+                        if (res.status !== Office.AsyncResultStatus.Succeeded) {
+                            release();
+                            // Most often a blocked pop-up on Excel for the web, where a dialog
+                            // really is a browser pop-up. Falling back to the in-pane builder is
+                            // the honest response: cramped beats unusable.
+                            if (dtV4PanelEl) dtV4PanelEl.style.display = "";
+                            if (dtV4PanelTopRowEl) dtV4PanelTopRowEl.style.display = "";
+                            say("err", `Couldn't open the pop-up window${res.error ? ` (${res.error.message})` : ""} — using the panel here instead.`);
+                            return;
+                        }
+                        const dialog = res.value;
+                        dtFnV4BuilderDialog = dialog;
+                        say("ok", "Table builder open in its own window.");
+
+                        dialog.addEventHandler(Office.EventType.DialogMessageReceived, async (arg) => {
+                            let msg = null;
+                            try { msg = JSON.parse(arg.message); } catch (e) { return; }
+                            if (!msg || msg.tag !== QD_BUILDER_MSG_TAG) return;
+
+                            let reply;
+                            if (msg.req && msg.req.kind === "ready") {
+                                // Company names ride along with identity on the one handshake the
+                                // dialog already makes. Warm (the normal case) this is a
+                                // localStorage read; if the pane itself is cold it pays the
+                                // paginated fetch HERE, on the side where the SQL queue contention
+                                // is already understood, instead of inside the dialog.
+                                let companyNames = [];
+                                try { companyNames = await getCompanyNames(); }
+                                catch (e) { console.warn("[TableBuilder] couldn't load company names for the dialog:", e.message); }
+                                reply = { ok: true, identity: getWalletIdentity(), companyNames };
+                            } else {
+                                try {
+                                    // Nested inside the open-dialog hold on purpose: qdExcelBusy is
+                                    // a counter precisely so an inner operation finishing cannot
+                                    // release the outer one's gate.
+                                    reply = await qdWithExcelBusy(() => dtFnV4PerformInsert(msg.req));
+                                } catch (e) {
+                                    // Office's own message, verbatim — the dialog owns the status
+                                    // node now, and a generic string would throw away the only
+                                    // diagnostic this path has ever surfaced.
+                                    reply = { ok: false, message: e.message || "Insert failed." };
+                                }
+                            }
+
+                            let delivered = false;
+                            try {
+                                if (typeof dialog.messageChild === "function") {
+                                    dialog.messageChild(JSON.stringify({ tag: QD_BUILDER_MSG_TAG, id: msg.id, reply }));
+                                    delivered = true;
+                                }
+                            } catch (e) { /* fall through to the pane-side report below */ }
+
+                            if (!delivered) {
+                                // messageChild needs DialogApi 1.2. Where it is missing the WRITE
+                                // HAS ALREADY HAPPENED — only the receipt is undeliverable — so
+                                // report it here and close the dialog rather than leave the user
+                                // staring at a button that never responds.
+                                say(reply.ok ? "ok" : "err", reply.message || "Done.");
+                                try { dialog.close(); } catch (e) { /* already gone */ }
+                                dtFnV4BuilderDialog = null;
+                                release();
+                            }
+                        });
+
+                        dialog.addEventHandler(Office.EventType.DialogEventReceived, (arg) => {
+                            // 12006 is the ordinary "user clicked the window's X" — not an error,
+                            // and deliberately quiet. Anything else is worth a line in the pane.
+                            dtFnV4BuilderDialog = null;
+                            release();
+                            if (arg && arg.error && arg.error !== 12006) {
+                                say("err", `Table builder window closed unexpectedly (${arg.error}).`);
+                            } else if (statusEl) {
+                                statusEl.style.display = "none";
+                            }
+                        });
+                    });
+                };
+
+                // dtV4StartCellInputEl's own checklist-preview input listener and the
+                // checklist's own Insert button (dtV4InsertBtnEl, "single"/"grid" dispatch) lived
+                // here — dead along with #dtV4PreviewSection. "Copy formula list" moved into the
+                // sandbox's own action row instead of going with them — it is cheap to keep (the
+                // sandbox already builds the same grid dtV4GridInsertBtnEl writes) and the user
+                // asked for it to move across rather than be dropped. Now built from the sandbox's
+                // own dtFnV4GridSpec/dtFnV4GridOptsFor and reporting through the sandbox's own
+                // dtV4GridStatusEl, the same two things dtV4GridInsertBtnEl's own handler uses.
+                dtV4CopyListBtnEl?.addEventListener("click", async () => {
+                    const spec = dtFnV4GridSpec();
+                    const grid = spec ? buildLiveFormulaGrid(dtFnV4GridOptsFor(spec), { row: 1, col: 1 }) : null;
+                    if (!grid) return;
+                    const lines = grid.rows.flatMap((r) => r.slice(1)).filter(Boolean);
+                    try {
+                        await navigator.clipboard.writeText(lines.join("\n"));
+                        dtV4GridStatusEl.className = "fb-status ok"; dtV4GridStatusEl.textContent = `✓ Copied ${lines.length} formula${lines.length === 1 ? "" : "s"}`; dtV4GridStatusEl.style.display = "block";
+                    } catch (e) {
+                        dtV4GridStatusEl.className = "fb-status err"; dtV4GridStatusEl.textContent = "Couldn't copy to clipboard."; dtV4GridStatusEl.style.display = "block";
+                    }
+                });
+
+                dtV4LaunchBtnEl?.addEventListener("click", () => dtFnV4OpenBuilderDialog(dtV4LaunchStatusEl));
+
+                // Fresh-state init on first load (defaults to Company, Tier 1, empty axes).
+                // Skipped entirely when the v4 markup isn't there (see dtV4MissingEls above) —
+                // the legacy flow is then left exactly as it was, rather than half-wired.
+                //
+                // Not CALLED here — see dtFnV4TriggerFreshInit's own comment, above this guard,
+                // for why. This closure captures dtV4MissingEls/dtFnV4ApplyTierVisibility (both
+                // block-scoped to this guard) so the call further down this file can still reach
+                // them after this block itself has closed.
+                if (!dtV4MissingEls.length) dtFnV4TriggerFreshInit = () => dtFnV4ApplyTierVisibility();
             }
 
             // Column letter for a 1-based index (27 -> AA), and the A1-style address of an
@@ -3310,6 +8887,16 @@ function applyRibbonView() {
             // TABLE_ENTITY_MAP_URL (entity_type/entity_id_column/entity_name_column/etc. — see that
             // file's own _comment). null until getTableEntityMap()'s first successful load.
             let tableEntityMapCache = null;
+            // For ENTITY_REGISTRY_URL's entity_types array — see getEntityRegistry() further down
+            // this closure. Deliberately NOT persisted to localStorage the way tableEntityMapCache
+            // is (24h): entity-registry.json gets hand-edited far more often during active
+            // development, and a 24h cross-reload cache meant every edit needed a manual
+            // localStorage clear to actually see — confirmed live, repeatedly, while building
+            // Sector/PMS/Operational. In-memory only, so a page reload always re-fetches once
+            // (this variable resets to null on every load), and entityRegistryCachedAt below
+            // additionally re-fetches every 5 minutes even WITHOUT a reload.
+            let entityRegistryCache = null;
+            let entityRegistryCachedAt = 0;
             // A column name containing "<...>" is a TEMPLATE placeholder (e.g. "<filter_name where
             // Type='Y'> (e.g. Revenue, ROAE)") rather than a real column — the catalog's own
             // convention for a table whose real per-metric columns are dynamically registered
@@ -3555,6 +9142,102 @@ function applyRibbonView() {
                     if (row.table.split(".").pop() === shortTable) return row.is_entity_table ? row : null;
                 }
                 return null;
+            };
+            // Returns the raw entity_types array (not a Map — callers need specific entries' own
+            // resolve_steps/ui_queries, not a table-name lookup).
+            //
+            // Cache lasts 5 minutes, in-memory only (see entityRegistryCache's own comment for why
+            // this one skips localStorage, unlike every other cache in this file) — short enough
+            // that an edit to entity-registry.json shows up for a still-open task pane without
+            // anyone needing to clear anything, measured against a real fetch of this exact file:
+            // ~7KB, ~100-170ms over a plain S3 GET (no backend compute, no wallet auth round trip)
+            // — cheap enough that refetching this often costs nothing a user would ever notice.
+            const ENTITY_REGISTRY_CACHE_TTL_MS = 5 * 60 * 1000;
+            const getEntityRegistry = async () => {
+                if (entityRegistryCache && Date.now() - entityRegistryCachedAt < ENTITY_REGISTRY_CACHE_TTL_MS) return entityRegistryCache;
+                try {
+                    // cache: "no-cache" forces a revalidation against S3 on every refetch
+                    // (If-None-Match — a 304 when nothing changed, so this stays near-free),
+                    // rather than letting the BROWSER serve its own cached copy. Without it
+                    // there were two independent staleness layers stacked on each other: this
+                    // 5-minute in-memory TTL, and an HTTP cache that could keep handing back an
+                    // old registry even across a full task-pane reload. Re-uploading the registry
+                    // and still seeing the previous version is exactly that second layer.
+                    const res = await fetch(ENTITY_REGISTRY_URL, { cache: "no-cache" });
+                    if (!res.ok) throw new Error(`entity-registry fetch returned ${res.status}`);
+                    const data = await res.json();
+                    entityRegistryCache = Array.isArray(data.entity_types) ? data.entity_types : [];
+                    entityRegistryCachedAt = Date.now();
+                } catch (e) {
+                    console.warn("[Formula] couldn't load entity-registry:", e.message);
+                    // A transient failure keeps serving whatever's already cached (even past its
+                    // own 5-minute mark — stale beats nothing) rather than wiping it to [] — only
+                    // an entity type that's NEVER loaded successfully this page load falls back
+                    // to an empty list.
+                    if (!entityRegistryCache) entityRegistryCache = [];
+                }
+                return entityRegistryCache;
+            };
+            // Same cache/TTL/fail-open shape as getEntityRegistry just above, for the reviewed
+            // metric-description catalog (see METRIC_DESCRIPTIONS_URL's own comment for the key
+            // format). Returns a Map<key, description> — an empty Map (never null/undefined) on
+            // any failure, including a 404 for a file that just hasn't been uploaded yet, so every
+            // call site can do a plain `.get(key) || null` with no extra guarding.
+            let metricDescriptionsCache = null;
+            let metricDescriptionsCachedAt = 0;
+            const getMetricDescriptions = async () => {
+                if (metricDescriptionsCache && Date.now() - metricDescriptionsCachedAt < ENTITY_REGISTRY_CACHE_TTL_MS) return metricDescriptionsCache;
+                try {
+                    const res = await fetch(METRIC_DESCRIPTIONS_URL, { cache: "no-cache" }); // revalidate — see getEntityRegistry's own note
+                    if (!res.ok) throw new Error(`metric-descriptions fetch returned ${res.status}`);
+                    const data = await res.json();
+                    metricDescriptionsCache = new Map(Object.entries(data || {}).map(([k, v]) => [k, (typeof v === "string" ? v : (v && v.description)) || ""]));
+                    metricDescriptionsCachedAt = Date.now();
+                } catch (e) {
+                    console.warn("[Formula] couldn't load metric-descriptions (ok if not uploaded yet):", e.message);
+                    if (!metricDescriptionsCache) metricDescriptionsCache = new Map();
+                }
+                return metricDescriptionsCache;
+            };
+            // Escape hatch for the edit-upload-verify loop: drops the in-memory caches so the very
+            // next read refetches from S3, instead of waiting out ENTITY_REGISTRY_CACHE_TTL_MS or
+            // reloading the whole task pane. Run this in the console straight after
+            // entity-registry-sync/upload_entity_registry.py, then reopen the picker:
+            //     giaRefreshRegistry()
+            // The Formula Picker's own entity-GROUP list is a cache derived from this one, so it
+            // registers its own clearer separately (see giaRefreshFormulaPicker); called here when
+            // present, checked at call time so neither has to be defined before the other.
+            window.giaRefreshRegistry = () => {
+                entityRegistryCache = null;
+                entityRegistryCachedAt = 0;
+                metricDescriptionsCache = null;
+                metricDescriptionsCachedAt = 0;
+                if (typeof window.giaRefreshFormulaPicker === "function") window.giaRefreshFormulaPicker();
+                console.log("[GIA] registry + description caches cleared — next read refetches from S3.");
+            };
+            // Small, SEPARATE catalog text for TableGPT's entity classifier (classifyEntityRequest)
+            // — deliberately not lightCatalogText (the full Company catalog, much larger and
+            // irrelevant here). One line per entity type: its name, its hand-written blurb
+            // (ENTITY_CLASSIFIER_BLURBS), and — only when this entity's own metric catalog is
+            // statically known (a "column" type's own available_metrics, when it has no live
+            // list_available_metrics query, or a "dynamic" type's own json_shape.fields, i.e.
+            // F&O) — its metric labels. Entities whose real metric catalog is only ever
+            // discoverable live (Sector's list_all_metrics, Mutual Fund Scheme/Earnings
+            // Calendar's list_available_metrics, Operational's own per-company JSON) contribute
+            // just the name + blurb — querying every one of those live on every single chat
+            // message would be far too slow/expensive for what's still just a triage step.
+            const buildEntityClassifierCatalogText = (entityTypes) => {
+                return (entityTypes || []).map((e) => {
+                    const blurb = ENTITY_CLASSIFIER_BLURBS[e.entity] || "";
+                    let metricsText = "";
+                    const hasLiveMetricsQuery = !!(e.ui_queries && e.ui_queries.list_available_metrics);
+                    if (e.metric_type === "column" && !hasLiveMetricsQuery && Array.isArray(e.available_metrics) && e.available_metrics.length) {
+                        metricsText = ` Metrics: ${e.available_metrics.map((m) => m.label || m.column).join(", ")}.`;
+                    } else if (e.metric_type === "dynamic" && Array.isArray((e.json_shape || {}).fields) && e.json_shape.fields.length) {
+                        metricsText = ` Metrics: ${e.json_shape.fields.map((f) => f.label).join(", ")}.`;
+                    }
+                    return `- ${e.entity}: ${blurb}${metricsText}`;
+                }).join("\n");
             };
             // Markdown rendering of the catalog's COLUMN NAMES (not summaries/descriptions) — used
             // both by refreshSqlFromPrevious's fallback (a combined "rewrite this SQL, and pick a
@@ -3951,11 +9634,10 @@ function applyRibbonView() {
                 return currentFyEndYear - 1;
             };
             // The Indian fiscal quarter (Apr-Mar, Jun/Sep/Dec/Mar quarter-ends) CONTAINING today —
-            // same {fiscalYear, quarterNo} shape, and the same Jun/Sep/Dec-belongs-to-next-FY, Mar-
-            // belongs-to-same-FY convention, as MONTH_TO_FISCAL_QUARTER further down (kept separate
-            // rather than shared so this stays self-contained ahead of that one's definition). This
-            // quarter is by definition still IN PROGRESS — the only thing it's used for is deriving
-            // lastCompletedFiscalQuarter below, never a boundary of its own.
+            // same {fiscalYear, quarterNo} shape and Jun/Sep/Dec-belongs-to-next-FY, Mar-belongs-to-
+            // same-FY convention used elsewhere in this file. This quarter is by definition still IN
+            // PROGRESS — the only thing it's used for is deriving lastCompletedFiscalQuarter below,
+            // never a boundary of its own.
             const currentFiscalQuarter = () => {
                 const now = new Date();
                 const y = now.getFullYear();
@@ -4128,6 +9810,187 @@ function applyRibbonView() {
                     console.warn("[QueryData] intent triage failed, proceeding as a download:", e.message);
                     return "download";
                 }
+            };
+
+            // TableGPT's entity-registry.json awareness (GIA.ENTITY() support) — a brand-new,
+            // additive, fail-open triage step, modeled directly on classifyQueryDataIntent just
+            // above: same cheap/fast model, same "minimal" effort, same philosophy that a
+            // classifier error/timeout just means "no match" and the request proceeds through the
+            // ordinary Company pipeline, never an exception that blocks it. See
+            // tryBuildEntityFormulaFromQuery (near generateSql) for how its result is used — only
+            // matched:true + confidence:"high" counts as a match there.
+            const classifyEntityRequest = async (userQuery) => {
+                try {
+                    const entityTypes = await getEntityRegistry();
+                    if (!entityTypes.length) return { matched: false };
+                    const catalogText = buildEntityClassifierCatalogText(entityTypes);
+                    const systemPrompt = "There is a SEPARATE, small, fixed catalog of non-company \"entity\" data types "
+                        + "below — distinct from an ordinary listed company's own financials (revenue, profit, EPS, "
+                        + "balance sheet, cash flow, segment/product/geography breakdowns of any of those, etc.), which "
+                        + "are handled by a COMPLETELY DIFFERENT system and are NEVER one of the types below, even when "
+                        + "a request superficially resembles one. If a request is at all plausibly about a company's own "
+                        + "financials, decline (matched:false) — do not guess it's one of these.\n\n"
+                        + "ENTITY TYPES:\n" + catalogText + "\n\n"
+                        + "Decide whether the request clearly asks for exactly ONE value: one specific entity instance "
+                        + "(for \"Sector\", one specific sector+metric pair) x one specific metric x at most one period "
+                        + "(no period named just means \"latest\" — still a match, not a decline).\n\n"
+                        + "Decline (matched:false) when: it's about a company's own standard financials; it names "
+                        + "MULTIPLE entities, MULTIPLE metrics, or a period RANGE/ranking/comparison/list; or you're not "
+                        + "confident it fits exactly one listed type.\n\n"
+                        + "Return STRICT JSON, nothing else, no markdown fences:\n"
+                        + "{\"matched\": bool, \"entityType\": string|null, \"entityNameText\": string|null, "
+                        + "\"metricText\": string|null, \"periodText\": string|null, \"confidence\": \"high\"|\"medium\"|\"low\"}\n\n"
+                        + "entityType must be EXACTLY one of the listed entity type names, or null. entityNameText/"
+                        + "metricText/periodText are the user's own raw wording for each — not normalized or looked up, "
+                        + "a later step resolves them against real data — or null if not mentioned. Only "
+                        + "matched:true with confidence:\"high\" is ever actually used, so set confidence \"medium\"/"
+                        + "\"low\" (or matched:false) rather than guess.";
+                    const result = await callQueryDataLLM("Entity triage", systemPrompt, userQuery, 300, QD_INTENT_CLASSIFIER_MODEL, "minimal");
+                    if (!result || typeof result !== "object") return { matched: false };
+                    return result;
+                } catch (e) {
+                    console.warn("[QueryData] entity triage failed, treating as unmatched:", e.message);
+                    return { matched: false };
+                }
+            };
+            // Generic three-tier fuzzy matcher shared by every entity-name/metric-name/period
+            // resolution step below — NOT pickBestCompanyMatch (that one's tiering, e.g.
+            // stripCorporateSuffix, is Company-specific). Exact (case/whitespace-insensitive)
+            // match wins outright; else a plain token-overlap score with one clear leader; else
+            // (no candidates score, or a tie at the top) unresolved — callers treat that as a
+            // clean decline, never a guess.
+            const pickBestFuzzyMatch = (candidates, queryText, getLabel) => {
+                const list = (candidates || []).filter(Boolean);
+                const norm = (s) => String(s || "").trim().toLowerCase().replace(/\s+/g, " ");
+                const q = norm(queryText);
+                if (!list.length || !q) return null;
+                const exact = list.find((c) => norm(getLabel(c)) === q);
+                if (exact) return exact;
+                const qTokens = q.split(" ").filter(Boolean);
+                const scored = list
+                    .map((c) => {
+                        const cTokens = norm(getLabel(c)).split(" ").filter(Boolean);
+                        const overlap = qTokens.filter((t) => cTokens.includes(t)).length;
+                        return { c, score: overlap };
+                    })
+                    .filter((s) => s.score > 0)
+                    .sort((a, b) => b.score - a.score);
+                if (!scored.length) return null;
+                if (scored.length > 1 && scored[0].score === scored[1].score) return null; // no clear leader
+                return scored[0].c;
+            };
+            // Resolves a "column"/"dynamic"-type entity's instance name (e.g. one PMS provider,
+            // one F&O ticker) via that entity's own ui_queries.list_entities — the SAME query
+            // dtFnLoadEntityList (Formula Picker) already runs, just called standalone here with
+            // no UI/cache around it. Returns the matched {id, name} or null.
+            const resolveEntityName = async (entityDef, entityNameText) => {
+                const query = entityDef.ui_queries && entityDef.ui_queries.list_entities;
+                if (!query || !query.sql) return null;
+                const data = await runGeneratedSql(query.sql, null, `entity formula: ${entityDef.entity} entities`);
+                const list = (data.rows || []).map((r) => ({ id: r[0], name: String(r[1] == null ? "" : r[1]) })).filter((e) => e.name);
+                return pickBestFuzzyMatch(list, entityNameText, (c) => c.name);
+            };
+            // "row"-type entities (Sector) have no list_entities at all — entity and metric only
+            // exist together, as one row of list_all_metrics (same query
+            // dtFnEnsureEntityGroupsLoaded's own "row" branch already runs for the Formula Picker's
+            // metric list). Matches jointly against each row's own (entityName, metricLabel) pair,
+            // using whatever of entityNameText/metricText the classifier actually extracted.
+            const resolveRowEntityAndMetric = async (entityDef, entityNameText, metricText) => {
+                const query = entityDef.ui_queries && entityDef.ui_queries.list_all_metrics;
+                if (!query || !query.sql) return null;
+                const data = await runGeneratedSql(query.sql, null, `entity formula: ${entityDef.entity} metrics`);
+                const list = (data.rows || []).map((r) => ({ metricId: r[0], entityName: String(r[1] == null ? "" : r[1]), metricLabel: String(r[2] == null ? "" : r[2]) }));
+                const combined = [entityNameText, metricText].filter(Boolean).join(" ");
+                return pickBestFuzzyMatch(list, combined, (c) => `${c.entityName} ${c.metricLabel}`);
+            };
+            // One generic period-matching strategy reused across every metric_type — works only
+            // because every periods list handed in is ALREADY most-recent-first (every
+            // list_periods_for_entity/list_periods_for_metric query ends ORDER BY ... DESC; both
+            // "dynamic" shapes' own JSON-derived lists are explicitly reversed to match — see
+            // dtFnBuildDynamicMetricItems/dtFnBuildFlatFieldMetricItems). Empty/"latest"-ish text
+            // picks the first (most recent) entry; otherwise the same three-tier fuzzy match as
+            // entity-name resolution — no confident match means a clean decline, never a silent
+            // substitution of some OTHER period.
+            const resolveEntityPeriod = (periodsList, periodText) => {
+                const list = (periodsList || []).filter(Boolean);
+                if (!list.length) return null;
+                const text = String(periodText || "").trim();
+                if (!text || /latest|current|now|today/i.test(text)) return list[0];
+                return pickBestFuzzyMatch(list, text, (p) => p);
+            };
+            // "dynamic"-type entities (F&O, Operational) have no "list_periods_for_*" SQL at all —
+            // a metric AND its own period list only exist once that one entity instance's JSON is
+            // fetched and parsed. This mirrors Formula Picker's own JSON-walkers
+            // (dtFnBuildDynamicMetricItems/dtFnBuildFlatFieldMetricItems) against the exact same
+            // entity-registry "json_shape" fields — written as its own standalone copy, rather than
+            // calling those directly, because they're declared inside Formula Picker's own
+            // DOM-conditional init block (`if (dtFnCompanyInput && ...)`), a sibling closure this
+            // code has no access into, not this file's own outer scope.
+            const resolveDynamicEntityMetric = async (entityDef, entityId, entityName, metricText) => {
+                const shape = entityDef.json_shape || {};
+                const items = [];
+                if (Array.isArray(shape.fields)) {
+                    // F&O-shaped: "contracts" dict keyed by fininstrm_id, each with a flat, fixed
+                    // set of fields under "days" — fetch EVERY expiry blob for this ticker.
+                    const query = entityDef.ui_queries && entityDef.ui_queries.list_json_urls_for_entity;
+                    if (!query || !query.sql) return null;
+                    const sql = query.sql.replace(/\{\{entityId\}\}/g, `'${escapeSqlLiteral(entityId)}'`);
+                    const data = await runGeneratedSql(sql, null, `entity formula: ${entityDef.entity} json urls`);
+                    for (const row of (data.rows || [])) {
+                        const [expiryDate, url] = row;
+                        if (!url) continue;
+                        if (entityDef.metrics_json_url_prefix && !String(url).startsWith(entityDef.metrics_json_url_prefix)) continue;
+                        try {
+                            const res = await fetch(url);
+                            if (!res.ok) continue;
+                            const json = await res.json();
+                            const contracts = (json && json[shape.contracts_field]) || {};
+                            for (const contract of Object.values(contracts)) {
+                                const instrumentName = contract[shape.instrument_name_field];
+                                if (!instrumentName) continue;
+                                const days = contract[shape.days_field] || {};
+                                const periods = Object.keys(days).filter(Boolean).reverse();
+                                for (const f of (shape.fields || [])) {
+                                    items.push({
+                                        display: f.label,
+                                        entityType: entityDef.entity, entityName,
+                                        metricLabel: `${instrumentName}|${f.field}`,
+                                        periodsFromJson: periods,
+                                    });
+                                }
+                            }
+                        } catch (e) { /* skip this one expiry, keep the rest */ }
+                    }
+                } else {
+                    // Operational-shaped: one JSON blob per entity, metrics nested under named
+                    // sections.
+                    const query = entityDef.ui_queries && entityDef.ui_queries.get_metrics_json_url_for_entity;
+                    if (!query || !query.sql) return null;
+                    const sql = query.sql.replace(/\{\{entityId\}\}/g, `'${escapeSqlLiteral(entityId)}'`);
+                    const data = await runGeneratedSql(sql, null, `entity formula: ${entityDef.entity} json url`);
+                    const url = data.rows && data.rows[0] && data.rows[0][0];
+                    if (!url) return null;
+                    if (entityDef.metrics_json_url_prefix && !String(url).startsWith(entityDef.metrics_json_url_prefix)) return null;
+                    const res = await fetch(url);
+                    if (!res.ok) return null;
+                    const json = await res.json();
+                    for (const section of ((json && json[shape.sections_field]) || [])) {
+                        for (const metric of (section[shape.metrics_field] || [])) {
+                            const metricName = metric[shape.metric_name_field];
+                            if (!metricName) continue;
+                            const periods = (metric[shape.data_field] || [])
+                                .map((d) => String(d[shape.period_field] == null ? "" : d[shape.period_field]))
+                                .filter(Boolean)
+                                .reverse();
+                            items.push({
+                                display: String(metricName),
+                                entityType: entityDef.entity, entityName, metricLabel: String(metricName),
+                                periodsFromJson: periods,
+                            });
+                        }
+                    }
+                }
+                return pickBestFuzzyMatch(items, metricText, (i) => i.display);
             };
 
             // ── Merged Stage 1 + Stage 2a: table selection + structured extraction ──
@@ -4674,8 +10537,7 @@ function applyRibbonView() {
                 }
 
                 // anchorTable is exposed (not just used internally) so a caller that needs to re-
-                // derive a period's exact literal stored value later (see the skeleton-grid pivot's
-                // use of literalPeriodValue in tryGridSkeletonFastPath) knows which table's period
+                // derive a period's exact literal stored value later knows which table's period
                 // format to use, without having to re-run this whole function's own anchor-picking
                 // logic a second time.
                 //
@@ -4689,9 +10551,8 @@ function applyRibbonView() {
             };
 
             // ── Resolving company names BEFORE they ever reach SQL/formula-building ──
-            // extractPlanAndTables (and the skeleton-grid path's own classifyGridCells) extract a
-            // company name exactly as written — neither has any concept of "is this a real
-            // company." In the literal-value SQL path a typo was forgiving: companyFilter's LIKE
+            // extractPlanAndTables extracts a company name exactly as written — it has no concept
+            // of "is this a real company." In the literal-value SQL path a typo was forgiving: companyFilter's LIKE
             // just matched zero rows, "no data," mildly wrong but self-correcting next time. In the
             // formula-building path a typo gets baked PERMANENTLY into the formula text (and the
             // written company cell) — it doesn't fail once, it fails forever, since the formula
@@ -4787,35 +10648,76 @@ function applyRibbonView() {
             // picker's own `esc()` helper uses (taskpane.js, fnInsertBtn's click handler) — distinct
             // from escapeSqlLiteral, which escapes for SQL text, not formula text.
             const escFormulaText = (s) => String(s == null ? "" : s).replace(/"/g, '""');
+            // `=GIA.ENTITY(...)` template for TableGPT's entity path (tryBuildEntityFormulaFromQuery,
+            // further down) — Formula Picker's own dtFnBuildFormulaText builds the exact same string
+            // via its own local buildEntityFormula, but that one's declared inside a sibling closure
+            // (its DOM-conditional init block) this code has no access into, hence the second copy.
+            const buildEntityFormula = (entityType, entityName, metricName, period) =>
+                `=GIA.ENTITY("${escFormulaText(entityType)}","${escFormulaText(entityName)}","${escFormulaText(metricName)}","${escFormulaText(period)}")`;
             // One cell's formula — the simple 3/4-arg form (company, display name, period[, quarter])
             // whenever the metric is a known registry concept (matches the Formula picker's own
             // convention exactly, letting GIA.GET() resolve table/column lazily at Excel-eval time);
             // the explicit table/column override form otherwise (e.g. a column the LLM resolved that
-            // the registry doesn't know) — GIA.GET() already supports both. `companyArg` is either an
-            // unquoted cell reference (e.g. "A5") or an already-quoted literal string — the caller
-            // decides which, since that depends on whether the company column is being collapsed.
-            // `periodArg` is the SAME split: either a plain fiscal-year NUMBER, embedded literally
-            // (buildFormulaGridPivoted's own convention — each column there IS one fixed period,
-            // nothing in the row to reference instead), or an unquoted CELL REFERENCE string to this
-            // row's own Period column (buildFormulaGrid's convention) — whose "FY26"/"Q3 FY26" label
-            // text GIA.GET's own period-argument parsing now understands directly (see
-            // parseFiscalLabel in functions.js), so `quarterArg` is never passed alongside one; it
-            // only ever accompanies a literal numeric `periodArg`.
+            // the registry doesn't know), but ONLY when that table is still GIAStock_Data.dbo.* —
+            // GET() itself now rejects anything else outright (see functions.js's own
+            // isDefaultDatabaseTable check: it's deliberately scoped to financial metrics/companies
+            // only). A non-registry table OUTSIDE that database (e.g. Bulk/Block Deals' own
+            // GIAStock.dbo.bulk_block_record) has no live-formula equivalent to offer here at all —
+            // GIA.ENTITY()'s own period model (whatever that entity's own periods actually are, e.g.
+            // a calendar date) doesn't match this builder's fiscal-year/quarter period model either,
+            // so this returns "" (same as a literalNull metric) rather than ever writing a formula
+            // that's now guaranteed to error. `companyArg` is either an unquoted cell reference
+            // (e.g. "A5") or an already-quoted literal string — the caller decides which, since that
+            // depends on whether the company column is being collapsed. `periodArg` is the SAME
+            // split: either a plain fiscal-year NUMBER, embedded literally, or an unquoted CELL
+            // REFERENCE string to this row's own Period column (buildFormulaGrid's convention) —
+            // whose "FY26"/"Q3 FY26" label text GIA.GET's
+            // own period-argument parsing now understands directly (see parseFiscalLabel in
+            // functions.js), so `quarterArg` is never passed alongside one; it only ever accompanies
+            // a literal numeric `periodArg`.
+            const GET_DEFAULT_DATABASE_TABLE_RE = /^GIAStock_Data\.dbo\.[A-Za-z_][A-Za-z0-9_]*$/;
             const buildGetFormula = (companyArg, m, periodArg, quarterArg) => {
                 if (m.literalNull) return ""; // grain-mismatched metric — no data at this plan's grain, same blank the literal-value path shows
                 const quarterPart = (typeof periodArg === "number" && quarterArg) ? `,${quarterArg}` : "";
                 if (m.display) {
                     return `=GIA.GET(${companyArg},"${escFormulaText(m.display)}",${periodArg}${quarterPart})`;
                 }
+                if (!GET_DEFAULT_DATABASE_TABLE_RE.test(String(m.table || ""))) return "";
                 const cols = (Array.isArray(m.columns) && m.columns.length ? m.columns : [m.column]).join("|");
                 const quarterCell = typeof periodArg === "number" ? (quarterArg || "") : "";
                 return `=GIA.GET(${companyArg},"",${periodArg},${quarterCell},"${escFormulaText(m.table)}","${escFormulaText(cols)}")`;
             };
+
+            // A FIXED (non-axis) GET period -> the {periodArg, quarterArg} pair buildGetFormula
+            // above actually takes.
+            //
+            // buildLiveFormulaGrid used to inline `String(parseInt(raw, 10))` here. parseInt
+            // ("Q2 FY2025") is NaN, so a quarterly fixed period emitted `=GIA.GET(…,NaN)` —
+            // which isn't valid formula syntax at all, so the cell showed #NAME? with nothing
+            // to point at the period as the cause. parseInt("FY2025") is NaN too, so even an
+            // annual FY spelling broke the same way.
+            //
+            // The grammar is deliberately STRICT, and deliberately the same one as
+            // parseFiscalLabel in functions.js — the other end of this same wire, used when the
+            // period is an AXIS and the formula references the period cell's own label text —
+            // plus a bare year, which is what the Company suggestion list offers.
+            // dtFnV4NormalizeGridPeriod guarantees that anything stored on a grid period axis is
+            // in one of exactly these forms, so this is the INVERSE of that normalisation rather
+            // than a second, independently-drifting free-text period parser.
+            //
+            // Anything else is passed through QUOTED rather than coerced: GIA.GET then reports it
+            // as a GET_ERROR the user can read, instead of the formula itself being malformed.
+            const GRID_FIXED_PERIOD_RE = /^(?:Q([1-4])\s+)?(?:FY)?(\d{4})$/i;
+            const gridFixedGetPeriod = (raw) => {
+                const m = String(raw == null ? "" : raw).trim().match(GRID_FIXED_PERIOD_RE);
+                if (!m) return { periodArg: `"${escFormulaText(raw)}"`, quarterArg: null };
+                // A NUMBER, not a string: buildGetFormula only attaches the quarter when the
+                // period argument is numeric (a cell reference must never get one).
+                return { periodArg: parseInt(m[2], 10), quarterArg: m[1] ? parseInt(m[1], 10) : null };
+            };
             // Builds the "long" shape: one row per (company, period), one column per metric — the
             // SAME natural column order buildDeterministicQuery's own SELECT uses, so headers/
-            // titles/descriptions read the same regardless of which path produced the table. The
-            // skeleton-grid fast path's "periods across columns" layout uses a separate wide/pivoted
-            // builder (see tryGridSkeletonFastPath) that calls buildGetFormula directly instead.
+            // titles/descriptions read the same regardless of which path produced the table.
             //
             // Needs writeTarget (not just detResult) because each row's metric formulas reference
             // real cells by address rather than re-embedding a literal:
@@ -4903,53 +10805,184 @@ function applyRibbonView() {
                 };
             };
 
-            // The wide/pivoted counterpart to buildFormulaGrid above — one row per company, one
-            // column per the skeleton-grid fast path's own detected (metric, period) pair, matching
-            // a hand-drawn "periods across columns" layout instead of the default long shape. Mirrors
-            // pivotQueryResultByPeriodColumns's reshape, except it builds formulas straight from
-            // `pivotSpec` rather than reshaping an executed query's rows — there's no execution in
-            // the formula path at all. Only ever called with a pivotSpec tryGridSkeletonFastPath's
-            // own deterministic result produced (same companies/metrics source as buildFormulaGrid).
-            const buildFormulaGridPivoted = (detResult, pivotSpec, writeTarget) => {
-                if (!detResult || detResult.ranking || !pivotSpec || !Array.isArray(pivotSpec.pivotColumns) || !pivotSpec.pivotColumns.length) return null;
-                const companies = Array.isArray(detResult.companies) ? detResult.companies.filter(Boolean) : [];
-                if (!companies.length) return null;
-                const metricByOutputName = new Map((detResult.metrics || []).map((m) => [m.display || m.column, m]));
+            // Cell-ref-aware GIA.ENTITY() sibling of this file's two `buildEntityFormula`s (the
+            // Formula Picker's own local copy and TableGPT's — both stay untouched, since both
+            // their current callers are out of scope for the v4 rewrite and always fully-quote
+            // every argument). entityArg/metricArg/periodArg each follow buildGetFormula's own
+            // convention above: either a bare, unquoted cell address ("A5") or an
+            // already-quoted literal ("\"PMS Co\"") — the caller decides per argument, never this
+            // function.
+            const buildEntityFormulaCell = (entityType, entityArg, metricArg, periodArg) =>
+                `=GIA.ENTITY("${escFormulaText(entityType)}",${entityArg},${metricArg},${periodArg})`;
 
-                const collapseCompany = companies.length === 1;
-                const columns = [];
-                if (!collapseCompany) columns.push({ name: "CompName", type: "text" });
-                pivotSpec.pivotColumns.forEach((pc) => columns.push({ name: pc.label, type: "number" }));
+            // Generalizes buildFormulaGrid above beyond "companies x periods are always rows,
+            // metrics are always columns" to the Formula Picker v4 rewrite's own shape: ANY 2 of
+            // {entities, metrics, periods} can be the grid's row/column axes, with the 3rd
+            // inlined as a fixed literal into every formula — for both GIA.GET() (Company
+            // Financials) and GIA.ENTITY() (every other Tier-1 entity; see entity-registry.json's
+            // own formula_picker_v4 field). "entities" and "periods", whenever one of them is a
+            // row/column axis, are LIVE CELL REFERENCES — editing that header/row-label cell
+            // retargets every formula pointing at it, same property buildFormulaGrid already has
+            // for company/period. "metrics" is NEVER a cell reference, even when it IS a
+            // row/column axis — a metric's raw identity (the metricColumn string for
+            // GIA.ENTITY(), the metric name itself for GIA.GET()) is always baked into the
+            // formula at BUILD time, exactly like buildFormulaGrid's own metrics-as-columns
+            // precedent — specifically so the header/row-label TEXT can show a pretty display
+            // name (`metricLabels`) fully decoupled from whatever the formula's own literal
+            // argument needs to be (GIA.ENTITY()'s metricName argument is the RAW column, never
+            // the display label — same rule dtFnBuildFormulaText's "column-metric" branch
+            // already follows).
+            //
+            // spec: {
+            //   formulaKind: 'GET' | 'ENTITY',
+            //   entityType,             // literal entity-registry.json name (e.g. "PMS") — ENTITY only
+            //   rowsAxis,               // one of 'entities'|'metrics'|'periods'
+            //   colsAxis,               // same, or null for a single-column LIST instead of a 2D grid
+            //   axisValues,             // { entities: [...], metrics: [...], periods: [...] } — the
+            //                           // RAW value each axis's Set actually holds (metricColumn for
+            //                           // ENTITY types, the metric name for Company — always what the
+            //                           // formula itself needs, never a display label)
+            //   fixedVals,              // the 1 or 2 axes NOT in {rowsAxis, colsAxis} -> their single value
+            //   metricLabels,           // optional Map<rawMetricValue, displayLabel> for header/row-label
+            //                           // TEXT only — falls back to the raw value when absent
+            //   periodsAvailableForRow, // optional (metricRawValue) => Set<periodRawValue> | null —
+            //                           // Operational's per-metric period gaps; a cell whose own
+            //                           // (metric, period) pair isn't in that set renders blank
+            //                           // instead of a formula, the same "coverage gap" convention
+            //                           // GIA.GET() already has for Company Financials
+            // }
+            // Returns the exact same {title, description, columns, rows, singleCompanyName} shape
+            // buildFormulaGrid does, so writeDownloadedTableToSheet serves both unmodified.
+            const buildLiveFormulaGrid = (spec, writeTarget) => {
+                const { formulaKind, entityType, rowsAxis, colsAxis, axisValues, fixedVals, metricPeriods, metricLabels, periodsAvailableForRow } = spec;
+                const rowVals = axisValues && axisValues[rowsAxis];
+                if (!rowVals || !rowVals.length) return null;
+                const colVals = colsAxis ? axisValues[colsAxis] : [null];
 
-                const firstDataRow = writeTarget.row + QD_TABLE_META_ROWS + 1;
-                const companyColLetter = collapseCompany ? null : colLetter(writeTarget.col);
-                // Same "Company: X" meta-row cell reference as buildFormulaGrid's own collapsed
-                // case (see its comment) — period stays a literal here regardless, since each
-                // COLUMN in this pivoted shape is its own fixed period with no per-row cell (or
-                // single shared one) that could stand in for all of them at once.
-                const collapsedCompanyCellRef = collapseCompany
-                    ? `${colLetter(writeTarget.col + 1)}${writeTarget.row + QD_TABLE_META_ROWS}`
+                // A metric deliberately broken away from the table's one shared period (see
+                // dtFnV4GridMetricPeriodForMetric in the sandbox) — "" for every ordinary metric,
+                // and for every grid where the period is an axis rather than a fixed value.
+                const periodOverrideFor = (metricRaw) =>
+                    (metricPeriods && metricRaw != null && metricPeriods[metricRaw]) || "";
+
+                // "rowMetric" (Sector/Tier 2 only): each row value is a pre-paired {entity,
+                // metric, display} object, not a raw string — entity+metric are coupled by
+                // metric_type "row" itself (see entity-registry.json's own formula_picker_v4
+                // comment on it), so there's no independent cell to reference for either half.
+                //
+                // An overridden metric carries its own period IN ITS LABEL. The written sheet has
+                // nowhere else to say so — the period is inlined into each formula rather than
+                // read from a header cell — so without this two columns would read identically
+                // while returning different years.
+                const labelFor = (axis, val) => {
+                    if (axis === "rowMetric") return val.display;
+                    if (axis !== "metrics") return val;
+                    const base = (metricLabels && metricLabels.get(val)) || val;
+                    const over = periodOverrideFor(val);
+                    return over ? `${base} (${over})` : base;
+                };
+                const axisTitle = (axis) => (axis === "entities" ? "Entity" : axis === "metrics" || axis === "rowMetric" ? "Metric" : "Period");
+
+                // "entities" fixed at exactly one value gets the SAME compact "Company: X" meta
+                // row buildFormulaGrid/writeDownloadedTableToSheet already use for a single
+                // company — collapsed OUT of the grid entirely rather than repeating an
+                // always-identical column/argument on every row. "entities" is never the fixed
+                // axis AND a rows/cols axis at the same time (fixedVals only ever holds axes that
+                // are NOT rowsAxis/colsAxis, by construction), so this never conflicts with the
+                // row-label column below.
+                const collapseEntity = fixedVals && fixedVals.entities !== undefined;
+
+                const metaR0 = writeTarget.row;
+                const headerRow = metaR0 + QD_TABLE_META_ROWS + (collapseEntity ? 1 : 0);
+                const firstDataRow = headerRow + 1;
+                const rowLabelColLetter = colLetter(writeTarget.col);
+                const firstDataCol = writeTarget.col + 1;
+                const collapsedEntityCellRef = collapseEntity
+                    ? `${colLetter(writeTarget.col + 1)}${metaR0 + QD_TABLE_META_ROWS}`
                     : null;
 
-                const rows = companies.map((company, idx) => {
-                    const companyArg = collapseCompany ? collapsedCompanyCellRef : `${companyColLetter}${firstDataRow + idx}`;
-                    const row = [];
-                    if (!collapseCompany) row.push(company);
-                    pivotSpec.pivotColumns.forEach((pc) => {
-                        const m = metricByOutputName.get(pc.metricColumn);
-                        row.push(m ? buildGetFormula(companyArg, m, pc.fiscalYear, pc.quarterNo) : "");
+                const columns = [{ name: axisTitle(rowsAxis), type: "text" }];
+                colVals.forEach((cv) => columns.push({ name: colsAxis ? labelFor(colsAxis, cv) : "Value", type: "number" }));
+
+                const rows = [];
+                rowVals.forEach((rowVal, ri) => {
+                    const rowNum = firstDataRow + ri;
+                    const row = [labelFor(rowsAxis, rowVal)];
+                    colVals.forEach((colVal, ci) => {
+                        const entitiesRaw = rowsAxis === "rowMetric" ? rowVal.entity
+                            : rowsAxis === "entities" ? rowVal : colsAxis === "entities" ? colVal : (fixedVals || {}).entities;
+                        const metricsRaw = rowsAxis === "rowMetric" ? rowVal.metric
+                            : rowsAxis === "metrics" ? rowVal : colsAxis === "metrics" ? colVal : (fixedVals || {}).metrics;
+                        // The fixed period is per-METRIC when that metric was broken away from the
+                        // shared one — every cell under it, whichever axis the metric sits on.
+                        const periodsRaw = rowsAxis === "periods" ? rowVal
+                            : colsAxis === "periods" ? colVal
+                            : (periodOverrideFor(metricsRaw) || (fixedVals || {}).periods);
+
+                        if (periodsAvailableForRow) {
+                            const avail = periodsAvailableForRow(metricsRaw);
+                            if (avail && !avail.has(periodsRaw)) { row.push(""); return; }
+                        }
+
+                        const colLetterForThisCol = colLetter(firstDataCol + ci);
+                        const entityArg = rowsAxis === "entities" ? `${rowLabelColLetter}${rowNum}`
+                            : colsAxis === "entities" ? `${colLetterForThisCol}${headerRow}`
+                            : (collapseEntity ? collapsedEntityCellRef : `"${escFormulaText(entitiesRaw)}"`);
+                        // GIA.GET()'s period argument is a bare NUMBER when it's a fixed literal
+                        // (never quoted — e.g. `2025`, not `"2025"`), unlike GIA.ENTITY()'s own
+                        // period, which is always a quoted string. Only matters for the FIXED
+                        // case; a live cell reference is unquoted either way. A fixed QUARTERLY
+                        // period rides along as GIA.GET's separate quarter argument — see
+                        // gridFixedGetPeriod, which replaced the parseInt that turned every
+                        // quarter (and every FY spelling) into NaN.
+                        const fixedGet = (rowsAxis !== "periods" && colsAxis !== "periods" && formulaKind === "GET")
+                            ? gridFixedGetPeriod(periodsRaw)
+                            : null;
+                        const periodArg = rowsAxis === "periods" ? `${rowLabelColLetter}${rowNum}`
+                            : colsAxis === "periods" ? `${colLetterForThisCol}${headerRow}`
+                            : fixedGet ? fixedGet.periodArg : `"${escFormulaText(periodsRaw)}"`;
+
+                        row.push(formulaKind === "GET"
+                            // When the period is an AXIS, periodArg is a cell reference and the
+                            // quarter (if any) is carried by that cell's own "Q2 FY2025" label
+                            // text, which GIA.GET parses itself — so no quarter argument then.
+                            ? buildGetFormula(entityArg, { display: metricsRaw }, periodArg, fixedGet ? fixedGet.quarterArg : null)
+                            : buildEntityFormulaCell(entityType, entityArg, `"${escFormulaText(metricsRaw)}"`, periodArg));
                     });
-                    return row;
+                    rows.push(row);
                 });
 
-                const metricNames = Array.from(new Set(pivotSpec.pivotColumns.map((pc) => pc.metricColumn)));
-                const title = `${metricNames.slice(0, 3).join(", ")}${metricNames.length > 3 ? " + more" : ""} — `
-                    + `${companies.length === 1 ? companies[0] : `${companies.length} companies`}`;
-                const description = `${metricNames.join(", ")} for ${companies.join(", ")}, across ${pivotSpec.pivotColumns.length} periods. `
-                    + "Live GIA.GET() formulas — recalculates automatically.";
+                const rowsAxisValues = rowVals.map((v) => labelFor(rowsAxis, v));
+                const colsAxisValues = colsAxis ? colVals.map((v) => labelFor(colsAxis, v)) : null;
+                const fixedParts = Object.keys(fixedVals || {}).map((k) => labelFor(k, fixedVals[k]));
+                const title = `${rowsAxisValues.slice(0, 3).join(", ")}${rowsAxisValues.length > 3 ? " + more" : ""}`
+                    + (colsAxisValues ? ` x ${colsAxisValues.slice(0, 3).join(", ")}${colsAxisValues.length > 3 ? " + more" : ""}` : "");
+                // "for 2026" would be a plain untruth about an overridden metric, so the exceptions
+                // are named rather than letting the fixed period speak for the whole table.
+                const overrideNames = Object.keys(metricPeriods || {});
+                const exceptPart = overrideNames.length
+                    ? ` (except ${overrideNames.map((m) => `${(metricLabels && metricLabels.get(m)) || m}: ${metricPeriods[m]}`).join(", ")})`
+                    : "";
+                const description = `${axisTitle(rowsAxis)}${colsAxis ? ` x ${axisTitle(colsAxis)}` : ""}`
+                    + (fixedParts.length ? ` for ${fixedParts.join(", ")}` : "") + exceptPart
+                    + ". Live formulas — recalculates automatically.";
 
-                return { title: title.slice(0, 80), description, columns, rows, singleCompanyName: collapseCompany ? companies[0] : null };
+                return {
+                    title: title.slice(0, 80),
+                    description,
+                    columns,
+                    rows,
+                    singleCompanyName: collapseEntity ? fixedVals.entities : null,
+                };
             };
+
+            // The v4 sandbox's first render — see dtFnV4TriggerFreshInit's own comment, back
+            // where it's assigned, for why it waits until here rather than running inline at
+            // setup time. buildLiveFormulaGrid just above is the LAST of its own forward
+            // dependencies in source order (colLetter/blockAddress/buildGetFormula/
+            // buildEntityFormulaCell are all declared earlier still) — null if the v4 markup
+            // wasn't present to assign it in the first place (dtV4MissingEls.length check).
+            if (dtFnV4TriggerFreshInit) dtFnV4TriggerFreshInit();
 
             // Everything buildDeterministicQuery emits ends in exactly one ORDER BY, on its own
             // final line (every nested ROW_NUMBER() OVER (… ORDER BY …) is built inline, with no
@@ -5139,9 +11172,125 @@ function applyRibbonView() {
                     + "table's own REAL COLUMNS block above, and use more or different columns if the request "
                     + "genuinely needs them):\n" + lines.join("\n");
             };
+            // Column-display curation for tables that aren't company×period×metric financials and so
+            // never go through METRIC_REGISTRY/the Screener sheet at all (see tools/build-metric-
+            // registry.py — that sheet exists to consolidate the SAME financial metric spelled
+            // differently across annual/quarterly tables, which has no meaning for a plain list-of-
+            // events table like this one). Deliberately a SEPARATE, local-only mechanism: the Screener
+            // sheet is never the right place to hide a column, only to resolve/prioritise a metric's
+            // table. Every table here still exposes every real column to generateSqlFromSchemas (so a
+            // request that genuinely needs an "excluded" column still can) — this only tells it which
+            // ones are pure plumbing (an internal join key, a row id, a row-insertion audit stamp) with
+            // no analytical value, so a plain "list the recent deals" request doesn't surface them.
+            const TABLE_COLUMN_CURATION = {
+                "GIAStock.dbo.bulk_block_record": {
+                    exclude: ["id", "FINCODE", "DateInserted"],
+                    note: "UPD_TIME is the deal date — always include it, and default to ORDER BY UPD_TIME "
+                        + "DESC (most recent deal first) unless the request asks for a different order.",
+                },
+            };
+            const buildColumnCurationHint = (tables) => {
+                const lines = (Array.isArray(tables) ? tables : [])
+                    .map((t) => TABLE_COLUMN_CURATION[t] && [t, TABLE_COLUMN_CURATION[t]])
+                    .filter(Boolean)
+                    .map(([t, rule]) => `- ${t}: never put ${rule.exclude.map((c) => `"${c}"`).join(", ")} in the `
+                        + `SELECT list — internal plumbing with no analytical value (still fine to use in `
+                        + `WHERE/JOIN, e.g. the join key). ${rule.note || ""}`);
+                return lines.length
+                    ? `\n\nCOLUMN DISPLAY GUIDANCE (local curation, independent of the catalog/any metric registry):\n${lines.join("\n")}`
+                    : "";
+            };
+
+            // TableGPT's entity-registry.json resolution path — the GIA.ENTITY() counterpart to
+            // the rest of generateSql's GIA.GET()-shaped Company pipeline below. Called as the
+            // very FIRST thing generateSql does, before extractPlanAndTables ever runs, so a
+            // confident entity match never also pays for (or risks confusing) the Company
+            // extraction prompt. v1 scope only: one entity + one metric + one period per request
+            // (defaulting to "latest"), no ranges/rankings/multi-entity — see the plan.
+            //
+            // Returns null when the classifier didn't confidently match an entity type at all —
+            // the caller falls straight through to the unchanged Company pipeline in that case.
+            // Once the classifier HAS committed to one entity type, every other failure (unknown
+            // entity name, unknown metric, unknown period) returns a clean decline in the same
+            // {sql:"", tables_used:[], explanation} shape the Company pipeline's own declines use
+            // (see resolvePlanCompanies' call site) — never falls through to a second, Company-
+            // flavored decline, which would just be confusing after the classifier already said
+            // "this is a PMS question" (or Sector/F&O/etc).
+            const tryBuildEntityFormulaFromQuery = async (userQuery) => {
+                try {
+                    const classified = await classifyEntityRequest(userQuery);
+                    if (!classified || !classified.matched || classified.confidence !== "high" || !classified.entityType) return null;
+                    const entityTypes = await getEntityRegistry();
+                    const entityDef = entityTypes.find((e) => e.entity === classified.entityType);
+                    if (!entityDef) return null;
+                    const decline = (msg) => ({ sql: "", tables_used: [], explanation: msg });
+                    const success = (entityType, entityName, metricName, period) =>
+                        ({ sql: "", tables_used: [], explanation: "", entityFormula: { formula: buildEntityFormula(entityType, entityName, metricName, period), numberFormat: "General" } });
+                    const periodListExplanation = (subject, periods) =>
+                        `Couldn't match "${classified.periodText || "latest"}" to any available period for ${subject} — available periods include: ${periods.slice(0, 5).join(", ")}${periods.length > 5 ? ", …" : ""}.`;
+
+                    if (entityDef.metric_type === "row") {
+                        const matched = await resolveRowEntityAndMetric(entityDef, classified.entityNameText, classified.metricText);
+                        if (!matched) {
+                            return decline(`Couldn't find a ${entityDef.entity} metric matching "${[classified.entityNameText, classified.metricText].filter(Boolean).join(" / ")}" — check the spelling?`);
+                        }
+                        const periodsQuery = entityDef.ui_queries && entityDef.ui_queries.list_periods_for_metric;
+                        if (!periodsQuery || !periodsQuery.sql) return null;
+                        const sql = periodsQuery.sql.replace(/\{\{metricId\}\}/g, `'${escapeSqlLiteral(matched.metricId)}'`);
+                        const data = await runGeneratedSql(sql, null, "entity formula: row-metric periods");
+                        const periods = (data.rows || []).map((r) => String(r[0])).filter(Boolean);
+                        const period = resolveEntityPeriod(periods, classified.periodText);
+                        if (!period) return decline(periodListExplanation(matched.entityName, periods));
+                        return success(entityDef.entity, matched.entityName, matched.metricLabel, period);
+                    }
+
+                    if (entityDef.metric_type === "column") {
+                        const matchedEntity = await resolveEntityName(entityDef, classified.entityNameText);
+                        if (!matchedEntity) return decline(`Couldn't find a ${entityDef.entity} matching "${classified.entityNameText || ""}" — check the spelling?`);
+                        let metricColumn = null, metricLabel = null;
+                        const metricsQuery = entityDef.ui_queries && entityDef.ui_queries.list_available_metrics;
+                        if (metricsQuery && metricsQuery.sql) {
+                            const data = await runGeneratedSql(metricsQuery.sql, null, `entity formula: ${entityDef.entity} metrics`);
+                            const labels = (data.rows || []).map((r) => String(r[0] == null ? "" : r[0])).filter(Boolean);
+                            const bestLabel = pickBestFuzzyMatch(labels, classified.metricText, (l) => l);
+                            if (!bestLabel) return decline(`Couldn't find a metric matching "${classified.metricText || ""}" for ${entityDef.entity} — check the spelling?`);
+                            metricColumn = bestLabel; metricLabel = bestLabel;
+                        } else {
+                            const best = pickBestFuzzyMatch(entityDef.available_metrics || [], classified.metricText, (m) => m.label || m.column);
+                            if (!best) return decline(`Couldn't find a metric matching "${classified.metricText || ""}" for ${entityDef.entity} — check the spelling?`);
+                            metricColumn = best.column; metricLabel = best.label || best.column;
+                        }
+                        const periodsQuery = entityDef.ui_queries && entityDef.ui_queries.list_periods_for_entity;
+                        if (!periodsQuery || !periodsQuery.sql) return null;
+                        const sql = periodsQuery.sql.replace(/\{\{entityId\}\}/g, `'${escapeSqlLiteral(matchedEntity.id)}'`);
+                        const data2 = await runGeneratedSql(sql, null, "entity formula: entity periods");
+                        const periods = (data2.rows || []).map((r) => String(r[0])).filter(Boolean);
+                        const period = resolveEntityPeriod(periods, classified.periodText);
+                        if (!period) return decline(periodListExplanation(matchedEntity.name, periods));
+                        return success(entityDef.entity, matchedEntity.name, metricLabel, period);
+                    }
+
+                    if (entityDef.metric_type === "dynamic") {
+                        const matchedEntity = await resolveEntityName(entityDef, classified.entityNameText);
+                        if (!matchedEntity) return decline(`Couldn't find a ${entityDef.entity} matching "${classified.entityNameText || ""}" — check the spelling?`);
+                        const bestItem = await resolveDynamicEntityMetric(entityDef, matchedEntity.id, matchedEntity.name, classified.metricText);
+                        if (!bestItem) return decline(`Couldn't find a metric matching "${classified.metricText || ""}" for ${matchedEntity.name} — check the spelling, or it may not be covered in its dashboard data.`);
+                        const period = resolveEntityPeriod(bestItem.periodsFromJson, classified.periodText);
+                        if (!period) return decline(periodListExplanation(`${matchedEntity.name} / ${bestItem.display}`, bestItem.periodsFromJson || []));
+                        return success(bestItem.entityType, bestItem.entityName, bestItem.metricLabel, period);
+                    }
+
+                    return null;
+                } catch (e) {
+                    console.warn("[QueryData] entity formula resolution failed:", e.message);
+                    return null;
+                }
+            };
 
             const generateSql = async (userQuery, onProgress, clickTime) => {
                 currentTrace = []; // fresh trace for this question — see traceLLM/traceLookup above
+                const entityResult = await tryBuildEntityFormulaFromQuery(userQuery);
+                if (entityResult) return entityResult;
                 if (onProgress) onProgress("Picking the right table(s) and mapping your request…");
                 const tPlanStart = performance.now();
                 if (typeof clickTime === "number") {
@@ -5198,11 +11347,10 @@ function applyRibbonView() {
                     // "years" with a mixed values list — exactly what buildDeterministicQuery's own
                     // "every period table must share one grain" guard always declines (see its comment)
                     // and what standardizePlanMetrics can't fix either, since it pins every metric to
-                    // ONE grain's table from a single hint. Same retry tryGridSkeletonFastPath already
-                    // has for the identical shape coming from a hand-drawn sheet selection — without it,
-                    // this always fell straight to the freeform-LLM SQL fallback below, which has no
-                    // metrics/companies/period shape for generateBtn's own formula-grid gate to use, so
-                    // the table it wrote was always a hardcoded-value snapshot, never live formulas.
+                    // ONE grain's table from a single hint. Without this retry, this always fell
+                    // straight to the freeform-LLM SQL fallback below, which has no metrics/companies/
+                    // period shape for generateBtn's own formula-grid gate to use, so the table it
+                    // wrote was always a hardcoded-value snapshot, never live formulas.
                     if (!result && plan.period && plan.period.mode === "years" && Array.isArray(plan.period.values)
                         && plan.period.values.some((v) => v && v.quarter) && plan.period.values.some((v) => v && !v.quarter)) {
                         try {
@@ -5215,7 +11363,7 @@ function applyRibbonView() {
                 }
                 if (!result) {
                     if (onProgress) onProgress("Writing the SQL query…");
-                    result = await generateSqlFromSchemas(userQuery, schemaMarkdown, buildMetricShortlistHint(plan));
+                    result = await generateSqlFromSchemas(userQuery, schemaMarkdown, buildMetricShortlistHint(plan) + buildColumnCurationHint(tables));
                 }
                 console.log(`[QueryData timing] Stage 2 — TOTAL: ${(performance.now() - tStage2).toFixed(0)}ms`
                     + (typeof clickTime === "number" ? ` (${(performance.now() - clickTime).toFixed(0)}ms since the Download click)` : ""));
@@ -5243,7 +11391,7 @@ function applyRibbonView() {
                                 tables = revisedTables;
                                 plan = revisedPlan;
                                 if (onProgress) onProgress("Writing the SQL query…");
-                                result = await generateSqlFromSchemas(userQuery, revisedSchema);
+                                result = await generateSqlFromSchemas(userQuery, revisedSchema, buildMetricShortlistHint(revisedPlan) + buildColumnCurationHint(revisedTables));
                                 console.log(`[QueryData timing] Stage 2 revision retry — TOTAL: ${(performance.now() - tRevision).toFixed(0)}ms`);
                             }
                             // else: the revision's own schema fetch failed — keep the original decline
@@ -5261,30 +11409,64 @@ function applyRibbonView() {
             // it server-side (single SELECT/WITH statement only, no comments, a DDL/DML/admin
             // keyword blocklist, wrapped in a row-capped derived-table SELECT before execution —
             // see wallet.py) rather than trusting anything about it just because it came from here.
-            const runGeneratedSql = async (sql, userQuery, displayName, tablesUsed, title, description) => {
-                const { userId, isEnterprise, enterpriseId } = getWalletIdentity();
-                const res = await fetch(`${QUERY_DATA_WALLET_BASE_URL}/excel_run_query`, {
-                    method: "POST",
-                    headers: gapiHeaders({ "Content-Type": "application/json" }),
-                    body: JSON.stringify({
-                        user_id: isEnterprise ? null : (Number(userId) || null),
-                        enterprise_id: enterpriseId,
-                        sql,
-                        user_query: userQuery,
-                        display_name: displayName,
-                        // title/description let the backend mint a refresh token (see wallet.py)
-                        // — omitted entirely, the response just comes back without refresh_token.
-                        tables_used: tablesUsed || [],
-                        title: title || null,
-                        description: description || null,
-                    }),
-                });
-                if (!res.ok) {
-                    let detail = "";
-                    try { detail = (await res.json()).detail || ""; } catch (e) { /* body wasn't JSON */ }
-                    throw new Error(detail || `Server returned ${res.status}`);
-                }
-                return res.json();
+            // ONE request at a time, process-wide. This endpoint cannot reliably serve several
+            // simultaneous calls from the same session — a fact this file had already discovered
+            // three separate times and worked around locally each time (loadCatalogEntries' own
+            // templated-column loop, refreshAutofillSheet's metric+company loading, and
+            // fetchAllCompanyNames' pagination all say "deliberately sequential, NOT Promise.all").
+            // Those local fixes only hold WITHIN one feature, which left a whole class of failure
+            // untouched: two DIFFERENT features overlapping. Confirmed live — opening the Formula
+            // Picker's metric filter while refreshAutofillSheet was still paginating the company
+            // list in the background made the filter's own queries come back as flat 400s, with a
+            // generic "isn't valid SQL" detail, even for a trivially valid "SELECT COUNT(*)". The
+            // same filter worked when tried later, once startup had gone quiet, which is exactly
+            // what a concurrency limit looks like from the outside: nothing wrong with the SQL,
+            // only with when it was sent.
+            //
+            // Serializing HERE rather than at each call site makes the guarantee universal and
+            // unloseable — every present and future caller inherits it, and the existing local
+            // sequential loops simply become redundant rather than wrong. A slow query does now
+            // hold up the next one, which is the correct trade against a backend that answers
+            // concurrent calls with failures.
+            let qdSqlQueueTail = Promise.resolve();
+            const runGeneratedSql = (sql, userQuery, displayName, tablesUsed, title, description) => {
+                const send = async () => {
+                    // In the builder dialog this waits for the pane's identity push before the
+                    // first query goes out; in the pane it is an already-resolved promise and
+                    // costs one microtask. See dtFnV4IdentityReady.
+                    await dtFnV4IdentityReady;
+                    const { userId, isEnterprise, enterpriseId } = getWalletIdentity();
+                    const res = await fetch(`${QUERY_DATA_WALLET_BASE_URL}/excel_run_query`, {
+                        method: "POST",
+                        headers: gapiHeaders({ "Content-Type": "application/json" }),
+                        body: JSON.stringify({
+                            user_id: isEnterprise ? null : (Number(userId) || null),
+                            enterprise_id: enterpriseId,
+                            sql,
+                            user_query: userQuery,
+                            display_name: displayName,
+                            // title/description let the backend mint a refresh token (see wallet.py)
+                            // — omitted entirely, the response just comes back without refresh_token.
+                            tables_used: tablesUsed || [],
+                            title: title || null,
+                            description: description || null,
+                        }),
+                    });
+                    if (!res.ok) {
+                        let detail = "";
+                        try { detail = (await res.json()).detail || ""; } catch (e) { /* body wasn't JSON */ }
+                        throw new Error(detail || `Server returned ${res.status}`);
+                    }
+                    return res.json();
+                };
+                // Queued behind whatever is already in flight, and started whether that one
+                // succeeded or failed (hence the same handler for both) — one call's failure must
+                // never strand every later call behind a rejected link in the chain.
+                const result = qdSqlQueueTail.then(send, send);
+                // The tail itself must never reject, or an unhandled rejection surfaces here for a
+                // failure the real caller is already handling through `result`.
+                qdSqlQueueTail = result.then(() => {}, () => {});
+                return result;
             };
 
             // Renders the full trajectory for one question — every LLM call's exact system/user
@@ -5329,271 +11511,16 @@ function applyRibbonView() {
             // rendered HTML — not hardcoded, so treated as untrusted.
             const escapeHtml = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-            // ── Using a hand-built Excel selection as the query input ──
-            // Lets a user build a table skeleton directly in cells (company/metric labels, a
-            // column of years, blank cells where data should go) instead of typing a sentence —
-            // select it and press Download. Detected LIVE via polling rather than a native
-            // Excel.Worksheet.onSelectionChanged listener: that event has to be registered on
-            // EVERY worksheet individually, plus a worksheets.onAdded listener to catch new ones,
-            // with nothing like it anywhere in this file to build on — a lightweight poll avoids
-            // all of that cross-sheet bookkeeping for one simple address-changed check.
+            // ── Detecting the current Excel selection ──
+            // Drives the composer's "what's selected" readout and the Formula Picker's own
+            // click-a-cell capture (dtFnCaptureArmedCell, below) — detected LIVE via polling
+            // rather than a native Excel.Worksheet.onSelectionChanged listener: that event has to
+            // be registered on EVERY worksheet individually, plus a worksheets.onAdded listener to
+            // catch new ones, with nothing like it anywhere in this file to build on — a
+            // lightweight poll avoids all of that cross-sheet bookkeeping for one simple
+            // address-changed check.
             let gridSelectionPollTimer = null;
-            let gridQueryModeActive = false; // true while the textarea is swapped for the selection preview
-            let cachedGridQueryText = null; // the synthesized request text generateBtn uses when active
-            let cachedGridSelectionAnchor = null; // {sheetName, row, col, rows, cols} — the detected selection's top-left + full extent — frozen into gridAnchor at Download-click time
-            let cachedGridTextRows = null; // the raw 2D cell text — what the code-side skeleton resolver (below) classifies, cell by cell
             let lastSeenGridSelectionAddress = undefined; // undefined = never checked yet; "" counts as a real "no address" result
-            const GRID_SELECTION_MAX_CELLS = 500;
-            // ── Skeleton preview — resolved ONCE per qualifying selection (see computeSkeletonPreview
-            // below, kicked off from checkGridSelectionOnce), not on every poll tick: tryGridSkeletonFastPath
-            // can do real network/LLM work (company-name resolution, schema loads, and a genuine LLM
-            // call on its own fallback path), so this only ever runs again when the selection's
-            // ADDRESS actually changes — the same guard checkGridSelectionOnce already applies before
-            // calling it. #dtSkeletonInsertBtn (shown via setInsertReady once this is READY) reuses
-            // this cached result directly instead of re-resolving blind, so what gets written always
-            // matches exactly what was previewed.
-            let skeletonPreviewResult = null; // the resolved {sql, metrics, companies, ...} once ready, or null
-            let skeletonPreviewAddress = null; // which selection address skeletonPreviewResult belongs to
-            let skeletonPreviewSeq = 0; // discards a stale resolution if the selection moved again mid-flight
-            const renderSkeletonPreview = (state, text) => {
-                if (!skeletonPreviewEl || !skeletonPreviewTextEl) return;
-                if (!state) { skeletonPreviewEl.style.display = "none"; return; }
-                skeletonPreviewEl.className = `dt-skeleton-preview ${state}`;
-                skeletonPreviewTextEl.textContent = text;
-                skeletonPreviewEl.style.display = "flex";
-            };
-            // The actual mini TABLE preview — replaces the plain text box above, once a grid resolves
-            // cleanly enough for buildFormulaGrid/buildFormulaGridPivoted to produce real
-            // columns/rows. Reuses those two builders verbatim (same shape that will actually get
-            // WRITTEN — collapsed single-company column, pivoted layout, etc.) rather than a second,
-            // separate "what does this look like" guess. A cell whose value is a live formula shows a
-            // small "ƒx" badge (the formula text itself is a technical detail for a preview, not
-            // something worth rendering raw) with the real formula as its title/tooltip; a plain
-            // label (company/period) renders as-is.
-            const renderSkeletonPreviewTable = (grid) => {
-                if (!skeletonPreviewTableEl) return;
-                if (!grid) { skeletonPreviewTableEl.style.display = "none"; skeletonPreviewTableEl.innerHTML = ""; return; }
-                const theadCells = grid.columns.map((c) => `<th>${escapeHtml(c.name)}</th>`).join("");
-                const bodyRows = grid.rows.map((row) => {
-                    const cells = row.map((val, i) => {
-                        const isNumberCol = grid.columns[i] && grid.columns[i].type === "number";
-                        const isFormula = typeof val === "string" && val.startsWith("=");
-                        const display = isFormula ? `<span class="dt-skeleton-preview-fx" title="${escapeHtml(val)}">ƒx</span>` : escapeHtml(val);
-                        return `<td${isNumberCol ? ' class="num"' : ""}>${display}</td>`;
-                    }).join("");
-                    return `<tr>${cells}</tr>`;
-                }).join("");
-                skeletonPreviewTableEl.innerHTML = `<table><thead><tr>${theadCells}</tr></thead><tbody>${bodyRows}</tbody></table>`;
-                skeletonPreviewTableEl.style.display = "block";
-            };
-            // Standalone — a skeleton drawn directly in the sheet needs no AI/chat involvement, so
-            // it gets its OWN button (see its own HTML comment) rather than relabeling the
-            // composer's shared Send button into double duty the way this used to.
-            const dtSkeletonInsertBtn = document.getElementById("dtSkeletonInsertBtn");
-            const dtSkeletonInsertStatusEl = document.getElementById("dtSkeletonInsertStatus");
-            const setInsertReady = (ready) => {
-                if (dtSkeletonInsertBtn) dtSkeletonInsertBtn.style.display = ready ? "" : "none";
-                if (!ready && dtSkeletonInsertStatusEl) dtSkeletonInsertStatusEl.style.display = "none";
-            };
-            // Writes the already-previewed skeleton grid (skeletonPreviewResult) straight to the
-            // sheet, at the exact selection it was previewed from (cachedGridSelectionAnchor) —
-            // same build/write calls generateBtn's own grid-skeleton branch makes, just without
-            // ANY of that path's chat involvement (no dockChatPanel, no bridge.narrate, no intent
-            // triage): this is a direct, local action, reported with its own status line instead
-            // of a chat message.
-            const insertSkeletonFormulaGrid = async () => {
-                if (!skeletonPreviewResult || !cachedGridSelectionAnchor) return;
-                const result = skeletonPreviewResult;
-                const gridAnchor = cachedGridSelectionAnchor;
-                if (dtSkeletonInsertBtn) dtSkeletonInsertBtn.disabled = true;
-                if (dtSkeletonInsertStatusEl) dtSkeletonInsertStatusEl.style.display = "none";
-                // This path had no observable trace at all before — reported live: a table got
-                // written with every value cell blank, with no way for either side to see the SQL
-                // that produced it or whether the backend actually returned any rows. currentTrace
-                // was already reset for this exact selection back in computeSkeletonPreview (the
-                // call that actually ran tryGridSkeletonFastPath); `outcome` here is appended to
-                // that same trace at save time below, same shape generateBtn's own click handler
-                // already logs for the typed-text path.
-                let outcome = "(ended before any outcome was recorded)";
-                try {
-                    // Build the live-formula grid FIRST, BEFORE touching the sheet at all. This
-                    // used to clear the user's full typed skeleton first and build the grid only
-                    // afterward — reported live: a layout buildFormulaGrid[Pivoted] can't express
-                    // (one metric summed across quarters into an annual figure while another is
-                    // annual-only with its quarterly cell deliberately left blank — the same shape
-                    // computeSkeletonPreview's own "resolved, but not into a shape buildFormulaGrid
-                    // can build" branch already shows a plain-text summary for instead of a formula
-                    // preview, which is the tell that THIS build was always going to decline too)
-                    // threw after the clear had already run, leaving the sheet blank with nothing
-                    // written in its place. Build (and, on the fallback below, fetch) the
-                    // replacement before clearing anything, so a failure at either step leaves the
-                    // user's original skeleton untouched.
-                    const grid = result.pivotSpec
-                        ? buildFormulaGridPivoted(result, result.pivotSpec, gridAnchor)
-                        : buildFormulaGrid(result, gridAnchor);
-                    if (grid) {
-                        if (gridAnchor.rows && gridAnchor.cols) {
-                            await clearTableBlock(gridAnchor.sheetName, gridAnchor.row - 1, gridAnchor.col - 1, gridAnchor.rows, gridAnchor.cols);
-                        }
-                        const singleCompanyInfo = grid.singleCompanyName ? { companyName: grid.singleCompanyName } : null;
-                        const metaRows = QD_TABLE_META_ROWS + (singleCompanyInfo ? 1 : 0);
-                        const neededRows = grid.rows.length + 1 + metaRows; // +1 header
-                        const sheetName = await writeDownloadedTableToSheet(grid, gridAnchor, singleCompanyInfo, true);
-                        const whereText = `"${sheetName}" at ${blockAddress(gridAnchor.row, gridAnchor.col, neededRows, grid.columns.length)} (overwrote the table you selected)`;
-                        const msg = `Wrote ${grid.rows.length} live formula row${grid.rows.length === 1 ? "" : "s"} to ${whereText}.`;
-                        outcome = `FORMULA TABLE — ${msg}\n(SQL would have been:\n${result.sql})`;
-                        if (dtSkeletonInsertStatusEl) {
-                            dtSkeletonInsertStatusEl.className = "fb-status ok";
-                            dtSkeletonInsertStatusEl.textContent = msg;
-                            dtSkeletonInsertStatusEl.style.display = "block";
-                        }
-                        return;
-                    }
-                    // buildFormulaGrid[Pivoted] declined — same fallback generateBtn's own click
-                    // handler already has for this exact case (see its own comment there), missing
-                    // here until now: run the SQL that's already been generated and write the
-                    // literal values it returns instead of giving up outright.
-                    if (!result.sql) throw new Error("Couldn't build a table for this layout.");
-                    outcome = `SQL generated:\n${result.sql}\n\nExplanation: ${result.explanation || "(none given)"}\nTables used: ${(result.tables_used || []).join(", ") || "(none)"}`;
-                    let data = await runGeneratedSql(result.sql, cachedGridQueryText, (cachedGridQueryText || "").slice(0, 31), result.tables_used, result.title, result.description);
-                    if (result.pivotSpec) data = pivotQueryResultByPeriodColumns(data, result.pivotSpec);
-                    data.title = result.title || (cachedGridQueryText || "").slice(0, 60);
-                    const singleCompanyInfo = detectSingleCompanyColumn(data);
-                    const metaRows = QD_TABLE_META_ROWS + (singleCompanyInfo ? 1 : 0);
-                    const neededRows = (data.rows?.length || 0) + 1 + metaRows; // +1 header
-                    const neededCols = Math.max(singleCompanyInfo ? 2 : 1, (data.columns?.length || 1) - (singleCompanyInfo ? 1 : 0));
-                    if (gridAnchor.rows && gridAnchor.cols) {
-                        await clearTableBlock(gridAnchor.sheetName, gridAnchor.row - 1, gridAnchor.col - 1, gridAnchor.rows, gridAnchor.cols);
-                    }
-                    const sheetName = await writeDownloadedTableToSheet(data, gridAnchor, singleCompanyInfo);
-                    const whereText = `"${sheetName}" at ${blockAddress(gridAnchor.row, gridAnchor.col, neededRows, neededCols)} (overwrote the table you selected)`;
-                    const msg = `Wrote ${data.row_count.toLocaleString()} row${data.row_count === 1 ? "" : "s"} to ${whereText}.`;
-                    // Confirmed only AFTER this write: a table whose cells are all blank still
-                    // reports a non-zero row_count (the backend returned that many rows, each full
-                    // of nulls) — row_count alone can't tell "the table is actually blank" apart
-                    // from "the table is actually full", which is exactly the gap that made that
-                    // report impossible to diagnose from the status line alone. Recorded in the
-                    // trace so the next one is: how many of the fetched rows' own cells came back
-                    // null, out of how many data cells total (header/meta rows excluded).
-                    const totalDataCells = (data.rows || []).reduce((n, r) => n + r.length, 0);
-                    const blankDataCells = (data.rows || []).reduce((n, r) => n + r.filter((v) => v === null || v === undefined || v === "").length, 0);
-                    outcome += `\n\nEXECUTION: success — ${data.row_count} row(s) written to ${whereText}. ${blankDataCells}/${totalDataCells} returned data cell(s) were null/blank.`;
-                    if (dtSkeletonInsertStatusEl) {
-                        dtSkeletonInsertStatusEl.className = blankDataCells > 0 && blankDataCells === totalDataCells ? "fb-status err" : "fb-status ok";
-                        dtSkeletonInsertStatusEl.textContent = blankDataCells > 0 && blankDataCells === totalDataCells
-                            ? `Wrote the table to ${whereText}, but every value came back blank from the query — the SQL ran, it just didn't match the data you expected. Check the console's [QueryData trace] for the generated SQL.`
-                            : msg;
-                        dtSkeletonInsertStatusEl.style.display = "block";
-                    }
-                } catch (e) {
-                    console.warn("[QueryData] skeleton insert failed:", e.message);
-                    outcome = `ERROR: ${e.message}`;
-                    if (dtSkeletonInsertStatusEl) {
-                        dtSkeletonInsertStatusEl.className = "fb-status err";
-                        dtSkeletonInsertStatusEl.textContent = e.message || "Couldn't insert the formulas — please try again.";
-                        dtSkeletonInsertStatusEl.style.display = "block";
-                    }
-                } finally {
-                    // See computeSkeletonPreview's own comment on currentTrace — this path had NO
-                    // way to inspect the generated SQL/LLM calls before this. Labeled with
-                    // cachedGridQueryText (the skeleton's own synthesized description) since there's
-                    // no typed question here to use instead.
-                    if (currentTrace) saveQueryDataTrace(formatQueryDataTrace(cachedGridQueryText || "(skeleton insert)", currentTrace, outcome), cachedGridQueryText || "(skeleton insert)");
-                    if (dtSkeletonInsertBtn) dtSkeletonInsertBtn.disabled = false;
-                    exitGridQueryMode();
-                }
-            };
-            if (dtSkeletonInsertBtn) dtSkeletonInsertBtn.addEventListener("click", insertSkeletonFormulaGrid);
-            const computeSkeletonPreview = async (address, textRows, fallbackQueryText) => {
-                const seq = ++skeletonPreviewSeq;
-                skeletonPreviewResult = null;
-                skeletonPreviewAddress = null;
-                setInsertReady(false);
-                renderSkeletonPreviewTable(null);
-                renderSkeletonPreview("loading", "Reading your selection…");
-                // Fresh trace for THIS selection, same spirit as generateSql's own reset — this is
-                // the one spot that actually calls tryGridSkeletonFastPath for a skeleton (Insert
-                // just reuses the cached skeletonPreviewResult, see insertSkeletonFormulaGrid),
-                // so it's the only place that can capture the LLM calls/SQL this layout produced.
-                // This whole path had NO tracing before — "the table came out blank" was reported
-                // with the generated SQL unobservable from either side; saveQueryDataTrace at
-                // Insert time (below) now has something real to write out.
-                currentTrace = [];
-                let result = null;
-                try {
-                    result = await tryGridSkeletonFastPath(textRows, fallbackQueryText, () => {});
-                } catch (e) {
-                    console.warn("[QueryData] skeleton preview failed:", e.message);
-                }
-                // This is the ONLY place that runs the skeleton's own LLM calls — Insert
-                // (insertSkeletonFormulaGrid) just reuses this cached result and makes no LLM call
-                // of its own, so this is also the only place real OpenRouter cost for this whole
-                // flow is ever incurred. It was never flushed from here at all: generateBtn's typed
-                // path is the one spot in the file that calls flushQueryDataCost, so every preview
-                // computed while dragging a selection around — Insert clicked afterward or not —
-                // left real cost sitting in the shared qdPendingCostUsd pool, un-deducted, to either
-                // be silently absorbed for good or get dumped onto some unrelated LATER typed
-                // question's bill whenever that next ran flushQueryDataCost. Flushed here,
-                // unconditionally, before the seq check below, so a superseded preview (the user
-                // moved on before this resolved) still gets billed for the call that already ran —
-                // same principle as generateBtn's own flush running in a `finally` regardless of
-                // outcome.
-                flushQueryDataCost(fallbackQueryText);
-                if (seq !== skeletonPreviewSeq) return; // a newer selection already superseded this
-                if (!result || !result.sql) {
-                    renderSkeletonPreview("err", (result && result.explanation) || "Couldn't make sense of this layout yet — press Send to try the full request anyway.");
-                    return;
-                }
-                skeletonPreviewResult = result;
-                skeletonPreviewAddress = address;
-                // Dummy writeTarget — only ever used here to shape a multi-company row's company-cell
-                // REFERENCE (e.g. "A2"), never actually written anywhere, so where it points doesn't
-                // matter for a preview; the real target is computed fresh at Insert time regardless.
-                const grid = result.pivotSpec
-                    ? buildFormulaGridPivoted(result, result.pivotSpec, { row: 1, col: 1 })
-                    : buildFormulaGrid(result, { row: 1, col: 1 });
-                if (grid) {
-                    renderSkeletonPreview(null); // the table itself replaces this text box
-                    renderSkeletonPreviewTable(grid);
-                } else {
-                    // Resolved, but not into a shape buildFormulaGrid can build (e.g. a ranking/
-                    // aggregate request) — no table to show, fall back to the plain-text summary.
-                    renderSkeletonPreview("ready", result.description || result.title || "Ready — press Insert to write the formulas.");
-                }
-                setInsertReady(true);
-            };
-            const exitGridQueryMode = () => {
-                gridQueryModeActive = false;
-                cachedGridQueryText = null;
-                cachedGridSelectionAnchor = null;
-                cachedGridTextRows = null;
-                skeletonPreviewSeq++; // invalidate any in-flight computeSkeletonPreview for the selection just left
-                skeletonPreviewResult = null;
-                skeletonPreviewAddress = null;
-                renderSkeletonPreview(null);
-                renderSkeletonPreviewTable(null);
-                setInsertReady(false);
-                // Download itself is the one shared submit button for both modes — only the hint
-                // next to it toggles, since "or select headers" doesn't make sense once a selection
-                // is already the thing actually being used. The composer's own selection indicator
-                // (#dtComposerSelection) is independent of this — it keeps reflecting whatever's
-                // currently selected regardless of whether it qualifies as a skeleton.
-                queryHint.style.display = "flex";
-                updateInputModeDimming();
-            };
-
-            // Wraps the selected grid's own text in a short framing sentence rather than hand-
-            // parsing the layout (which axis is years, which is metrics, which row is companies) —
-            // that parsing would be brittle the moment a user's layout differs even slightly. The
-            // SAME extractPlanAndTables/generateSql pipeline already reads free text for exactly
-            // this (companies/period/metrics) — this just gives it a grid dump instead of a
-            // sentence, costing nothing new architecturally.
-            const describeGridSelectionAsQuery = (addressLabel, gridText) =>
-                `The user has laid out the following table directly in Excel (${addressLabel}), to describe `
-                + "exactly what they want. Rows are separated by newlines, columns by \" | \". Treat this "
-                + "layout as the request: infer the named compan(ies), the requested metrics, and the "
-                + "period/year range it implies.\n\n" + gridText;
-
             // One poll tick: a CHEAP read first (address/dimensions only); the fuller .text read
             // only runs when the address actually changed, so steady-state cost is one tiny
             // Excel.run regardless of how long a selection sits still.
@@ -5610,26 +11537,21 @@ function applyRibbonView() {
                 if (gridSelectionPollInFlight || qdExcelBusy > 0 || qdPaneHidden) return;
                 gridSelectionPollInFlight = true;
                 try {
-                    let address = null, rowIndex = 0, colIndex = 0, rowCount = 0, columnCount = 0, isSingleMergedCell = false, sheetName = null;
+                    let address = null, rowCount = 0, columnCount = 0, isSingleMergedCell = false, sheetName = null;
                     await Excel.run(async (context) => {
                         const range = context.workbook.getSelectedRange();
-                        range.load("address,rowIndex,columnIndex,rowCount,columnCount");
-                        // A merged cell (e.g. this feature's own table title/description row, merged
-                        // across the table's full width) reports rowCount/columnCount as its WHOLE
-                        // merged extent, not "1 cell" — confirmed live: clicking a 3-column-wide
-                        // merged title cell slipped past the single-cell check below and got
-                        // mistaken for a hand-built multi-cell skeleton. If the entire selection is
+                        range.load("address,rowCount,columnCount");
+                        // A merged cell reports rowCount/columnCount as its WHOLE merged extent,
+                        // not "1 cell" — confirmed live: clicking a 3-column-wide merged cell
+                        // slipped past the single-cell check below. If the entire selection is
                         // exactly one merged area, it's functionally one cell regardless of its
                         // reported row/column span.
                         const mergedAreas = range.getMergedAreasOrNullObject();
                         mergedAreas.load("address,isNullObject");
-                        // Read here too (not just in the second Excel.run below) so the known-table
-                        // overlap check further down — and its early return — can run BEFORE paying
-                        // for that second, heavier sync at all.
                         const sheet = context.workbook.worksheets.getActiveWorksheet();
                         sheet.load("name");
                         await context.sync();
-                        address = range.address; rowIndex = range.rowIndex; colIndex = range.columnIndex;
+                        address = range.address;
                         rowCount = range.rowCount; columnCount = range.columnCount;
                         isSingleMergedCell = !mergedAreas.isNullObject && mergedAreas.address === range.address;
                         sheetName = sheet.name;
@@ -5638,57 +11560,15 @@ function applyRibbonView() {
                     lastSeenGridSelectionAddress = address;
 
                     // Composer's own "what's selected" readout — same wording DataGPT's indicator
-                    // uses, and shown for ANY selection (not just ones that qualify as a skeleton
-                    // below), so it stays purely informational.
+                    // uses, shown for any selection, purely informational.
                     const cellPart = address.includes("!") ? address.slice(address.indexOf("!") + 1) : address;
                     const isSingularCell = (rowCount === 1 && columnCount === 1) || isSingleMergedCell;
                     renderDtComposerSelection(isSingularCell ? `Cell ${cellPart} selected` : `Cell range ${cellPart} selected`);
 
                     // A single clicked cell feeds the Formula picker, when one of its fields is
-                    // armed — before the skeleton checks below, which discard single cells outright.
-                    // Awaited (not fired off) so its own Excel read stays inside this tick's
+                    // armed. Awaited (not fired off) so its own Excel read stays inside this tick's
                     // in-flight guard rather than racing the next one.
                     if (isSingularCell && dtFnCaptureArmedCell) await dtFnCaptureArmedCell(sheetName, cellPart);
-
-                    const tooSmall = (rowCount <= 1 && columnCount <= 1) || isSingleMergedCell;
-                    const tooBig = rowCount * columnCount > GRID_SELECTION_MAX_CELLS;
-                    if (tooSmall || tooBig) { if (gridQueryModeActive) exitGridQueryMode(); return; }
-
-                    // (The autofill dropdown itself follows the ACTIVE sheet — see
-                    // moveAutofillToSheet, driven by the active-sheet poll below, not this one — so
-                    // there's nothing to do here for it specifically.)
-                    let textRows = null;
-                    await Excel.run(async (context) => {
-                        const range = context.workbook.getSelectedRange();
-                        range.load("text");
-                        await context.sync();
-                        textRows = range.text;
-                    });
-                    const hasContent = (textRows || []).some((row) => row.some((v) => v !== "" && v !== null && v !== undefined));
-                    if (!hasContent) { if (gridQueryModeActive) exitGridQueryMode(); return; } // blank selection — the OTHER existing use (picking a destination), leave it alone
-
-                    const gridText = textRows.map((row) => row.join(" | ")).join("\n");
-                    cachedGridQueryText = describeGridSelectionAsQuery(address, gridText);
-                    // rows/cols (the FULL selected skeleton's own extent) ride along here too — not
-                    // just its top-left — so the write path below can clear the whole thing before
-                    // writing the real result into it, rather than only whatever cells the actual
-                    // (possibly narrower/shorter) result happens to overwrite. See the comment where
-                    // this is used, at generateBtn's own click handler.
-                    cachedGridSelectionAnchor = { sheetName, row: rowIndex + 1, col: colIndex + 1, rows: rowCount, cols: columnCount };
-                    cachedGridTextRows = textRows;
-                    gridQueryModeActive = true;
-                    queryHint.style.display = "none";
-                    closeQueryHintPreviewNow(); // no dangling-open popover once its own trigger is hidden
-                    updateInputModeDimming();
-                    // Auto-navigate to the Skeleton page the moment a qualifying selection is made —
-                    // by request, but only FROM the main page: the user is actively on TableGPT or
-                    // Formula Picker, a selection they make there for some other reason (e.g. picking
-                    // a cell for Formula Picker's own armed fields) shouldn't yank them away from it.
-                    if (currentWizardPage === "main") showWizardPage("skeleton");
-                    // Fire-and-forget — this poll tick doesn't wait on it (tryGridSkeletonFastPath can
-                    // take a real network/LLM round trip), it just kicks the preview off and moves on;
-                    // the result lands via renderSkeletonPreview/setInsertReady whenever it resolves.
-                    computeSkeletonPreview(address, textRows, cachedGridQueryText);
                 } catch (e) {
                     // getSelectedRange() throws outright for a multi-area (Ctrl+click) selection —
                     // nothing valid to show in that case, so the indicator just hides rather than
@@ -5762,660 +11642,39 @@ function applyRibbonView() {
             startGridSelectionPolling();
             startActiveSheetPolling(); checkActiveSheetOnce();
 
-            // ── Skeleton-grid fast path — skip the LLM when every value is already known ──
-            // When the user built the skeleton using the metric/company autofill dropdown
-            // (QDAutofillNames, above), we already have the exact canonical company name,
-            // the exact column name AND its source table for each metric, and the period axis
-            // (however it's written) parses with plain string rules — no model needed at all for
-            // the common case. Classifies by VALUE, not position, so ANY arrangement of the
-            // skeleton works (companies down a column, metrics across a row, periods anywhere) —
-            // nothing here assumes a fixed shape, unlike an earlier draft of this feature.
-
-            // A small set of structural/header words a user's own "Company"/"Metrics" labels are
-            // expected to use — skipped outright, wherever they appear, so they're never mistaken
-            // for an unresolved value needing the LLM's attention.
-            const GRID_LABEL_WORDS = new Set(["company", "companies", "metric", "metrics", "period", "periods", "year", "years", "quarter", "quarters"]);
-            // Indian FY convention used throughout this feature: a 2-digit year "26" means 2026 —
-            // read as a FISCAL year by the FY/quarter patterns below, and as a CALENDAR year by the
-            // month-year one (same arithmetic either way, different meaning at the call site).
-            const resolveTwoDigitFY = (yy) => (yy.length === 2 ? 2000 + parseInt(yy, 10) : parseInt(yy, 10));
-            // Calendar month -> which fiscal quarter it falls in, and whether that quarter's fiscal
-            // year is the calendar year itself (Jan-Mar) or the next one (Apr-Dec). Deliberately
-            // covers all TWELVE months, not just the quarter-END months the database happens to
-            // store (Jun/Sep/Dec/Mar): "Oct 2025" is a perfectly natural way to name Q3 FY26, and
-            // the whole point of this parser is to not make the user type a canonical form. Agrees
-            // exactly with literalPeriodValue/parseLiteralPeriodValue's own Jun->Q1, Sep->Q2,
-            // Dec->Q3, Mar->Q4 mapping, so a month-year typed here and the literal those two build
-            // for the same quarter always round-trip to each other.
-            const MONTH_TO_FISCAL_QUARTER = {
-                jan: { quarterNo: 4, fyOffset: 0 }, feb: { quarterNo: 4, fyOffset: 0 }, mar: { quarterNo: 4, fyOffset: 0 },
-                apr: { quarterNo: 1, fyOffset: 1 }, may: { quarterNo: 1, fyOffset: 1 }, jun: { quarterNo: 1, fyOffset: 1 },
-                jul: { quarterNo: 2, fyOffset: 1 }, aug: { quarterNo: 2, fyOffset: 1 }, sep: { quarterNo: 2, fyOffset: 1 },
-                oct: { quarterNo: 3, fyOffset: 1 }, nov: { quarterNo: 3, fyOffset: 1 }, dec: { quarterNo: 3, fyOffset: 1 },
-            };
-            // Parses ONE cell's text into a period value — { fiscalYear, quarter } (quarter null
-            // for an annual token) or { rangeCount } — or null if it matches none of these. Used
-            // for the fast, local pass (classifyGridCells), as the exact shape the scoped LLM call
-            // (resolveGridTermsOrNull) is asked to produce for a period phrase these patterns don't
-            // cover.
-            //
-            // Accepts the ways people actually write a quarter rather than one canonical spelling:
-            // q4fy26, Q4 FY26, Q4-FY2026, 4QFY26, FY26Q4, Q4 2026, 2026-Q4, Quarter 4 FY26,
-            // Sep2025, Sep-25, September 2025, Oct 2025. Separators are collapsed up front, so
-            // each pattern below only has to describe the PARTS, never every way of punctuating
-            // between them.
-            const parsePeriodToken = (text) => {
-                const s = String(text || "").trim();
-                if (!s) return null;
-                const compact = s.replace(/[\s'’_\-/.,]+/g, "").toLowerCase();
-                const Q = "(?:q|qtr|quarter)";
-                const YR = "(\\d{2}|\\d{4})";
-                let m;
-
-                // A relative count with no named boundary. "quarters"/"periods" are accepted
-                // alongside "years" because range mode ranks the anchor table's OWN periods — on a
-                // quarterly table "the last 4 periods" already means quarters, with no separate
-                // mode needed.
-                if ((m = s.match(/^(?:past|last)\s+(\d+)\s+(?:year|quarter|period)s?$/i))) return { rangeCount: parseInt(m[1], 10) };
-
-                // Quarter + fiscal year, in every order/marker combination: q4fy26, 4qfy26,
-                // fy26q4, q426, q42026, 26q4, 2026q4.
-                if ((m = compact.match(new RegExp(`^${Q}([1-4])fy${YR}$`)))) return { fiscalYear: resolveTwoDigitFY(m[2]), quarter: parseInt(m[1], 10) };
-                if ((m = compact.match(new RegExp(`^([1-4])${Q}fy${YR}$`)))) return { fiscalYear: resolveTwoDigitFY(m[2]), quarter: parseInt(m[1], 10) };
-                if ((m = compact.match(new RegExp(`^fy${YR}${Q}([1-4])$`)))) return { fiscalYear: resolveTwoDigitFY(m[1]), quarter: parseInt(m[2], 10) };
-                if ((m = compact.match(new RegExp(`^${Q}([1-4])${YR}$`)))) return { fiscalYear: resolveTwoDigitFY(m[2]), quarter: parseInt(m[1], 10) };
-                if ((m = compact.match(new RegExp(`^([1-4])${Q}${YR}$`)))) return { fiscalYear: resolveTwoDigitFY(m[2]), quarter: parseInt(m[1], 10) };
-                if ((m = compact.match(new RegExp(`^${YR}${Q}([1-4])$`)))) return { fiscalYear: resolveTwoDigitFY(m[1]), quarter: parseInt(m[2], 10) };
-
-                // Month + year — a quarter named by a month inside it. The 3-letter prefix is what
-                // identifies the month, so both "sep" and "september" land on the same entry; a
-                // 3-letter prefix that ISN'T a month simply fails the lookup and falls through.
-                if ((m = compact.match(new RegExp(`^([a-z]{3})[a-z]*${YR}$`)))) {
-                    const month = MONTH_TO_FISCAL_QUARTER[m[1]];
-                    if (month) {
-                        const calendarYear = resolveTwoDigitFY(m[2]); // a CALENDAR year here, not a fiscal one
-                        return { fiscalYear: calendarYear + month.fyOffset, quarter: month.quarterNo };
-                    }
-                }
-
-                // Annual: fy26, FY 2026, FY'26, or a bare 4-digit year. A BARE 2-digit number is
-                // deliberately NOT accepted — in a sheet full of figures, "26" is far more likely
-                // to be a value than a period.
-                if ((m = compact.match(new RegExp(`^fy${YR}$`)))) return { fiscalYear: resolveTwoDigitFY(m[1]), quarter: null };
-                if ((m = compact.match(/^(\d{4})$/))) return { fiscalYear: parseInt(m[1], 10), quarter: null };
-                return null;
-            };
-            // Excel converts a month-year label typed into an unformatted cell ("Jun 2026", "Mar-26",
-            // "Sep 2025") into a real DATE the instant it's entered — the cell then holds a serial
-            // like 46174, and the text the user typed is gone before anything here ever reads it.
-            // The Period column this feature writes is forced to Text format so its OWN values never
-            // drift that way (see writeDownloadedTableToSheet), but the blank row just BELOW a table
-            // — exactly where a user adds a period — sits outside that formatted range. So a
-            // hand-typed month-year legitimately arrives as a serial, and without this the
-            // month-year spellings parsePeriodToken accepts would be unreachable for the one entry
-            // point that matters most.
-            //
-            // Deliberately NOT folded into parsePeriodToken: that one also classifies arbitrary
-            // cells in a selected skeleton grid, where a metric VALUE in this numeric range would
-            // then be misread as a period. This is only used where the column is known to be Period.
-            // Bounded to 2000-2099 for the same reason, and a bare four-digit year (handled by
-            // parsePeriodToken first) can never reach it.
-            const MONTH_KEYS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
-            const EXCEL_DATE_EPOCH_UTC = Date.UTC(1899, 11, 30); // Excel's 1900 system, offset for its own fake 1900 leap day
-            const parseExcelSerialPeriod = (value) => {
-                const n = typeof value === "number" ? value : Number(String(value == null ? "" : value).trim());
-                if (!Number.isFinite(n) || n < 36526 || n > 73050) return null; // 2000-01-01 .. 2099-12-31
-                const d = new Date(EXCEL_DATE_EPOCH_UTC + Math.round(n) * 86400000);
-                const month = MONTH_TO_FISCAL_QUARTER[MONTH_KEYS[d.getUTCMonth()]];
-                if (!month) return null;
-                return { fiscalYear: d.getUTCFullYear() + month.fyOffset, quarterNo: month.quarterNo };
-            };
-            // Flattens every non-blank cell in the selected grid and classifies each one purely by
-            // what it says — company/metric terms are only included here when they ALREADY exact-
-            // match the known lists; a metric name spanning 2+ tables is deliberately left
-            // unresolved (ambiguous isn't the same as known) for resolveGridTermsOrNull to
-            // disambiguate. Pure function — no LLM, no network.
-            // A table clearly named as analyst estimates/consensus forecasts (GIAStock.dbo.estimate,
-            // GIAStock_Data.dbo.consensus_estimate) typically carries MULTIPLE rows per company per
-            // year (one per analyst/data point), unlike the single-row-per-company-year "actuals"
-            // tables — confirmed live: picking GIAStock.dbo.estimate as an anchor for "Revenue"
-            // fanned every other joined table's one row out across its several duplicate rows for
-            // the same year. Never a safe default pick over a real actuals table just because of
-            // where it happens to sit in the catalog's own listing.
-            const isEstimateTableName = (t) => /estimate/i.test(t);
-            // When a metric name matches more than one table: a table named like an estimates/
-            // forecast source (see isEstimateTableName) is only ever picked if it's the SOLE
-            // candidate — otherwise the catalog's own domain-ordered listing (catalogTableOrderCache,
-            // same order the LLM prompt lists tables in) breaks the tie among the rest, earliest-
-            // listed wins. A table missing from the order cache entirely (shouldn't happen — every
-            // table that owns a metric was seen in the same pass that built both caches) sorts last
-            // rather than throwing.
-            const pickPriorityTable = (tables) => {
-                const all = Array.from(tables);
-                const candidates = all.filter((t) => !isEstimateTableName(t));
-                // QD_METRIC_TABLE_PRIORITY first — the "same spelling, different tables" rule, where
-                // the annual actuals table beats a ratios/snapshot table carrying the same column
-                // name (PE, ROE, Current Ratio and friends all live on several at once). Anything
-                // outside that list falls back to the catalog's own domain ordering as before.
-                const rank = (t) => {
-                    const i = QD_METRIC_TABLE_PRIORITY.indexOf(shortTableName(t));
-                    return i >= 0 ? i : QD_METRIC_TABLE_PRIORITY.length + (catalogTableOrderCache.get(t) ?? Infinity);
-                };
-                return (candidates.length ? candidates : all).sort((a, b) => rank(a) - rank(b))[0];
-            };
-            const classifyGridCells = (textRows) => {
-                const companyTerms = new Set(), metricTerms = new Set(), unresolvedTerms = new Set();
-                const periodValues = [];
-                for (const row of textRows || []) {
-                    for (const raw of row) {
-                        const v = String(raw ?? "").trim();
-                        if (!v || GRID_LABEL_WORDS.has(v.toLowerCase())) continue;
-                        const period = parsePeriodToken(v);
-                        if (period) { periodValues.push(period); continue; }
-                        if (companyNamesCache.has(v)) { companyTerms.add(v); continue; }
-                        // A real column name is resolved locally regardless of how many tables carry
-                        // it — see pickPriorityTable for how the ambiguous case picks a winner — so
-                        // unresolvedTerms (and the one scoped LLM call it triggers) is reserved for
-                        // terms that don't match ANY real column at all. A canonical metric name is
-                        // checked FIRST and case-insensitively, so whichever spelling the user typed
-                        // or picked from the dropdown ("Revenue", "revenue", "Revenue (Q)") lands on
-                        // the same concept — see resolveStandardMetric.
-                        if (qdRegistryByKey.has(normalizeMetricKey(v))) { metricTerms.add(v); continue; }
-                        const tables = metricNameToTablesCache.get(v);
-                        if (tables && tables.size) { metricTerms.add(v); continue; }
-                        unresolvedTerms.add(v);
-                    }
-                }
-                return {
-                    companyTerms: Array.from(companyTerms),
-                    metricTerms: Array.from(metricTerms),
-                    periodValues,
-                    unresolvedTerms: Array.from(unresolvedTerms),
-                };
-            };
-            // Detects a "periods across columns" layout — e.g. years as column headers with a
-            // metric directly below each one (repeated, or distinct per column) — rather than the
-            // far more common "years listed somewhere" shape classifyGridCells's own flat scan
-            // already handles. Deliberately a SEPARATE function, not a change to classifyGridCells
-            // itself (left completely untouched — Add-Columns/Header-Rename also depend on its exact
-            // output shape). Only ever used by the skeleton-grid fast path's own pivot (see
-            // tryGridSkeletonFastPath) to decide whether to reshape its result into a wide table
-            // instead of the usual one-row-per-company×period long format. Returns null (not an
-            // error) the instant the layout isn't confidently this shape.
-            const detectColumnPivotSpec = (textRows) => {
-                const rows = textRows || [];
-                // The row with the most period-parseable cells, keeping each one's column index —
-                // the "period header row". Needs at least 2 to count as "spread across columns"
-                // rather than just one period sitting wherever.
-                let bestRow = -1, bestPeriods = [];
-                rows.forEach((row, r) => {
-                    const periods = [];
-                    (row || []).forEach((raw, c) => {
-                        const v = String(raw ?? "").trim();
-                        if (!v || GRID_LABEL_WORDS.has(v.toLowerCase())) return;
-                        const p = parsePeriodToken(v);
-                        if (p && !p.rangeCount) periods.push({ col: c, fiscalYear: p.fiscalYear, quarter: p.quarter || null });
-                    });
-                    if (periods.length > bestPeriods.length) { bestPeriods = periods; bestRow = r; }
-                });
-                if (bestPeriods.length < 2) return null;
-
-                // A metric term at any OTHER row sharing this exact column index.
-                const metricAt = (col) => {
-                    for (let r = 0; r < rows.length; r++) {
-                        if (r === bestRow) continue;
-                        const v = String(rows[r]?.[col] ?? "").trim();
-                        if (!v || GRID_LABEL_WORDS.has(v.toLowerCase())) continue;
-                        if (metricNameToTablesCache.get(v)?.size) return v;
-                    }
-                    return null;
-                };
-                // Every distinct metric term found ANYWHERE outside the period row — the fallback for
-                // a period column with no metric directly under/over it, covering the common case of
-                // one metric name shared across every period column (not repeated per column).
-                const allMetrics = new Set();
-                rows.forEach((row, r) => {
-                    if (r === bestRow) return;
-                    (row || []).forEach((raw) => {
-                        const v = String(raw ?? "").trim();
-                        if (v && !GRID_LABEL_WORDS.has(v.toLowerCase()) && metricNameToTablesCache.get(v)?.size) allMetrics.add(v);
-                    });
-                });
-                const soleMetric = allMetrics.size === 1 ? Array.from(allMetrics)[0] : null;
-
-                const pivotColumns = [];
-                for (const p of bestPeriods) {
-                    const metricName = metricAt(p.col) || soleMetric;
-                    if (!metricName) return null; // can't confidently tie this period column to a metric — don't guess
-                    pivotColumns.push({
-                        fiscalYear: p.fiscalYear, quarter: p.quarter,
-                        metricTable: pickPriorityTable(metricNameToTablesCache.get(metricName)),
-                        metricColumn: metricName,
-                    });
-                }
-                return { pivotColumns };
-            };
-            // Turns a fully-resolved list of period values (whether parsed locally or by the scoped
-            // LLM call) into the plan's own period shape. Never fails — an empty list just means no
-            // period was named at all, same "latest" default generateSql's own plan already uses.
-            const resolvePeriodValuesToPeriodPlan = (periodValues) => {
-                if (!periodValues.length) return { mode: "latest" };
-                if (periodValues.length === 1 && periodValues[0].rangeCount) {
-                    return { mode: "range", range_count: periodValues[0].rangeCount };
-                }
-                return { mode: "years", values: periodValues.filter((v) => !v.rangeCount) };
-            };
-            // One narrowly-scoped LLM call — reusing loadLightCatalog's existing catalog text, NOT
-            // the full extractPlanAndTables prompt — asked only about the specific term(s)
-            // classifyGridCells couldn't place anywhere. Returns null when it can't place a term
-            // into company/metric/period/decorative either, which is the signal to fall all the way
-            // back to the ordinary whole-grid LLM flow.
-            const resolveUnresolvedGridTerms = async (unresolvedTerms) => {
-                if (!lightCatalogText) lightCatalogText = await loadLightCatalog();
-                const systemPrompt = "Each of these terms came from a cell in a hand-built Excel skeleton table "
-                    + "that an earlier, purely local pass could not place — map each one, using the data catalog "
-                    + "below, to exactly ONE of: a real company name (free text is fine, doesn't need to be exact); "
-                    + "a real metric — give its exact table and column from the catalog; a period expression (a "
-                    + "year, fiscal year, quarter, or a relative phrase like \"last N years\") — give it as "
-                    + "{\"fiscal_year\": <int>, \"quarter\": <1-4 or null>} for a specific period or "
-                    + "{\"range_count\": <int>} for a relative one; or, if a term is just decorative/structural "
-                    + "and not a real value at all (a label you don't recognize), mark it irrelevant instead of "
-                    + "guessing.\n\n"
-                    + "Return STRICT JSON, nothing else, no markdown fences: {\"resolved\": {\"<the exact original "
-                    + "term>\": {\"kind\": \"company\"|\"metric\"|\"period\"|\"irrelevant\", \"company\": \"<real "
-                    + "name>\", \"table\": \"<exact table name>\", \"column\": \"<exact column name>\", "
-                    + "\"fiscal_year\": <int or null>, \"quarter\": <1-4 or null>, \"range_count\": <int or null>}}}";
-                const userPrompt = `DATA CATALOG:\n${lightCatalogText}\n\nUNRESOLVED TERM(S):\n${unresolvedTerms.map((t) => `- ${t}`).join("\n")}`;
-                const tLlm = performance.now();
-                // "minimal" reasoning effort — same reasoning as Stage 1's own table-selection call:
-                // mapping a handful of already-isolated terms onto a few fixed categories (company/
-                // metric/period/irrelevant) is a classification read, not something that benefits
-                // from hidden chain-of-thought, and this call was defaulting to "high" (the right
-                // choice for Stage 2 SQL generation, not for this). Confirmed live: ~9000 prompt
-                // tokens from the full catalog dominate this call's size regardless, so the latency
-                // win here is specifically from skipping reasoning tokens, not prompt size.
-                const result = await callQueryDataLLM("Skeleton-grid: resolve unknown term(s)", systemPrompt, userPrompt, 1000, DOWNLOADTABLE_PLAN_MODEL, "minimal");
-                console.log(`[QueryData timing]   Skeleton-grid scoped resolution call: ${(performance.now() - tLlm).toFixed(0)}ms`);
-                return result && result.resolved ? result.resolved : {};
-            };
-            // Ties classifyGridCells's output together into a usable plan, calling the scoped LLM
-            // above ONLY for whatever it couldn't place — returns null (triggering the full
-            // whole-grid LLM fallback) only when a term defeats BOTH the local rules and that call.
-            const resolveGridTermsOrNull = async (classification) => {
-                const companies = classification.companyTerms.slice();
-                // Defensive, not just a style choice: classifyGridCells already verified each of
-                // these names resolves to at least one table before adding it to metricTerms, but
-                // mapping it again HERE independently (rather than trusting that check blindly)
-                // means a cache that changed between the two calls degrades to "drop this one
-                // metric" instead of throwing and losing the whole fast path over it. An ambiguous
-                // name (2+ owning tables) is resolved via pickPriorityTable, same as classifyGridCells
-                // itself relies on this cache for — never a second, independent guess.
-                // Resolved against the periods found in the SAME selection, so a grid listing
-                // quarters reads the quarterly table and one listing years reads the annual one —
-                // the user never picks "Revenue" vs "Revenue (Q)" themselves, the period they laid
-                // out decides it (see resolveStandardMetric).
-                const gridHints = {
-                    quarterly: (classification.periodValues || []).some((p) => p && p.quarter),
-                    future: (classification.periodValues || []).some((p) => p && Number.isFinite(p.fiscalYear) && p.fiscalYear > lastCompletedFiscalYear()),
-                };
-                const metrics = classification.metricTerms
-                    .map((name) => {
-                        const std = resolveStandardMetric(name, gridHints);
-                        if (std) return { table: std.table, column: std.columns[0], columns: std.columns, display: std.display };
-                        const tables = metricNameToTablesCache.get(name);
-                        return tables && tables.size ? { table: pickPriorityTable(tables), column: name } : null;
-                    })
-                    .filter(Boolean);
-                const periodValues = classification.periodValues.slice();
-                if (!classification.unresolvedTerms.length) return { companies, metrics, periodValues };
-
-                let resolved;
-                try {
-                    resolved = await resolveUnresolvedGridTerms(classification.unresolvedTerms);
-                } catch (e) {
-                    console.warn("[QueryData] scoped grid-term resolution failed, falling back to the full LLM flow:", e.message);
-                    return null;
-                }
-                for (const term of classification.unresolvedTerms) {
-                    const r = resolved[term];
-                    if (!r || !r.kind) return null; // couldn't place this term at all — give up the fast path
-                    if (r.kind === "irrelevant") continue;
-                    if (r.kind === "company" && r.company) { companies.push(r.company); continue; }
-                    if (r.kind === "metric" && r.table && r.column) { metrics.push({ table: r.table, column: r.column }); continue; }
-                    if (r.kind === "period" && (r.fiscal_year || r.range_count)) {
-                        periodValues.push(r.range_count ? { rangeCount: r.range_count } : { fiscalYear: r.fiscal_year, quarter: r.quarter || null });
-                        continue;
-                    }
-                    return null; // claimed a kind but didn't give usable data for it
-                }
-                return { companies, metrics, periodValues };
-            };
-            // Orchestrates the whole fast path: classify -> resolve (local + scoped LLM) -> build
-            // the plan -> the SAME deterministic builder/fallback generateSql itself uses. Returns
-            // null (not a thrown error) for every way this can legitimately not apply — classifyGrid-
-            // Cells/resolveGridTermsOrNull decline, no usable metrics at all, or the schema fetch
-            // fails — so the caller can always just fall through to the ordinary whole-grid
-            // generateSql(cachedGridQueryText, ...) call unchanged, the same safety net as before
-            // this fast path existed.
-            // Catalog-wide naming convention linking an annual metric to its quarterly counterpart —
-            // confirmed against the real column lists: a plain annual metric's quarterly version
-            // just appends " (Q)" (sc_year_data "PAT" -> sc_quater_data "PAT (Q)"), while an ANNUAL
-            // CAGR metric's quarterly version replaces the trailing "CAGR <N>Y" with
-            // "(Q) CAGR <N>Q" (sc_cagr_data "Revenue CAGR 1Y" -> sc_cagr_quater
-            // "Revenue (Q) CAGR 1Q"). Returns candidate NAMES only, never assumed to exist — the
-            // caller still checks metricNameToTablesCache before trusting one.
-            const quarterlyEquivalentColumnNames = (column) => {
-                const cagrMatch = column.match(/^(.+) CAGR (\d+)Y$/);
-                if (cagrMatch) return [`${cagrMatch[1]} (Q) CAGR ${cagrMatch[2]}Q`];
-                if (column.endsWith(" (Q)")) return [];
-                return [`${column} (Q)`];
-            };
-            // The exact inverse — given a QUARTERLY column name, guesses its annual counterpart,
-            // following the SAME two conventions in reverse. Used when ADDING a column to an
-            // already-annual table hits a quarterly-only metric (see
-            // tryMatchNewMetricsToExistingGranularity below) — the direction
-            // quarterlyEquivalentColumnNames alone can't cover.
-            const annualEquivalentColumnNames = (column) => {
-                const cagrMatch = column.match(/^(.+) \(Q\) CAGR (\d+)Q$/);
-                if (cagrMatch) return [`${cagrMatch[1]} CAGR ${cagrMatch[2]}Y`];
-                if (column.endsWith(" (Q)")) return [column.slice(0, -4)];
-                return [];
-            };
-            // buildDeterministicQuery refuses to mix an annual-format period table with a quarterly-
-            // format one (no clean per-row correspondence between a year and a quarter) — exactly
-            // the shape a skeleton mixing, say, FII/DII (quarterly-only, no annual equivalent at all)
-            // with an annual CAGR metric produces. Since the quarterly-only side has nowhere else to
-            // go, the only direction worth trying is shifting every ANNUAL metric to its quarterly
-            // equivalent (see quarterlyEquivalentColumnNames) — never the reverse. Returns the fixed
-            // metrics array when every annual metric involved has a real, unambiguous quarterly
-            // counterpart, or null when there's nothing to fix (not actually a quarterly/annual mix)
-            // or at least one annual metric has no known quarterly equivalent (don't guess).
-            const tryResolveGranularityConflict = (metrics, metaByTable) => {
-                const formats = new Set(metrics.map((m) => metaByTable.get(m.table)?.period?.format).filter(Boolean));
-                if (formats.size <= 1 || !formats.has(PERIOD_FORMAT_MONTH_YEAR_QUARTERLY)) return null;
-                const fixed = [];
-                for (const m of metrics) {
-                    const meta = metaByTable.get(m.table);
-                    if (!meta || !meta.period || meta.period.format === PERIOD_FORMAT_MONTH_YEAR_QUARTERLY) { fixed.push(m); continue; }
-                    const match = quarterlyEquivalentColumnNames(m.column).map((c) => {
-                        const owningTables = metricNameToTablesCache.get(c);
-                        return owningTables && owningTables.size === 1 ? { table: Array.from(owningTables)[0], column: c } : null;
-                    }).find(Boolean);
-                    if (!match) return null; // no known quarterly equivalent for this one — don't guess, let the caller fall back
-                    fixed.push(match);
-                }
-                return fixed;
-            };
-            // Add Columns' OWN granularity-conflict resolution — deliberately the OPPOSITE direction
-            // from tryResolveGranularityConflict above. That one (used by a FRESH skeleton-grid
-            // download, which has no pre-existing table to respect) aligns the WHOLE plan onto
-            // whichever granularity the quarterly-only side forces. Reusing it here would mean
-            // adding ONE quarterly-only column to an already-annual table could silently convert
-            // EVERY existing column to its quarterly equivalent too — a far bigger, surprising change
-            // than "add this one column". Instead, this only ever substitutes the NEW metric(s) for
-            // their equivalent in the EXISTING table's OWN established granularity — the existing
-            // columns are never touched. Returns the new metrics' resolved {table, column} list (with
-            // non-conflicting ones passed through unchanged), or null the instant one of them has no
-            // equivalent in the existing granularity either — the caller falls back to the LLM, same
-            // as every other unresolvable case here.
-            const isQuarterlyFormat = (format) => format === PERIOD_FORMAT_MONTH_YEAR_QUARTERLY;
-            const tryMatchNewMetricsToExistingGranularity = (newMetrics, existingFormat, metaByTable) => {
-                if (!existingFormat) return null; // the existing table has no period dimension at all — nothing to match against
-                const matched = [];
-                for (const m of newMetrics) {
-                    const meta = metaByTable.get(m.table);
-                    const metricFormat = meta && meta.period && meta.period.format;
-                    if (!metricFormat || isQuarterlyFormat(metricFormat) === isQuarterlyFormat(existingFormat)) { matched.push(m); continue; } // no conflict for this one
-                    const candidateNames = isQuarterlyFormat(existingFormat) ? quarterlyEquivalentColumnNames(m.column) : annualEquivalentColumnNames(m.column);
-                    const match = candidateNames.map((c) => {
-                        const owningTables = metricNameToTablesCache.get(c);
-                        return owningTables && owningTables.size ? { table: pickPriorityTable(owningTables), column: c } : null;
-                    }).find(Boolean);
-                    if (!match) return null; // no equivalent exists in the table's own granularity either — don't guess
-                    matched.push(match);
-                }
-                return matched;
-            };
-            const tryGridSkeletonFastPath = async (textRows, fallbackQueryText, onProgress) => {
-                try {
-                    const classification = classifyGridCells(textRows);
-                    console.log("[QueryData] skeleton-grid classification:", classification);
-                    // Purely an extra, independent READ of the same grid — never changes the
-                    // plan/SQL built below (classifyGridCells's own flat scan already finds every
-                    // period/metric term regardless of position, so the query is identical either
-                    // way). Only informs how the RESULT gets reshaped afterward, once the query
-                    // actually succeeds — see its own use further down.
-                    const pivotLayout = detectColumnPivotSpec(textRows);
-                    if (pivotLayout) console.log("[QueryData] skeleton-grid: detected a periods-across-columns layout, will pivot the result:", pivotLayout);
-                    if (onProgress) onProgress("Mapping the selected cells…");
-                    const resolution = await resolveGridTermsOrNull(classification);
-                    if (!resolution) { console.warn("[QueryData] skeleton-grid: a term couldn't be resolved as company/metric/period/irrelevant — falling back to the full LLM flow."); return null; }
-                    console.log("[QueryData] skeleton-grid resolution:", resolution);
-                    const period = resolvePeriodValuesToPeriodPlan(resolution.periodValues);
-                    let plan = { feasible: true, companies: resolution.companies, period, metrics: resolution.metrics };
-                    // Same correction/verification step generateSql's own typed-text path uses — see
-                    // resolvePlanCompanies' own comment. Needed here too: a misspelled company term
-                    // that classifyGridCells couldn't exact-match locally falls to
-                    // resolveUnresolvedGridTerms' own scoped LLM guess, which is itself never
-                    // verified against the real company list before this point.
-                    if (plan.companies && plan.companies.length) {
-                        const { resolved, unresolved } = await resolvePlanCompanies(plan.companies);
-                        if (unresolved.length) {
-                            return { sql: "", tables_used: [], explanation: `Couldn't find a company matching "${unresolved.join('", "')}" — check the spelling?` };
-                        }
-                        plan.companies = resolved;
-                    }
-                    let tables = deriveTablesFromPlan(plan);
-                    if (!tables) { console.warn("[QueryData] skeleton-grid: no usable metrics resolved at all — falling back to the full LLM flow.", plan); return null; }
-                    if (onProgress) onProgress(`Reading schema for ${tables.join(", ")}…`);
-                    let schemaMarkdown = await loadSchemaAndColumns(tables, onProgress);
-                    if (!schemaMarkdown) { console.warn(`[QueryData] skeleton-grid: couldn't load the schema for ${tables.join(", ")} — falling back to the full LLM flow.`); return null; }
-                    let metaByTable = await loadPeriodJoinMetadata(tables);
-                    let result = null;
-                    try {
-                        result = buildDeterministicQuery(plan, metaByTable);
-                    } catch (e) {
-                        console.warn("[QueryData] skeleton-grid deterministic build failed:", e.message);
-                    }
-                    // A skeleton laying out BOTH an annual period ("2026") and a quarterly one
-                    // ("q1fy27") as separate rows is exactly the shape buildDeterministicQuery can't
-                    // build directly — annual figures and quarterly ones live on two different
-                    // tables with no per-row correspondence to JOIN on, which is why the plain
-                    // attempt just above always declines for it. resolveGridTermsOrNull also can't
-                    // see this coming: it resolves every metric against ONE global "is this grid
-                    // quarterly at all" hint before the mixed period list is even considered, so a
-                    // mixed grid silently pinned Revenue/EBITDA to whichever ONE table the hint
-                    // happened to pick, and buildDeterministicQuery then failed outright trying to
-                    // filter that table on a period shape (an annual year with no quarter) it
-                    // doesn't understand. buildGrainAwareQuery re-resolves metrics itself, per half,
-                    // directly against the registry — unaffected by which grain resolveGridTermsOrNull
-                    // happened to pin them to — so it's tried here with no dependency on plan.metrics
-                    // already being correct for either grain.
-                    if (!result && period.mode === "years" && Array.isArray(period.values)
-                        && period.values.some((v) => v && v.quarter) && period.values.some((v) => v && !v.quarter)) {
-                        try {
-                            result = await buildGrainAwareQuery(plan, period.values);
-                            if (result) {
-                                console.log("[QueryData] skeleton-grid: built as a mixed annual + quarterly UNION (grain-aware).");
-                                // The ORIGINAL `tables` (from deriveTablesFromPlan on the single
-                                // grain resolveGridTermsOrNull happened to pin everything to) can be
-                                // missing the OTHER grain's table entirely — see buildGrainAwareQuery's
-                                // own `tables` field for why the caller needs its actual union instead.
-                                if (Array.isArray(result.tables)) tables = result.tables;
-                            }
-                        } catch (e) {
-                            console.warn("[QueryData] skeleton-grid grain-aware build failed:", e.message);
-                        }
-                    }
-                    if (!result) {
-                        const fixedMetrics = tryResolveGranularityConflict(plan.metrics, metaByTable);
-                        if (fixedMetrics) {
-                            console.log("[QueryData] skeleton-grid: retrying with quarterly-equivalent column(s) to resolve an annual/quarterly granularity conflict:", fixedMetrics);
-                            const fixedPlan = { ...plan, metrics: fixedMetrics };
-                            const fixedTables = deriveTablesFromPlan(fixedPlan);
-                            const fixedSchemaMarkdown = fixedTables ? await loadSchemaAndColumns(fixedTables, onProgress) : null;
-                            if (fixedTables && fixedSchemaMarkdown) {
-                                const fixedMetaByTable = await loadPeriodJoinMetadata(fixedTables);
-                                try {
-                                    const fixedResult = buildDeterministicQuery(fixedPlan, fixedMetaByTable);
-                                    if (fixedResult) {
-                                        result = fixedResult;
-                                        plan = fixedPlan; tables = fixedTables; schemaMarkdown = fixedSchemaMarkdown; metaByTable = fixedMetaByTable;
-                                    }
-                                } catch (e) {
-                                    console.warn("[QueryData] skeleton-grid granularity-conflict retry failed:", e.message);
-                                }
-                            }
-                        }
-                    }
-                    if (!result) {
-                        if (onProgress) onProgress("Writing the SQL query…");
-                        result = await generateSqlFromSchemas(fallbackQueryText, schemaMarkdown, buildMetricShortlistHint(plan));
-                    }
-                    // Only ever pivots a result the DETERMINISTIC builder itself produced — a
-                    // freeform fallback query (just above) has no predictable anchor/column-naming
-                    // shape to rely on, so pivotLayout is simply ignored in that case. Resolving each
-                    // pivot column's exact LITERAL stored value here (via the anchor's own period
-                    // format) means the later reshape step just matches on that, never re-deriving
-                    // period logic a second time. Any failure to resolve every column cleanly just
-                    // means the ordinary long-format table gets written instead — never a hard error.
-                    let pivotSpec = null;
-                    if (pivotLayout && result && result.anchorTable) {
-                        const anchorMeta = metaByTable.get(result.anchorTable);
-                        if (anchorMeta && anchorMeta.period) {
-                            const resolvedColumns = pivotLayout.pivotColumns.map((pc) => {
-                                const literal = literalPeriodValue(anchorMeta.period, { fiscalYear: pc.fiscalYear, quarterNo: pc.quarter });
-                                if (literal === null) return null;
-                                const label = `${pc.metricColumn} ${pc.quarter ? `Q${pc.quarter} FY${String(pc.fiscalYear).slice(-2)}` : pc.fiscalYear}`;
-                                // fiscalYear/quarterNo (not just the literal DB string) are carried
-                                // through too — buildFormulaGridPivoted needs the plain numbers to
-                                // build a GIA.GET() formula per cell; pivotQueryResultByPeriodColumns
-                                // itself only ever reads metricColumn/literal/label, so this is purely
-                                // additive.
-                                return { metricColumn: pc.metricColumn, literal, label, fiscalYear: pc.fiscalYear, quarterNo: pc.quarter };
-                            });
-                            if (resolvedColumns.every(Boolean)) {
-                                pivotSpec = { pivotColumns: resolvedColumns, companies: plan.companies };
-                            } else {
-                                console.warn("[QueryData] skeleton-grid: couldn't resolve a literal for every pivot column — writing the standard long-format table instead.");
-                            }
-                        }
-                    }
-                    return { ...result, tables_used: tables, pivotSpec };
-                } catch (e) {
-                    console.warn("[QueryData] skeleton-grid fast path failed, falling back to the full LLM flow:", e.message);
-                    return null;
-                }
-            };
-
-            // Reshapes a long-format result (one row per company×period, see buildDeterministicQuery)
-            // into a wide table — one row per company, one column per the skeleton's own detected
-            // (metric, period) pairs — matching a hand-drawn "periods across columns" layout instead
-            // of this feature's usual default shape. Pure data transform, no SQL/network involved;
-            // writeDownloadedTableToSheet needs no changes, it already just takes {columns, rows}.
-            // Defensive throughout: returns the ORIGINAL data unchanged (never throws, never a
-            // partial pivot) the instant anything doesn't line up — CompName/Period missing, a pivot
-            // column's metric not actually present in the result, etc.
-            const pivotQueryResultByPeriodColumns = (data, pivotSpec) => {
-                try {
-                    const columns = data.columns || [];
-                    // Always index 0 by construction (buildDeterministicQuery's selectParts always
-                    // starts with the literal, unaliased "b.CompName") — safer than matching by name,
-                    // since an unaliased column's reported name depends on the backend echoing SQL
-                    // Server's own default column-naming behavior rather than an explicit AS.
-                    const companyColIdx = 0;
-                    const periodColIdx = columns.findIndex((c) => c.name === "Period");
-                    if (!columns.length || periodColIdx === -1) return data;
-                    const metricColIdx = new Map(pivotSpec.pivotColumns.map((pc) => [pc.metricColumn, columns.findIndex((c) => c.name === pc.metricColumn)]));
-                    if ([...metricColIdx.values()].some((idx) => idx === -1)) return data;
-
-                    const rowsByCompany = new Map(); // CompName -> [row, row, ...]
-                    for (const row of (data.rows || [])) {
-                        const key = row[companyColIdx];
-                        if (!rowsByCompany.has(key)) rowsByCompany.set(key, []);
-                        rowsByCompany.get(key).push(row);
-                    }
-
-                    // Companies in the order they were actually typed/resolved in the skeleton, not
-                    // the SQL's own "ORDER BY CompName" (alphabetical) — the whole point of this
-                    // reshape is to match what the user laid out, row order included. A company that
-                    // resolved but genuinely has no rows back (nothing matched for it) is skipped
-                    // rather than written as an all-blank row.
-                    const orderedCompanyKeys = pivotSpec.companies
-                        .map((typed) => [...rowsByCompany.keys()].find((k) => String(k).toLowerCase() === String(typed).toLowerCase()) || typed)
-                        .filter((key) => rowsByCompany.has(key));
-                    if (!orderedCompanyKeys.length) return data;
-
-                    const outColumns = [columns[companyColIdx], ...pivotSpec.pivotColumns.map((pc) => ({ ...columns[metricColIdx.get(pc.metricColumn)], name: pc.label }))];
-                    const outRows = orderedCompanyKeys.map((companyKey) => {
-                        const group = rowsByCompany.get(companyKey);
-                        const values = pivotSpec.pivotColumns.map((pc) => {
-                            const match = group.find((row) => row[periodColIdx] === pc.literal);
-                            return match ? match[metricColIdx.get(pc.metricColumn)] : null;
-                        });
-                        return [companyKey, ...values];
-                    });
-                    return { ...data, columns: outColumns, rows: outRows, row_count: outRows.length };
-                } catch (e) {
-                    console.warn("[QueryData] skeleton-grid: pivot reshape failed, writing the standard long-format table instead:", e.message);
-                    return data;
-                }
-            };
-
             // No confirm-before-write step any more — the result is written straight to the sheet
-            // the moment it's ready, same "Current sheet" resolution that used to be just the
-            // default radio choice (grid-selection anchor if this came from a selected skeleton —
-            // see "Using a hand-built Excel selection" below — otherwise the user's own selected
-            // cell if blank, else the first blank block big enough to fit it). "New sheet"/"Custom
-            // cell" are gone entirely now that there's no picker to choose them from.
+            // the moment it's ready, at the user's own selected cell if blank, else the first
+            // blank block big enough to fit it. "New sheet"/"Custom cell" are gone entirely now
+            // that there's no picker to choose them from.
             generateBtn.addEventListener("click", async () => {
                 const clickTime = performance.now(); // see the "[QueryData timing]" breakdown in extractPlanAndTables/generateSql
-                // Typed text always wins when present — same priority as before this feature
-                // existed. Otherwise, if a qualifying grid selection is active (see
-                // startGridSelectionPolling above), its synthesized description is used instead.
-                const typedQuery = queryInput.value.trim();
-                // A selection whose preview is already READY is #dtSkeletonInsertBtn's own job now
-                // (insertSkeletonFormulaGrid) — excluded here so Send never duplicates that insert
-                // through the chat/narrate path. Still treated as a grid selection when the preview
-                // isn't ready yet (still loading, failed, or the address moved since) — exactly the
-                // fallback live-resolve this already did before that dedicated button existed.
-                const hasReadyPreview = !!skeletonPreviewResult && skeletonPreviewAddress === lastSeenGridSelectionAddress;
-                const usingGridSelection = !typedQuery && gridQueryModeActive && !!cachedGridQueryText && !hasReadyPreview;
-                const userQuery = typedQuery || (usingGridSelection ? cachedGridQueryText : "");
-                if (!userQuery) { showDtStatus("err", "Describe what data you want, or select a table in the sheet first."); return; }
+                const userQuery = queryInput.value.trim();
+                if (!userQuery) { showDtStatus("err", "Describe what data you want."); return; }
                 const bridge = window.__goiaChatBridge;
                 if (!bridge) { showDtStatus("err", "Chat isn't available right now."); return; }
                 if (bridge.isBusy()) { showDtStatus("err", "Still working on the last message — please wait."); return; }
-                // Frozen now, not re-read later — by the time the write target is actually
-                // resolved below, the user may have clicked elsewhere in the sheet, but this
-                // result should still land in the exact spot that was selected when Download was
-                // pressed.
-                const gridAnchor = usingGridSelection ? cachedGridSelectionAnchor : null;
                 generateBtn.disabled = true;
                 showDtStatus("", "");
                 queryInput.value = "";
                 updateInputModeDimming();
-                // Every send opens a real, ongoing chat thread in place of Formula — see
-                // dockChatPanel's own comment. From here on, progress/results are narrated into
-                // that thread (bridge.narrate) rather than this composer's own status line, which
-                // is now hidden.
-                dockChatPanel();
+                // Every send opens a real, ongoing chat thread in the floating bubble — see
+                // openTableGptBubble's own comment. From here on, progress/results are narrated
+                // into that thread (bridge.narrate) rather than this composer's own status line,
+                // which is now hidden.
+                openTableGptBubble();
                 let outcome = "(ended before any outcome was recorded)";
                 try {
-                    // Intent triage — only for a TYPED question, never the grid-selection fast path
-                    // (a hand-built skeleton of cells isn't a "question" this check applies to). A
-                    // request the deterministic table-building pipeline was never going to satisfy
-                    // (it can only build a brand-new table, never touch an existing one) routes to
-                    // the real Excel tool-calling loop instead — in THIS same now-docked thread,
-                    // Excel-only for this turn (see excelOnlyNextTurn in setupAskClaudeChat), not by
-                    // navigating away to the standalone DataGPT view the way this used to.
-                    if (typedQuery) {
-                        const intent = await classifyQueryDataIntent(typedQuery);
-                        if (intent === "modify" || intent === "both") {
-                            outcome = `ROUTED to the Excel tool loop — intent triage classified this as "${intent}".`;
-                            bridge.sendExcelOnly(userQuery); // narrates the user's own message itself, via send()'s normal flow
-                            return;
-                        }
+                    // Intent triage — a request the deterministic table-building pipeline was never
+                    // going to satisfy (it can only build a brand-new table, never touch an existing
+                    // one) routes to the real Excel tool-calling loop instead — in THIS same
+                    // now-docked thread, Excel-only for this turn (see excelOnlyNextTurn in
+                    // setupAskClaudeChat), not by navigating away to the standalone DataGPT view the
+                    // way this used to.
+                    const intent = await classifyQueryDataIntent(userQuery);
+                    if (intent === "modify" || intent === "both") {
+                        outcome = `ROUTED to the Excel tool loop — intent triage classified this as "${intent}".`;
+                        bridge.sendExcelOnly(userQuery); // narrates the user's own message itself, via send()'s normal flow
+                        return;
                     }
                     // Table-building path — reuses the exact pipeline built earlier this session,
                     // just narrated into the chat thread instead of a quiet direct write + status
@@ -6423,14 +11682,24 @@ function applyRibbonView() {
                     // tool-calling loop at all.
                     bridge.narrate("user", userQuery);
                     bridge.narrate("assistant", "Building your table…");
-                    // Skeleton-grid fast path first — only when this query came from a selected
-                    // grid (never for typed text) — falling through to the ordinary whole-grid LLM
-                    // flow for anything it can't place even with its own scoped LLM assist. (A
-                    // selection whose preview was already READY never reaches here at all — see
-                    // usingGridSelection's own comment above — so this is always a fresh resolve.)
-                    const result = (usingGridSelection && cachedGridTextRows
-                        ? await tryGridSkeletonFastPath(cachedGridTextRows, userQuery, () => {})
-                        : null) || await generateSql(userQuery, () => {}, clickTime);
+                    const result = await generateSql(userQuery, () => {}, clickTime);
+                    // TableGPT's entity-registry.json path (GIA.ENTITY()) — set only on a confident
+                    // v1 entity+metric+period match (see tryBuildEntityFormulaFromQuery). Checked
+                    // BEFORE the Company-shaped `!result.sql` branch just below, since a successful
+                    // entity match also has an empty `sql` (there's no query to run — the cell gets
+                    // a live formula instead, same idea as the GIA.GET() formula-table path further
+                    // down, just a single cell instead of a grid).
+                    if (result.entityFormula) {
+                        const { formula, numberFormat } = result.entityFormula;
+                        const block = (await getSelectedCellAnchor(1, 1)) || (await findFirstBlankBlock(1, 1));
+                        const formulaWriteTarget = { sheetName: block.sheetName, row: block.row, col: block.col };
+                        const sheetName = await writeSingleFormulaToSheet(formula, numberFormat, formulaWriteTarget);
+                        const whereText = `"${sheetName}" at ${blockAddress(formulaWriteTarget.row, formulaWriteTarget.col, 1, 1)}`;
+                        const msg = `Wrote a live formula to ${whereText}.`;
+                        outcome = `ENTITY FORMULA — ${msg}\n(${formula})`;
+                        bridge.narrate("assistant", msg);
+                        return;
+                    }
                     if (!result.sql) {
                         outcome = `DECLINED — no SQL generated.\nExplanation: ${result.explanation || "(none given)"}`;
                         bridge.narrate("assistant", result.explanation || "Couldn't find data matching that request in the catalog.");
@@ -6441,39 +11710,24 @@ function applyRibbonView() {
                     // GIA.GET() formulas instead of a literal-value snapshot — see buildFormulaGrid's
                     // own comment and the plan file "Table Builder — emit live GIA.GET() formulas
                     // instead of hardcoded values". `result.metrics` (and friends) are ONLY ever set
-                    // when this came back through buildDeterministicQuery (both generateSql and
-                    // tryGridSkeletonFastPath tag their result with it) — a ranking/aggregate request
-                    // or the freeform-LLM-SQL fallback fall straight through to the unchanged
+                    // when this came back through buildDeterministicQuery — a ranking/aggregate
+                    // request or the freeform-LLM-SQL fallback fall straight through to the unchanged
                     // literal-value path below, exactly as before this feature existed.
                     if (Array.isArray(result.metrics) && !result.ranking) {
                         const periods = expandPeriodToList(result.period, result.anchorIsQuarterly);
                         if (periods && periods.length) {
-                            const pivotSpec = result.pivotSpec || null;
                             const collapseCompany = result.companies.length === 1;
                             const metaRows = QD_TABLE_META_ROWS + (collapseCompany ? 1 : 0);
-                            const dataRowCount = pivotSpec ? result.companies.length : (collapseCompany ? 1 : result.companies.length) * periods.length;
+                            const dataRowCount = (collapseCompany ? 1 : result.companies.length) * periods.length;
                             const neededRows = dataRowCount + 1 + metaRows; // +1 header
-                            const neededCols = (collapseCompany ? 0 : 1) + (pivotSpec ? pivotSpec.pivotColumns.length : 1 + result.metrics.length);
-                            let formulaWriteTarget, formulaOverwriteNote = "";
-                            if (gridAnchor) {
-                                // Same "fill the exact spot the user selected" convention the
-                                // literal-value path below uses — see its own comment.
-                                formulaWriteTarget = gridAnchor;
-                                formulaOverwriteNote = " (overwrote the table you selected)";
-                                if (gridAnchor.rows && gridAnchor.cols) {
-                                    await clearTableBlock(gridAnchor.sheetName, gridAnchor.row - 1, gridAnchor.col - 1, gridAnchor.rows, gridAnchor.cols);
-                                }
-                            } else {
-                                const block = (await getSelectedCellAnchor(neededRows, neededCols)) || (await findFirstBlankBlock(neededRows, neededCols));
-                                formulaWriteTarget = { sheetName: block.sheetName, row: block.row, col: block.col };
-                            }
-                            const grid = pivotSpec
-                                ? buildFormulaGridPivoted(result, pivotSpec, formulaWriteTarget)
-                                : buildFormulaGrid(result, formulaWriteTarget);
+                            const neededCols = (collapseCompany ? 0 : 1) + 1 + result.metrics.length;
+                            const block = (await getSelectedCellAnchor(neededRows, neededCols)) || (await findFirstBlankBlock(neededRows, neededCols));
+                            const formulaWriteTarget = { sheetName: block.sheetName, row: block.row, col: block.col };
+                            const grid = buildFormulaGrid(result, formulaWriteTarget);
                             if (grid) {
                                 const singleCompanyInfo = grid.singleCompanyName ? { companyName: grid.singleCompanyName } : null;
                                 const sheetName = await writeDownloadedTableToSheet(grid, formulaWriteTarget, singleCompanyInfo, true);
-                                const whereText = `"${sheetName}" at ${blockAddress(formulaWriteTarget.row, formulaWriteTarget.col, neededRows, neededCols)}${formulaOverwriteNote}`;
+                                const whereText = `"${sheetName}" at ${blockAddress(formulaWriteTarget.row, formulaWriteTarget.col, neededRows, neededCols)}`;
                                 const msg = `Wrote ${grid.rows.length} live formula row${grid.rows.length === 1 ? "" : "s"} to ${whereText}.`;
                                 outcome = `FORMULA TABLE — ${msg}\n(SQL would have been:\n${result.sql})`;
                                 bridge.narrate("assistant", msg);
@@ -6487,12 +11741,7 @@ function applyRibbonView() {
                     }
 
                     outcome = `SQL generated:\n${result.sql}\n\nExplanation: ${result.explanation || "(none given)"}\nTables used: ${(result.tables_used || []).join(", ") || "(none)"}`;
-                    let data = await runGeneratedSql(result.sql, userQuery, userQuery.slice(0, 31), result.tables_used, result.title, result.description);
-                    // Reshape into a wide table BEFORE title/write — see
-                    // pivotQueryResultByPeriodColumns's own comment. Only ever set when this came
-                    // from the skeleton-grid fast path AND it detected a "periods across columns"
-                    // layout; every other request's result passes straight through unchanged.
-                    if (result.pivotSpec) data = pivotQueryResultByPeriodColumns(data, result.pivotSpec);
+                    const data = await runGeneratedSql(result.sql, userQuery, userQuery.slice(0, 31), result.tables_used, result.title, result.description);
                     // title lives on `result` (the SQL-generation output), not the execution
                     // response — carried on `data` from here on since everything downstream (the
                     // actual write) only ever deals with one object.
@@ -6506,34 +11755,10 @@ function applyRibbonView() {
                     const metaRows = QD_TABLE_META_ROWS + (singleCompanyInfo ? 1 : 0);
                     const neededRows = (data.rows?.length || 0) + 1 + metaRows; // +1 header
                     const neededCols = Math.max(singleCompanyInfo ? 2 : 1, (data.columns?.length || 1) - (singleCompanyInfo ? 1 : 0));
-                    let writeTarget, overwriteNote = "";
-                    if (gridAnchor) {
-                        // This result came from the user's own hand-built selection — the whole
-                        // point was to fill THAT exact spot in, not find somewhere else blank, so
-                        // the usual "must be blank" requirement is deliberately skipped here.
-                        writeTarget = gridAnchor;
-                        overwriteNote = " (overwrote the table you selected)";
-                        // Clear the user's FULL original skeleton rectangle first — not just
-                        // whatever cells the real result happens to need. Confirmed live
-                        // 2026-10-28: a skeleton drawn wider than the table that actually got
-                        // generated (e.g. its header row listed more period columns than the query
-                        // ended up using) left its own unused header cells behind, never cleared,
-                        // sitting right next to the real table. A LATER refresh that legitimately
-                        // needed to grow back into that same space then saw that leftover text as
-                        // real content and shifted the whole table away to avoid it — surprising,
-                        // since nothing the user actually cared about was ever really in the way.
-                        // gridAnchor.rows/cols (the selection's own full extent) only exist for a
-                        // grid-selection anchor, never a plain cell/blank-block one, so this can't
-                        // run for those.
-                        if (gridAnchor.rows && gridAnchor.cols) {
-                            await clearTableBlock(gridAnchor.sheetName, gridAnchor.row - 1, gridAnchor.col - 1, gridAnchor.rows, gridAnchor.cols);
-                        }
-                    } else {
-                        const block = (await getSelectedCellAnchor(neededRows, neededCols)) || (await findFirstBlankBlock(neededRows, neededCols));
-                        writeTarget = { sheetName: block.sheetName, row: block.row, col: block.col };
-                    }
+                    const block = (await getSelectedCellAnchor(neededRows, neededCols)) || (await findFirstBlankBlock(neededRows, neededCols));
+                    const writeTarget = { sheetName: block.sheetName, row: block.row, col: block.col };
                     const sheetName = await writeDownloadedTableToSheet(data, writeTarget, singleCompanyInfo);
-                    const whereText = `"${sheetName}" at ${blockAddress(writeTarget.row, writeTarget.col, neededRows, neededCols)}${overwriteNote}`;
+                    const whereText = `"${sheetName}" at ${blockAddress(writeTarget.row, writeTarget.col, neededRows, neededCols)}`;
                     let msg = `Downloaded ${data.row_count.toLocaleString()} row${data.row_count === 1 ? "" : "s"} to ${whereText}.`;
                     if (data.truncated) msg += ` Stopped at this query's ${data.limit.toLocaleString()}-row limit — more rows exist.`;
                     outcome += `\n\nEXECUTION: success — ${data.row_count} row(s) written to ${whereText}${data.truncated ? " (truncated at the row limit)" : ""}.`;
@@ -6545,7 +11770,6 @@ function applyRibbonView() {
                     bridge.narrate("assistant", "⚠ " + (e.message && e.message !== "Failed to fetch" ? e.message : "Something went wrong — please try again."));
                 } finally {
                     if (currentTrace) saveQueryDataTrace(formatQueryDataTrace(userQuery, currentTrace, outcome), userQuery);
-                    exitGridQueryMode();
                     generateBtn.disabled = false;
                     flushQueryDataCost(userQuery);
                 }
@@ -6585,11 +11809,8 @@ function applyRibbonView() {
             const QD_AUTOFILL_WRITE_FINGERPRINT_KEY = "qd_autofill_write_fingerprint_v2";
 
             // Which real table(s) a given metric NAME lives on — the autofill sheet/dropdown only
-            // ever needed the bare deduplicated name list, but the skeleton-grid fast path (below)
-            // needs to know where a KNOWN metric term actually comes from to build a plan without
-            // an LLM. A name mapping to 2+ tables is deliberately NOT treated as unambiguous there —
-            // see resolveGridTermsOrNull. Populated by gatherAllMetricNames, same lifetime as the
-            // autofill sheet (refreshed once whenever this Query Data window opens).
+            // ever needed the bare deduplicated name list. Populated by gatherAllMetricNames, same
+            // lifetime as the autofill sheet (refreshed once whenever this Query Data window opens).
             let metricNameToTablesCache = new Map();
             // A table's position in the catalog's own domain-ordered entries list — the SAME order
             // the LLM prompt lists tables in (see loadLightCatalog). Confirmed to be a deliberate
@@ -6617,6 +11838,18 @@ function applyRibbonView() {
             // the annual actuals table wins over a ratios/snapshot table carrying the same name.
             const QD_METRIC_TABLE_PRIORITY = ["sc_year_data", "sc_quater_data", "ratios_ind", "workingcap_ana", "basic_info", "technical_analysis"];
             const shortTableName = (t) => String(t || "").split(".").pop();
+            // Whether a (already-SHORT, see shortTableName above — every call site below passes
+            // one) table name is a dedicated FUTURE-CONSENSUS table (consensus_estimate being the
+            // only one this codebase names today) — a TABLE-level distinction, not the same thing
+            // as the ROW-level `estimate` column flag a table like sc_year_data carries (see
+            // dtFnV4FilterGuardSql's own comment on that one). resolveRegistrySlot below needs this
+            // to keep the two kinds of table strictly apart: an estimates table must never be
+            // picked as a normal annual/quarterly source (it carries several analyst rows per
+            // company per year, fanning out any join), and a normal actuals table must never be
+            // picked when an estimate slot specifically asked for one. Matched by a plain substring
+            // rather than a hardcoded single value, so a future second estimates table (if one is
+            // ever added) is covered without a code change here.
+            const isEstimateTableName = (shortName) => /estimate/i.test(String(shortName || ""));
             // Case/underscore/(Q)-insensitive identity for a metric name, so "Revenue", "revenue"
             // and "Revenue (Q)" are one concept. "(%)" is deliberately NOT stripped: a percentage
             // metric is its own entity (EBITDA and EBITDA Margin (%) are different things), which
@@ -6813,6 +12046,28 @@ function applyRibbonView() {
                 }
                 return Array.from(byKey.values()).sort((a, b) => a.localeCompare(b));
             };
+            // qdRegistryByKey (read by resolveStandardMetric, and through it by the entity-filter
+            // feature's dtFnV4FilterResolveCompanyMetric) only gets built as a SIDE EFFECT of this
+            // call — previously only ever made from refreshAutofillSheet's own startup sequence.
+            // That made the registry's availability an accident of page-load timing rather than a
+            // guarantee: opening the Formula Picker's metric-filter modal before that background
+            // startup call had finished (or if it failed — its own try/catch swallows errors
+            // silently, by design, so autofill problems never surface elsewhere) resolved a
+            // perfectly real metric name as "couldn't resolve", confirmed live ("revenue > 1000
+            // cr" failing on a fresh load). Cached as a single in-flight/completed promise (not
+            // re-run every call) so every caller can safely await readiness — getCatalogEntries
+            // underneath is itself cached, so a cache-hit re-await costs nothing, but this still
+            // avoids re-running buildMetricRegistry()'s own heavier pass twice over.
+            let qdMetricRegistryReadyPromise = null;
+            const qdEnsureMetricRegistryLoaded = () => {
+                if (!qdMetricRegistryReadyPromise) {
+                    qdMetricRegistryReadyPromise = gatherAllMetricNames().catch((e) => {
+                        qdMetricRegistryReadyPromise = null; // let a failed attempt be retried, not cached as permanently broken
+                        throw e;
+                    });
+                }
+                return qdMetricRegistryReadyPromise;
+            };
             // Every real, canonical company name — same isdefault='yes' convention used everywhere
             // else a company gets resolved (see buildDeterministicQuery's own companyFilter), so
             // this never lists separate consolidated/standalone duplicates for the same company.
@@ -6936,7 +12191,7 @@ function applyRibbonView() {
                     // calls, which was silently costing real rows out of the company list even
                     // with keyset pagination already in place.
                     const tMetrics = performance.now();
-                    const metricNames = await gatherAllMetricNames();
+                    const metricNames = await qdEnsureMetricRegistryLoaded();
                     console.log(`[QueryData timing][${QD_AUTOFILL_TAG}]   Autofill: metrics loading (${metricNames.length}): ${(performance.now() - tMetrics).toFixed(0)}ms`);
                     const tCompanies = performance.now();
                     const companyNames = await getCompanyNames();
@@ -7148,6 +12403,12 @@ function applyRibbonView() {
             // it. Each logs the event that triggered it precisely so a console log from a real
             // X-button close tells us which of them actually fires here.
             const handlePaneHiding = (evt) => {
+                // In the builder dialog these fire on every window focus change, and the clear
+                // below is an Excel.run over the 104,000-cell validation range — on a workbook
+                // whose dropdown the DIALOG never applied and must not remove. Both halves are
+                // guarded (not just this one) so the pair stays symmetric: qdPaneHidden must
+                // also stay latched true there, which is what keeps the three polls down.
+                if (QD_DIALOG_MODE) return;
                 qdPaneHidden = true;
                 clearAutofillValidationEverywhere(`pane hidden/closing via "${evt}" (visibilityState=${document.visibilityState})`);
             };
@@ -7165,6 +12426,7 @@ function applyRibbonView() {
             // never becomes visible again without a page load, which re-runs all of this anyway.
             let qdRestoreInFlight = null;
             const handlePaneShowing = (evt) => {
+                if (QD_DIALOG_MODE) return; // see handlePaneHiding — keeps qdPaneHidden latched
                 qdPaneHidden = false;
                 if (qdRestoreInFlight) return qdRestoreInFlight; // "visible" and "resume" can both land
                 const t0 = performance.now();
@@ -7223,6 +12485,14 @@ function applyRibbonView() {
             // Waits for pendingAutofillClear first — a genuine correctness dependency, since that
             // clear landing AFTER this apply would wipe the dropdown right back out.
             (async () => {
+                // THE most destructive thing a second page load could repeat. refreshAutofillSheet
+                // does worksheets.add("QD_Autofill_Data"), sets it veryHidden, writes three
+                // columns into it and creates the QDAutofillNames Defined Name; moveAutofillToSheet
+                // then applies data validation across A1:AZ2000 — 104,000 cells — on the user's
+                // active sheet. Two instances racing that is exactly the corruption the write
+                // fingerprint further down exists to prevent, and the dialog has no use for the
+                // dropdown at all: it is a pop-up window, not a sheet the user types into.
+                if (QD_DIALOG_MODE) return;
                 const tTotal = performance.now();
                 console.log(`[QueryData timing][${QD_AUTOFILL_TAG}] downloadtable startup — BEGIN`);
                 await pendingAutofillClear;
@@ -7355,6 +12625,25 @@ function detectSingleCompanyColumn(data) {
 // text/numeric formatting (columnFormats below) is unchanged either way — it's driven by each
 // column's `.name`/`.type`, which buildFormulaGrid already sets correctly (type: "text" for
 // CompName/Period, "number" for every metric column) for the SAME heuristics to apply.
+// Minimal single-cell counterpart to writeDownloadedTableToSheet, for TableGPT's entity-formula
+// path (tryBuildEntityFormulaFromQuery) — no title/meta rows, no grid, no DOM/status coupling
+// (unlike dtFnInsertFormulaAndShowStatus, which writes to the current selection and is wired into
+// Formula Picker's own sidebar). Just the formula + its number format at a resolved address.
+async function writeSingleFormulaToSheet(formula, numberFormat, writeTarget) {
+    await qdWithExcelBusy(() => Excel.run(async (ctx) => {
+        const sheet = ctx.workbook.worksheets.getItem(writeTarget.sheetName);
+        const range = sheet.getRangeByIndexes(writeTarget.row - 1, writeTarget.col - 1, 1, 1);
+        range.formulas = [[formula]];
+        if (numberFormat) range.numberFormat = [[numberFormat]];
+        sheet.activate();
+        await ctx.sync();
+    }));
+    return writeTarget.sheetName;
+}
+
+// writeAxisValuesToSheet lived here — Formula Picker v4's "export list" action (field-card
+// Export buttons), dead along with the checklist's own export view that was its only caller.
+
 async function writeDownloadedTableToSheet(data, writeTarget, singleCompanyInfo, asFormulas) {
     // The company column is dropped from the grid entirely for a single-company result —
     // its one value instead becomes a "Company" meta row below Description (see below) —
@@ -13494,7 +18783,15 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
             const raw = localStorage.getItem(MEM_KEY);
             if (raw) legacyMemory = memSanitize(JSON.parse(raw));
         } catch (e) { /* ignore corrupt data */ }
-        try { localStorage.removeItem(CHAT_HISTORY_KEY); localStorage.removeItem(MEM_KEY); } catch (e) { /* best-effort */ }
+        // The one and only localStorage WRITE this whole chat module performs at boot, and so the
+        // one that matters in the builder dialog: where storage is shared (Excel on the web), the
+        // dialog loading first would consume a pre-threads user's legacy history and memory before
+        // the task pane ever read them, and the pane — finding nothing to migrate — would hand them
+        // an empty thread instead. Skipping the removal there leaves the dialog with a throwaway
+        // in-memory thread it never persists, and leaves the migration for the pane to do once.
+        if (!QD_DIALOG_MODE) {
+            try { localStorage.removeItem(CHAT_HISTORY_KEY); localStorage.removeItem(MEM_KEY); } catch (e) { /* best-effort */ }
+        }
         if (!legacyHistory.length && !legacyMemory) return null; // a genuinely new user — nothing to migrate
         const t = emptyThread();
         t.title = "Earlier conversation";
@@ -13583,8 +18880,9 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
     // Reset in send()'s own finally block — a per-TURN flag, not a thread property, so continuing
     // the SAME thread later from the main DataGPT panel behaves normally (web tools allowed) again.
     let excelOnlyNextTurn = false;
-    // Table Builder's docked chat has no mode switcher of its own (see .dt-docked's CSS hiding
-    // .chat-mode-btn) — it's always auto-apply there, regardless of whatever the user's own
+    // Table Builder's TableGPT bubble has no mode switcher of its own (see .dt-tablegpt-bubble's
+    // CSS hiding .chat-composer, which .chat-mode-btn lives inside) — it's always auto-apply
+    // there, regardless of whatever the user's own
     // Manual/Auto preference is for the standalone DataGPT panel. Every write-confirmation check
     // in this file reads this instead of the raw `autoApplyEdits` variable directly.
     const effectiveAutoApply = () => autoApplyEdits || excelOnlyNextTurn;
@@ -17760,8 +23058,8 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
     // CSS's own box model) turned out wrong in practice — confirmed live 2026-10-29: thread rows
     // still rendered clipped behind the real header on an actual task pane, where the header's
     // true rendered height came out taller than that hand-computed figure. Measuring it directly
-    // (the same dynamic-positioning approach positionQueryHintPreview already uses elsewhere in
-    // this file, for the identical reason) is correct regardless of whatever's actually driving
+    // (the same dynamic-positioning approach used elsewhere in this file, for the identical
+    // reason) is correct regardless of whatever's actually driving
     // the real height — font metrics, a line-height this file doesn't control, OS/zoom
     // differences — none of which a hardcoded number can account for.
     const chatHeaderEl = panel.querySelector(".chat-header");
@@ -17871,7 +23169,11 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         // module-level counter: skipping a tick while it's held means this cheap, purely cosmetic
         // poll never competes with an actual Query Data operation the user is waiting on for the
         // one Office.js request channel.
-        if (chatSelectionPollInFlight || (typeof qdExcelBusy === "number" && qdExcelBusy > 0)) return;
+        // qdPaneHidden as well as qdExcelBusy: unlike Query Data's own two polls this one only
+        // ever checked the busy counter, which leaves it as the single poll still firing Excel.run
+        // inside the builder dialog — where every tick would reject, forever. (It is reachable
+        // there: openPanel starts it, and #chatPanel is what the docked TableGPT bubble shows.)
+        if (chatSelectionPollInFlight || qdPaneHidden || (typeof qdExcelBusy === "number" && qdExcelBusy > 0)) return;
         chatSelectionPollInFlight = true;
         try {
             let text = null;
@@ -17963,8 +23265,8 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
     sendBtn.addEventListener("click", () => { if (busy) stopCurrentTurn(); else send(); });
     renderSendBtn(); // markup ships the send glyph; make the JS the single source of truth from here
 
-    // ── Bridge for Table Builder's docked chat (see dockChatPanel/__goiaChatBridge usage in the
-    // downloadtable view's own code) ──
+    // ── Bridge for Table Builder's floating TableGPT bubble (see openTableGptBubble/
+    // __goiaChatBridge usage in the downloadtable view's own code) ──
     // This whole feature is a closure with no exports — everything below is the minimum surface
     // another part of the page needs to drive it: which thread is active, sending a message through
     // the real tool-calling loop (Excel-only for that turn), and narrating a message into the
