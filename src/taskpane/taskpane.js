@@ -8401,7 +8401,7 @@ function applyRibbonView() {
                     }
                     const grid = buildLiveFormulaGrid(opts, writeTarget);
                     if (!grid) return { ok: false, message: "Nothing to insert." };
-                    const sheetName = await writeDownloadedTableToSheet(grid, writeTarget, grid.singleCompanyName ? { companyName: grid.singleCompanyName } : null, true);
+                    const sheetName = await writeDownloadedTableToSheet(grid, writeTarget, grid.singleCompanyName ? { companyName: grid.singleCompanyName, label: grid.singleEntityLabel } : null, true);
                     return {
                         ok: true,
                         message: `✓ Wrote ${grid.rows.length} row${grid.rows.length === 1 ? "" : "s"} to "${sheetName}" at ${blockAddress(writeTarget.row, writeTarget.col, grid.rows.length + 1, grid.columns.length)}.`,
@@ -9819,6 +9819,13 @@ function applyRibbonView() {
             // ordinary Company pipeline, never an exception that blocks it. See
             // tryBuildEntityFormulaFromQuery (near generateSql) for how its result is used — only
             // matched:true + confidence:"high" counts as a match there.
+            // requestShape "table" (plural entities/metrics/periods) was simply DECLINED before —
+            // the single-value shape below is untouched (same fields, same meaning), a table
+            // request now ALSO comes back matched, just with array fields instead and
+            // requestShape:"table", read by tryBuildEntityTableFromQuery (below
+            // tryBuildEntityFormulaFromQuery) rather than the single-cell path. One LLM call
+            // covers both shapes — a second round trip just to ask "actually, is it a table?"
+            // would double the latency this triage step already adds to every message.
             const classifyEntityRequest = async (userQuery) => {
                 try {
                     const entityTypes = await getEntityRegistry();
@@ -9831,21 +9838,32 @@ function applyRibbonView() {
                         + "a request superficially resembles one. If a request is at all plausibly about a company's own "
                         + "financials, decline (matched:false) — do not guess it's one of these.\n\n"
                         + "ENTITY TYPES:\n" + catalogText + "\n\n"
-                        + "Decide whether the request clearly asks for exactly ONE value: one specific entity instance "
-                        + "(for \"Sector\", one specific sector+metric pair) x one specific metric x at most one period "
-                        + "(no period named just means \"latest\" — still a match, not a decline).\n\n"
-                        + "Decline (matched:false) when: it's about a company's own standard financials; it names "
-                        + "MULTIPLE entities, MULTIPLE metrics, or a period RANGE/ranking/comparison/list; or you're not "
-                        + "confident it fits exactly one listed type.\n\n"
+                        + "First decide the SHAPE of the request:\n"
+                        + "- \"single\": exactly one entity instance (for \"Sector\", one sector+metric pair) x one "
+                        + "metric x at most one period (no period named just means \"latest\" — still a match).\n"
+                        + "- \"table\": the SAME kind of request, but with MULTIPLE entities (named individually, OR "
+                        + "\"all\"/\"every\" of that type), and/or MULTIPLE metrics, and/or a period RANGE/list/count "
+                        + "(\"last 5 years\", \"FY22 and FY24\", \"last 3\"). At least one of the three must be plural "
+                        + "for this shape — if all three are singular it's \"single\", not \"table\".\n\n"
+                        + "Decline (matched:false, both shapes) when: it's about a company's own standard financials; "
+                        + "it's a RANKING/sort/top-N/comparison asking which one wins, not a plain list of values; or "
+                        + "you're not confident it fits exactly one listed type.\n\n"
                         + "Return STRICT JSON, nothing else, no markdown fences:\n"
-                        + "{\"matched\": bool, \"entityType\": string|null, \"entityNameText\": string|null, "
-                        + "\"metricText\": string|null, \"periodText\": string|null, \"confidence\": \"high\"|\"medium\"|\"low\"}\n\n"
-                        + "entityType must be EXACTLY one of the listed entity type names, or null. entityNameText/"
-                        + "metricText/periodText are the user's own raw wording for each — not normalized or looked up, "
-                        + "a later step resolves them against real data — or null if not mentioned. Only "
-                        + "matched:true with confidence:\"high\" is ever actually used, so set confidence \"medium\"/"
-                        + "\"low\" (or matched:false) rather than guess.";
-                    const result = await callQueryDataLLM("Entity triage", systemPrompt, userQuery, 300, QD_INTENT_CLASSIFIER_MODEL, "minimal");
+                        + "{\"matched\": bool, \"entityType\": string|null, \"requestShape\": \"single\"|\"table\"|null, "
+                        + "\"entityNameText\": string|null, \"metricText\": string|null, \"periodText\": string|null, "
+                        + "\"entityNameTexts\": string[]|null, \"allEntities\": bool, \"metricTexts\": string[]|null, "
+                        + "\"periodRangeText\": string|null, \"confidence\": \"high\"|\"medium\"|\"low\"}\n\n"
+                        + "entityType must be EXACTLY one of the listed entity type names, or null. For \"single\", "
+                        + "fill entityNameText/metricText/periodText (the user's own raw wording for each, not "
+                        + "normalized/looked up — a later step resolves them against real data — null if not "
+                        + "mentioned) and leave the plural fields null/false. For \"table\", fill entityNameTexts "
+                        + "(one raw string per named entity — e.g. [\"HDFC AMC\", \"ICICI Pru\"]) OR set allEntities "
+                        + "true instead if the user said \"all\"/\"every\" rather than naming any, fill metricTexts "
+                        + "(one raw string per metric, even if there's only one), and periodRangeText (the user's raw "
+                        + "wording for the period range/count/list — null means \"latest\" only) — leave the singular "
+                        + "fields null. Only matched:true with confidence:\"high\" is ever actually used, so set "
+                        + "confidence \"medium\"/\"low\" (or matched:false) rather than guess.";
+                    const result = await callQueryDataLLM("Entity triage", systemPrompt, userQuery, 500, QD_INTENT_CLASSIFIER_MODEL, "minimal");
                     if (!result || typeof result !== "object") return { matched: false };
                     return result;
                 } catch (e) {
@@ -10972,6 +10990,14 @@ function applyRibbonView() {
                     description,
                     columns,
                     rows,
+                    // The meta-row LABEL writeDownloadedTableToSheet uses for singleCompanyName —
+                    // "Company" is right for Company Financials, but was being hardcoded even for
+                    // a non-Company entity collapsed the same way (a single pinned PMS provider,
+                    // say), reading as "Company: HDFC AMC". entityType IS the right word here for
+                    // every OTHER Tier-1 entity (PMS, Sector, …), so it's carried through whenever
+                    // this isn't Company — undefined (not this field at all) when entities isn't
+                    // collapsed, same as singleCompanyName itself.
+                    singleEntityLabel: collapseEntity && entityType !== "Company" ? entityType : null,
                     singleCompanyName: collapseEntity ? fixedVals.entities : null,
                 };
             };
@@ -11202,24 +11228,30 @@ function applyRibbonView() {
             };
 
             // TableGPT's entity-registry.json resolution path — the GIA.ENTITY() counterpart to
-            // the rest of generateSql's GIA.GET()-shaped Company pipeline below. Called as the
-            // very FIRST thing generateSql does, before extractPlanAndTables ever runs, so a
-            // confident entity match never also pays for (or risks confusing) the Company
-            // extraction prompt. v1 scope only: one entity + one metric + one period per request
-            // (defaulting to "latest"), no ranges/rankings/multi-entity — see the plan.
+            // the rest of generateSql's GIA.GET()-shaped Company pipeline below. Takes the SAME
+            // classifyEntityRequest result generateSql already ran once (see its own call site) —
+            // not a second, redundant LLM round trip for the same question. Called as the very
+            // FIRST thing generateSql does, before extractPlanAndTables ever runs, so a confident
+            // entity match never also pays for (or risks confusing) the Company extraction
+            // prompt. v1 scope: one entity + one metric + one period per request (defaulting to
+            // "latest"), no ranking/comparison. A PLURAL request (requestShape:"table") is
+            // explicitly left to tryBuildEntityTableFromQuery just below, never attempted here —
+            // every singular field it would need (entityNameText etc.) comes back null for that
+            // shape, which used to silently misroute into a confusing "couldn't find a metric
+            // matching ''" decline instead of ever reaching the table path at all.
             //
-            // Returns null when the classifier didn't confidently match an entity type at all —
-            // the caller falls straight through to the unchanged Company pipeline in that case.
-            // Once the classifier HAS committed to one entity type, every other failure (unknown
-            // entity name, unknown metric, unknown period) returns a clean decline in the same
-            // {sql:"", tables_used:[], explanation} shape the Company pipeline's own declines use
-            // (see resolvePlanCompanies' call site) — never falls through to a second, Company-
-            // flavored decline, which would just be confusing after the classifier already said
-            // "this is a PMS question" (or Sector/F&O/etc).
-            const tryBuildEntityFormulaFromQuery = async (userQuery) => {
+            // Returns null when the classifier didn't confidently match an entity type at all (or
+            // matched a TABLE-shaped request) — the caller falls through to try the table path
+            // next, then the unchanged Company pipeline after that. Once the classifier HAS
+            // committed to one entity type for a SINGLE-shaped request, every other failure
+            // (unknown entity name, unknown metric, unknown period) returns a clean decline in the
+            // same {sql:"", tables_used:[], explanation} shape the Company pipeline's own declines
+            // use (see resolvePlanCompanies' call site) — never falls through to a second,
+            // Company-flavored decline, which would just be confusing after the classifier already
+            // said "this is a PMS question" (or Sector/F&O/etc).
+            const tryBuildEntityFormulaFromQuery = async (classified) => {
                 try {
-                    const classified = await classifyEntityRequest(userQuery);
-                    if (!classified || !classified.matched || classified.confidence !== "high" || !classified.entityType) return null;
+                    if (!classified || !classified.matched || classified.confidence !== "high" || !classified.entityType || classified.requestShape === "table") return null;
                     const entityTypes = await getEntityRegistry();
                     const entityDef = entityTypes.find((e) => e.entity === classified.entityType);
                     if (!entityDef) return null;
@@ -11287,10 +11319,208 @@ function applyRibbonView() {
                 }
             };
 
+            // ── TableGPT's entity-registry.json TABLE path (GIA.ENTITY(), plural requests) ──────
+            //
+            // tryBuildEntityFormulaFromQuery above only ever writes ONE cell. A requestShape:
+            // "table" classification (multiple entities, and/or multiple metrics, and/or a period
+            // range) reaches here instead, and comes back as a live multi-row/column grid — the
+            // same buildLiveFormulaGrid the Formula Picker's own v4 sandbox already builds its
+            // table from, just fed resolved-from-chat data instead of grid UI state.
+            //
+            // v1 scope: metric_type "column" entities only (PMS, Mutual Fund Scheme, …) — "row"
+            // (Sector: entity+metric COUPLED into one axis) and "dynamic" (F&O/Operational: each
+            // entity instance has its OWN metric/period catalog, fetched from its own JSON) each
+            // need a resolution shape of their own a single v1 pass doesn't cover; both decline
+            // cleanly below rather than being attempted half-right.
+            const TABLEGPT_ENTITY_TABLE_ROW_CAP = 30;
+            const TABLEGPT_ENTITY_TABLE_COL_CAP = 15;
+
+            // Resolves MULTIPLE entity-name texts against entityDef's own list_entities query, one
+            // fuzzy match per text — same matcher resolveEntityName uses for a single name, just
+            // run once per requested name so the caller can report exactly which (if any) didn't
+            // resolve, rather than failing the whole request on the first miss.
+            const resolveEntityNamesList = async (entityDef, nameTexts) => {
+                const query = entityDef.ui_queries && entityDef.ui_queries.list_entities;
+                if (!query || !query.sql) return null;
+                const data = await runGeneratedSql(query.sql, null, `entity table: ${entityDef.entity} entities`);
+                const list = (data.rows || []).map((r) => ({ id: r[0], name: String(r[1] == null ? "" : r[1]) })).filter((e) => e.name);
+                const resolved = [], unresolved = [];
+                (nameTexts || []).forEach((text) => {
+                    const match = pickBestFuzzyMatch(list, text, (c) => c.name);
+                    if (match) resolved.push(match); else unresolved.push(text);
+                });
+                return { resolved, unresolved, universe: list };
+            };
+            // Same idea for metric texts, against a "column" entity's own metric catalog — mirrors
+            // tryBuildEntityFormulaFromQuery's own "column" branch exactly (list_available_metrics
+            // when the registry declares one, entityDef.available_metrics otherwise), generalized
+            // from one metricText to several.
+            const resolveColumnMetricsList = async (entityDef, metricTexts) => {
+                let candidates;
+                const metricsQuery = entityDef.ui_queries && entityDef.ui_queries.list_available_metrics;
+                if (metricsQuery && metricsQuery.sql) {
+                    const data = await runGeneratedSql(metricsQuery.sql, null, `entity table: ${entityDef.entity} metrics`);
+                    const labels = (data.rows || []).map((r) => String(r[0] == null ? "" : r[0])).filter(Boolean);
+                    candidates = labels.map((l) => ({ raw: l, label: l }));
+                } else {
+                    candidates = (entityDef.available_metrics || []).map((m) => ({ raw: m.column, label: m.label || m.column }));
+                }
+                const resolved = [], unresolved = [];
+                (metricTexts || []).forEach((text) => {
+                    const match = pickBestFuzzyMatch(candidates, text, (c) => c.label);
+                    if (match) resolved.push(match); else unresolved.push(text);
+                });
+                return { resolved, unresolved, universe: candidates };
+            };
+            // periodsList is already most-recent-first (same convention resolveEntityPeriod's own
+            // comment documents). Three readings of rangeText, tried in order: empty/"latest" ->
+            // just the one most recent period (same as the single-cell path); "last/past N" -> the
+            // N most recent; otherwise a comma/"and"-separated list of explicit periods, each
+            // fuzzy-matched independently — falling back to "latest alone" rather than a hard
+            // decline if nothing recognizable parses out, since silently defaulting to the most
+            // recent period is far less surprising here than refusing the whole table over one
+            // unparsed phrase.
+            const resolvePeriodRange = (periodsList, rangeText) => {
+                const list = (periodsList || []).filter(Boolean);
+                if (!list.length) return [];
+                const text = String(rangeText || "").trim();
+                if (!text || /latest|current|now|today/i.test(text)) return list.slice(0, 1);
+                const nMatch = text.match(/(\d+)/);
+                if (nMatch && /last|past|recent|trailing/i.test(text)) return list.slice(0, Math.max(1, parseInt(nMatch[1], 10)));
+                const parts = text.split(/,|\band\b/i).map((s) => s.trim()).filter(Boolean);
+                if (parts.length > 1) {
+                    const seen = new Set();
+                    const resolved = [];
+                    parts.forEach((p) => {
+                        const m = pickBestFuzzyMatch(list, p, (x) => x);
+                        if (m && !seen.has(m)) { seen.add(m); resolved.push(m); }
+                    });
+                    if (resolved.length) return resolved;
+                }
+                const single = pickBestFuzzyMatch(list, text, (p) => p);
+                return single ? [single] : list.slice(0, 1);
+            };
+            // Which TWO of {entities, metrics, periods} become the grid's rows/cols, and which ONE
+            // is fixed to a single literal value — TableGPT has no axis-swap tabs to let the user
+            // redirect this afterward the way the v4 sandbox does, so it has to land on a sensible
+            // shape on the first try. Any axis with >1 resolved value MUST be a grid axis (fixing
+            // it would silently drop everything past its first value) — at most two can be, for a
+            // flat 2-D grid, so a genuine 3-way plural falls back to the same entities x metrics
+            // (period fixed) shape the sandbox itself defaults to.
+            const dtFnV4TgAxisAssignment = (entitiesCount, metricsCount, periodsCount) => {
+                const order = ["entities", "metrics", "periods"];
+                const counts = { entities: entitiesCount, metrics: metricsCount, periods: periodsCount };
+                const mustBeGrid = order.filter((a) => counts[a] > 1);
+                if (mustBeGrid.length >= 2) {
+                    const [rowsAxis, colsAxis] = order.filter((a) => mustBeGrid.includes(a)).slice(0, 2);
+                    return { rowsAxis, colsAxis, fixedAxis: order.find((a) => a !== rowsAxis && a !== colsAxis) };
+                }
+                if (mustBeGrid[0] === "metrics") return { rowsAxis: "metrics", colsAxis: "periods", fixedAxis: "entities" };
+                if (mustBeGrid[0] === "periods") return { rowsAxis: "entities", colsAxis: "periods", fixedAxis: "metrics" };
+                return { rowsAxis: "entities", colsAxis: "metrics", fixedAxis: "periods" }; // "entities", or nothing plural at all
+            };
+            const tryBuildEntityTableFromQuery = async (classified) => {
+                try {
+                    if (!classified || !classified.matched || classified.confidence !== "high" || !classified.entityType || classified.requestShape !== "table") return null;
+                    const entityTypes = await getEntityRegistry();
+                    const entityDef = entityTypes.find((e) => e.entity === classified.entityType);
+                    if (!entityDef) return null;
+                    const decline = (msg) => ({ sql: "", tables_used: [], explanation: msg });
+                    if (entityDef.metric_type !== "column") {
+                        return decline(`Tables of ${entityDef.entity} data aren't supported yet — try asking for one ${entityDef.entity.toLowerCase()} at a time.`);
+                    }
+
+                    // ── Entities ──
+                    let entityRows;
+                    if (classified.allEntities) {
+                        const query = entityDef.ui_queries && entityDef.ui_queries.list_entities;
+                        if (!query || !query.sql) return null;
+                        const data = await runGeneratedSql(query.sql, null, `entity table: ${entityDef.entity} entities`);
+                        entityRows = (data.rows || []).map((r) => ({ id: r[0], name: String(r[1] == null ? "" : r[1]) })).filter((e) => e.name);
+                    } else {
+                        const names = (classified.entityNameTexts && classified.entityNameTexts.length) ? classified.entityNameTexts : [classified.entityNameText].filter(Boolean);
+                        if (!names.length) return decline(`Which ${entityDef.entity.toLowerCase()}(s) did you mean?`);
+                        const res = await resolveEntityNamesList(entityDef, names);
+                        if (!res) return null;
+                        if (res.unresolved.length) return decline(`Couldn't find a ${entityDef.entity} matching "${res.unresolved.join('", "')}" — check the spelling?`);
+                        entityRows = res.resolved;
+                    }
+                    if (!entityRows.length) return decline(`Couldn't find any ${entityDef.entity} matching that request.`);
+                    const cappedEntities = entityRows.slice(0, TABLEGPT_ENTITY_TABLE_ROW_CAP);
+
+                    // ── Metrics ──
+                    const metricTexts = (classified.metricTexts && classified.metricTexts.length) ? classified.metricTexts : [classified.metricText].filter(Boolean);
+                    if (!metricTexts.length) return decline("Which metric(s) did you mean?");
+                    const metricsRes = await resolveColumnMetricsList(entityDef, metricTexts);
+                    if (metricsRes.unresolved.length) return decline(`Couldn't find a metric matching "${metricsRes.unresolved.join('", "')}" for ${entityDef.entity} — check the spelling?`);
+                    const cappedMetrics = metricsRes.resolved.slice(0, TABLEGPT_ENTITY_TABLE_COL_CAP);
+
+                    // ── Periods — scoped to the FIRST resolved entity, same approximation the
+                    // Formula Picker's own period-candidate resolution already makes rather than a
+                    // per-entity union (dtFnV4GetAxisCandidates' "periods" branch, same reasoning).
+                    const periodsQuery = entityDef.ui_queries && entityDef.ui_queries.list_periods_for_entity;
+                    if (!periodsQuery || !periodsQuery.sql) return null;
+                    const psql = periodsQuery.sql.replace(/\{\{entityId\}\}/g, `'${escapeSqlLiteral(cappedEntities[0].id)}'`);
+                    const pdata = await runGeneratedSql(psql, null, "entity table: periods");
+                    const allPeriods = (pdata.rows || []).map((r) => String(r[0])).filter(Boolean);
+                    if (!allPeriods.length) return decline(`Couldn't find any periods for ${cappedEntities[0].name}.`);
+                    const periods = resolvePeriodRange(allPeriods, classified.periodRangeText || classified.periodText).slice(0, TABLEGPT_ENTITY_TABLE_COL_CAP);
+                    if (!periods.length) return decline(`Couldn't match "${classified.periodRangeText || classified.periodText || "latest"}" to any available period for ${cappedEntities[0].name}.`);
+
+                    // ── Axis assignment + buildLiveFormulaGrid-compatible opts ──
+                    const { rowsAxis, colsAxis, fixedAxis } = dtFnV4TgAxisAssignment(cappedEntities.length, cappedMetrics.length, periods.length);
+                    const allValues = { entities: cappedEntities.map((e) => e.name), metrics: cappedMetrics.map((m) => m.raw), periods };
+                    const axisValues = {};
+                    axisValues[rowsAxis] = allValues[rowsAxis];
+                    axisValues[colsAxis] = allValues[colsAxis];
+                    axisValues[fixedAxis] = [allValues[fixedAxis][0]];
+                    const fixedVals = {};
+                    fixedVals[fixedAxis] = allValues[fixedAxis][0];
+                    const metricLabels = new Map(cappedMetrics.map((m) => [m.raw, m.label]));
+
+                    const opts = {
+                        formulaKind: "ENTITY",
+                        entityType: entityDef.entity,
+                        rowsAxis, colsAxis, axisValues, fixedVals,
+                        metricPeriods: {},
+                        metricLabels,
+                        periodsAvailableForRow: null,
+                    };
+
+                    const noteBits = [];
+                    if (entityRows.length > cappedEntities.length) noteBits.push(`showing ${cappedEntities.length} of ${entityRows.length} matched ${entityDef.entity.toLowerCase()}s`);
+                    if (metricsRes.resolved.length > cappedMetrics.length) noteBits.push(`${cappedMetrics.length} of ${metricsRes.resolved.length} metrics`);
+                    if (allPeriods.length && periods.length < allPeriods.length && /last|past|recent|trailing/i.test(classified.periodRangeText || "") === false && periods.length > 1 && periods.length === TABLEGPT_ENTITY_TABLE_COL_CAP) noteBits.push(`capped at ${TABLEGPT_ENTITY_TABLE_COL_CAP} periods`);
+
+                    return {
+                        sql: "", tables_used: [], explanation: "",
+                        entityTableOpts: opts,
+                        entityTableRowsCount: axisValues[rowsAxis].length,
+                        entityTableColsCount: axisValues[colsAxis].length,
+                        // Whether this grid collapses entities into a single meta row below the
+                        // title (fixedAxis === "entities" — see buildLiveFormulaGrid's own
+                        // collapseEntity) — the caller needs this to reserve the right BLOCK SIZE
+                        // before building the grid for real, same as buildFormulaGrid's own
+                        // collapseCompany already does for the Company path.
+                        entityTableCollapsesEntity: fixedAxis === "entities",
+                        entityTableNote: noteBits.join("; "),
+                    };
+                } catch (e) {
+                    console.warn("[QueryData] entity table resolution failed:", e.message);
+                    return null;
+                }
+            };
+
             const generateSql = async (userQuery, onProgress, clickTime) => {
                 currentTrace = []; // fresh trace for this question — see traceLLM/traceLookup above
-                const entityResult = await tryBuildEntityFormulaFromQuery(userQuery);
+                // ONE classification call feeds both the single-cell and table entity paths —
+                // see tryBuildEntityFormulaFromQuery's own comment for why a second, redundant
+                // triage call per message would be wasteful.
+                const entityClassified = await classifyEntityRequest(userQuery);
+                const entityResult = await tryBuildEntityFormulaFromQuery(entityClassified);
                 if (entityResult) return entityResult;
+                const entityTableResult = await tryBuildEntityTableFromQuery(entityClassified);
+                if (entityTableResult) return entityTableResult;
                 if (onProgress) onProgress("Picking the right table(s) and mapping your request…");
                 const tPlanStart = performance.now();
                 if (typeof clickTime === "number") {
@@ -11698,6 +11928,35 @@ function applyRibbonView() {
                         const msg = `Wrote a live formula to ${whereText}.`;
                         outcome = `ENTITY FORMULA — ${msg}\n(${formula})`;
                         bridge.narrate("assistant", msg);
+                        return;
+                    }
+                    // The TABLE counterpart (see tryBuildEntityTableFromQuery) — a plural entity
+                    // request (multiple PMS providers, multiple metrics, a period range, …)
+                    // becomes a live GIA.ENTITY() grid the same way the v4 sandbox's own Insert
+                    // button builds one, just reached from chat instead of the builder UI.
+                    if (result.entityTableOpts) {
+                        // Mirrors the Company grid's own neededRows exactly: QD_TABLE_META_ROWS
+                        // (title) + the collapsed-entity meta row, if any + 1 header + the data
+                        // rows. Getting this wrong reserves too SMALL a block — writeDownloadedTable
+                        // ToSheet writes unconditionally, so an under-reservation overlaps
+                        // whatever real data sits just past it.
+                        const neededRows = QD_TABLE_META_ROWS + (result.entityTableCollapsesEntity ? 1 : 0) + 1 + result.entityTableRowsCount;
+                        const neededCols = result.entityTableColsCount + 1; // +1 row-label column
+                        const block = (await getSelectedCellAnchor(neededRows, neededCols)) || (await findFirstBlankBlock(neededRows, neededCols));
+                        const formulaWriteTarget = { sheetName: block.sheetName, row: block.row, col: block.col };
+                        const grid = buildLiveFormulaGrid(result.entityTableOpts, formulaWriteTarget);
+                        if (grid) {
+                            const singleCompanyInfo = grid.singleCompanyName ? { companyName: grid.singleCompanyName, label: grid.singleEntityLabel } : null;
+                            const sheetName = await writeDownloadedTableToSheet(grid, formulaWriteTarget, singleCompanyInfo, true);
+                            const whereText = `"${sheetName}" at ${blockAddress(formulaWriteTarget.row, formulaWriteTarget.col, neededRows, neededCols)}`;
+                            const noteText = result.entityTableNote ? ` (${result.entityTableNote})` : "";
+                            const msg = `Wrote ${grid.rows.length} live formula row${grid.rows.length === 1 ? "" : "s"} to ${whereText}${noteText}.`;
+                            outcome = `ENTITY TABLE — ${msg}`;
+                            bridge.narrate("assistant", msg);
+                            return;
+                        }
+                        outcome = "DECLINED — entity table resolution produced no buildable grid.";
+                        bridge.narrate("assistant", "Couldn't build a table out of that — try naming the entities, metric(s) and period more specifically?");
                         return;
                     }
                     if (!result.sql) {
@@ -12697,11 +12956,13 @@ async function writeDownloadedTableToSheet(data, writeTarget, singleCompanyInfo,
         // A single-company result gets one extra meta row — "Company" / the name — directly
         // below Title and above the header, instead of repeating that company's name down every
         // data row. Everything below (header, data, number formats) shifts down by exactly this
-        // one row.
+        // one row. The label itself defaults to "Company" (every existing caller) but reads as
+        // the real entity type for anything else (a single pinned PMS provider, say) — see
+        // buildLiveFormulaGrid's own singleEntityLabel.
         if (singleCompanyInfo) {
             const companyRowCols = Math.max(2, metaCols); // "Company" + the name always need at least 2 cells
             const companyRow = sheet.getRangeByIndexes(metaR0 + QD_TABLE_META_ROWS, c0, 1, companyRowCols);
-            companyRow.values = [["Company", singleCompanyInfo.companyName, ...Array.from({ length: companyRowCols - 2 }, () => "")]];
+            companyRow.values = [[singleCompanyInfo.label || "Company", singleCompanyInfo.companyName, ...Array.from({ length: companyRowCols - 2 }, () => "")]];
             companyRow.format.font.bold = true;
             companyRow.format.horizontalAlignment = "Left";
         }
