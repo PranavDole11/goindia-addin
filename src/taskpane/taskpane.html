@@ -2911,6 +2911,12 @@
                     .dt-composer-send:hover { background: #1f4a80; }
                     .dt-composer-send:active { transform: scale(0.94); }
                     .dt-composer-send:disabled { opacity: 0.55; cursor: default; }
+                    /* While a TableGPT turn is in flight this button doubles as the Stop control
+                       (see renderGenerateBtn in taskpane.js) — same red #chatSend.stop already uses
+                       for DataGPT's own send/stop button. .chat-stop-icon itself is a plain,
+                       non-ID-scoped class, so it's reused here as-is. */
+                    .dt-composer-send.stop { background: #b80000; }
+                    .dt-composer-send.stop:hover { background: #9a0000; }
                     #dtTextModePanel .fb-status { margin-top: 6px; }
                     /* Title bar (.fb-header is shared with other .fb-box views — e.g. Download
                        Data — so this is scoped to Table Builder only): just plain text "Data

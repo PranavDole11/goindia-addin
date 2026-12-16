@@ -2232,6 +2232,26 @@ function applyRibbonView() {
             const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
             const OPENROUTER_KEY = process.env.OPENROUTER_KEY; // injected at build time from .env — see webpack.config.js
 
+            // The in-flight TableGPT turn's AbortController (null when idle) — lets generateBtn
+            // double as a Stop control, the same role #chatSend plays in setupAskClaudeChat's own
+            // loop (see renderSendBtn/stopCurrentTurn there). Declared here, not inside the click
+            // handler, since it has to survive between "start a turn" and "a later click on the
+            // same button stops it".
+            let tgptAbort = null;
+            const renderGenerateBtn = () => {
+                if (tgptAbort) {
+                    generateBtn.disabled = false;
+                    generateBtn.innerHTML = '<span class="chat-stop-icon"></span>';
+                    generateBtn.title = "Stop";
+                    generateBtn.classList.add("stop");
+                } else {
+                    generateBtn.disabled = false;
+                    generateBtn.innerHTML = "➤";
+                    generateBtn.title = "Send";
+                    generateBtn.classList.remove("stop");
+                }
+            };
+
             // A success message ("Downloaded N rows to...") auto-hides after a few seconds rather
             // than sitting there indefinitely — an error or an in-progress step ("Running the
             // query…") stays put until the user acts or the flow itself overwrites it with the next
@@ -8880,11 +8900,12 @@ function applyRibbonView() {
             // handling (model, strict-JSON expectation, error surfacing). usage.include asks
             // OpenRouter to report this specific call's actual dollar cost in the response, logged
             // to the console below — one line per call, labeled by what it was for.
-            const callQueryDataLLM = async (label, systemPrompt, userPrompt, maxTokens, model, reasoningEffort) => {
+            const callQueryDataLLM = async (label, systemPrompt, userPrompt, maxTokens, model, reasoningEffort, signal) => {
                 model = model || DOWNLOADTABLE_SQL_MODEL;
                 const res = await fetch(OPENROUTER_URL, {
                     method: "POST",
                     headers: { "Content-Type": "application/json", "Authorization": `Bearer ${OPENROUTER_KEY}` },
+                    signal,
                     body: JSON.stringify({
                         model,
                         messages: [
@@ -9519,7 +9540,7 @@ function applyRibbonView() {
                 return out.join("\n");
             };
 
-            const generateSqlFromSchemas = async (userQuery, schemaMarkdown, shortlistHint) => {
+            const generateSqlFromSchemas = async (userQuery, schemaMarkdown, shortlistHint, signal) => {
                 // Deliberately tightened to high-level guidance + concrete rules only where the
                 // model would otherwise plausibly get it wrong (TRY_CAST, per-entity "latest",
                 // estimate-row filtering) — not a restatement of the input format in prose, which
@@ -9612,7 +9633,7 @@ function applyRibbonView() {
                 // not a tight fit to it — this model only ever bills for tokens it actually
                 // generates, so slack here costs nothing on a query that completes well under it.
                 const tLlm = performance.now();
-                const result = await callQueryDataLLM("Stage 2: SQL generation", systemPrompt, userPrompt, 12000, DOWNLOADTABLE_FALLBACK_SQL_MODEL);
+                const result = await callQueryDataLLM("Stage 2: SQL generation", systemPrompt, userPrompt, 12000, DOWNLOADTABLE_FALLBACK_SQL_MODEL, undefined, signal);
                 console.log(`[QueryData timing]   Stage 2 LLM call (${DOWNLOADTABLE_FALLBACK_SQL_MODEL}), prompt ${userPrompt.length.toLocaleString()} chars: ${(performance.now() - tLlm).toFixed(0)}ms`);
                 return result;
             };
@@ -9916,7 +9937,7 @@ function applyRibbonView() {
             // tryBuildEntityFormulaFromQuery) rather than the single-cell path. One LLM call
             // covers both shapes — a second round trip just to ask "actually, is it a table?"
             // would double the latency this triage step already adds to every message.
-            const classifyEntityRequest = async (userQuery) => {
+            const classifyEntityRequest = async (userQuery, signal) => {
                 try {
                     const entityTypes = await getEntityRegistry();
                     if (!entityTypes.length) return { matched: false };
@@ -9984,7 +10005,7 @@ function applyRibbonView() {
                         + "other with reasonable confidence. clarifyingQuestion must then be ONE short, specific question "
                         + "that would actually resolve it (e.g. \"Do you mean the Commodities sector's own gold price "
                         + "series, or something else?\"), never a generic \"can you clarify?\".";
-                    const result = await callQueryDataLLM("Entity triage", systemPrompt, userQuery, 600, QD_INTENT_CLASSIFIER_MODEL, "minimal");
+                    const result = await callQueryDataLLM("Entity triage", systemPrompt, userQuery, 600, QD_INTENT_CLASSIFIER_MODEL, "minimal", signal);
                     if (!result || typeof result !== "object") return { matched: false };
                     return result;
                 } catch (e) {
@@ -10370,10 +10391,11 @@ function applyRibbonView() {
             // this way — reachable from here because function bodies resolve names at CALL time,
             // not declaration time, and nothing calls this before the whole block finishes
             // initializing.
-            const callEntityAgentTurn = async (messages) => {
+            const callEntityAgentTurn = async (messages, signal) => {
                 const res = await fetch(OPENROUTER_URL, {
                     method: "POST",
                     headers: { "Content-Type": "application/json", "Authorization": `Bearer ${OPENROUTER_KEY}` },
+                    signal,
                     body: JSON.stringify({
                         model: TABLEGPT_AGENT_MODEL, messages, tools: ENTITY_AGENT_TOOLS, tool_choice: "auto",
                         // max_tokens 1500 with no reasoning budget was far too low, and silently
@@ -10418,7 +10440,7 @@ function applyRibbonView() {
                 };
             };
 
-            const runEntityToolCallingAgent = async (userQuery, onProgress) => {
+            const runEntityToolCallingAgent = async (userQuery, onProgress, ctx, signal) => {
                 try {
                     const entityTypes = await getEntityRegistry();
                     if (!entityTypes.length) return { matched: false };
@@ -10493,12 +10515,43 @@ function applyRibbonView() {
                         + "Call exactly ONE of emit_result or answer_informationally, last, after whatever tool "
                         + "calls you needed.";
 
+                    // ctx (from bridge.getSessionContext(), see its own comment) carries this
+                    // thread's recent raw turns plus short compacted notes for turns already past
+                    // that window — the same two-part compaction/memory scheme DataGPT's own main
+                    // loop feeds itself (rawWindow() + sessionNotes()). ctx.rawMessages already
+                    // ends with the current question (read AFTER it was narrated/pushed), so it
+                    // replaces the old bare `{role:"user", content:userQuery}` entirely rather than
+                    // sitting alongside it — exactly how DataGPT's own
+                    // `[{role:"system",...}, ...rawWindow()]` works. No ctx (or an empty/fresh
+                    // thread) falls back to exactly the single-question shape this agent always
+                    // used before this existed.
+                    const notesBlock = ctx && ctx.notes
+                        ? `\n\n=== EARLIER TURNS IN THIS CONVERSATION (compacted; the catalog/workbook is the source of truth for exact figures) ===\n${ctx.notes}\n=== END ===`
+                        : "";
+                    // Only relevant once ctx.rawMessages actually carries more than this one
+                    // question (a brand-new thread's first message still falls back to the bare
+                    // single-user-message shape just below, where this guidance is moot) — but
+                    // cheap to always include, and the raw messages below can otherwise look like
+                    // unanswered prior questions rather than resolved context for a follow-up like
+                    // "now also show their PE".
+                    const historyNote = (ctx && ctx.rawMessages && ctx.rawMessages.length > 1)
+                        ? "\n\nOnly the LAST user message below is the live request to resolve now. Earlier "
+                        + "messages are past context only — e.g. a prior \"Wrote N live formula rows to "
+                        + "...\" is what a PAST request already did, not something to redo; a follow-up like "
+                        + "\"now also show their PE\" means the SAME entities/period that past turn already "
+                        + "resolved, with the new metric added."
+                        : "";
                     const convo = [
-                        { role: "system", content: systemPrompt },
-                        { role: "user", content: userQuery },
+                        { role: "system", content: systemPrompt + notesBlock + historyNote },
+                        ...((ctx && ctx.rawMessages && ctx.rawMessages.length) ? ctx.rawMessages : [{ role: "user", content: userQuery }]),
                     ];
                     for (let iter = 0; iter < TABLEGPT_AGENT_MAX_ITERS; iter++) {
-                        const { message, raw, finishReason } = await callEntityAgentTurn(convo);
+                        // Checked at the TOP of every iteration, not just inside a fetch — a Stop
+                        // clicked between tool calls (no fetch in flight at that exact instant) must
+                        // still end the turn promptly, the same way DataGPT's own loop checks
+                        // `abortController.signal.aborted` between its own steps.
+                        if (signal && signal.aborted) return { matched: false, aborted: true };
+                        const { message, raw, finishReason } = await callEntityAgentTurn(convo, signal);
                         // A turn with no message at all is NOT the same as a turn that declined,
                         // and silently returning matched:false for it cost two round-trips to
                         // diagnose live: the console showed two successful tool calls and then
@@ -10623,6 +10676,12 @@ function applyRibbonView() {
                     // every other failure path here: treat as unmatched, let the caller fall back.
                     return { matched: false };
                 } catch (e) {
+                    // A user Stop (the signal aborting an in-flight fetch) surfaces here as a plain
+                    // thrown AbortError, indistinguishable from a real failure unless flagged — the
+                    // caller (generateSql's click handler) needs to know this was a deliberate stop,
+                    // not a genuine "nothing matched", so it can narrate "_Stopped._" instead of
+                    // falling through to the old classifier/declining.
+                    if ((signal && signal.aborted) || e.name === "AbortError") return { matched: false, aborted: true };
                     console.warn("[QueryData] entity tool-calling agent failed, treating as unmatched:", e.message);
                     return { matched: false };
                 }
@@ -10914,7 +10973,7 @@ function applyRibbonView() {
             // "which table(s)" output — every metric's own "table" field already says that, and the
             // one fixed company-identifier join table (basic_info) is always added afterward in code
             // (see deriveTablesFromPlan), not asked for here.
-            const extractPlanAndTables = async (userQuery, extraContext) => {
+            const extractPlanAndTables = async (userQuery, extraContext, signal) => {
                 if (!lightCatalogText) lightCatalogText = await loadLightCatalog();
                 const now = new Date();
                 const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
@@ -11055,7 +11114,7 @@ function applyRibbonView() {
                 // level-vs-CAGR/period-range rules above), not one that benefits from deep chain-of-
                 // thought — same reasoning the skeleton-grid resolve call below already applies to
                 // this exact model with its own "minimal".
-                const result = await callQueryDataLLM("Stage 1+2a: table + structured extraction", systemPrompt, userPrompt, 1500, DOWNLOADTABLE_PLAN_MODEL, "low");
+                const result = await callQueryDataLLM("Stage 1+2a: table + structured extraction", systemPrompt, userPrompt, 1500, DOWNLOADTABLE_PLAN_MODEL, "low", signal);
                 console.log(`[QueryData timing]   Stage 1+2a LLM call (${DOWNLOADTABLE_PLAN_MODEL}), prompt ${userPrompt.length.toLocaleString()} chars: ${(performance.now() - tLlm).toFixed(0)}ms`);
                 // buildDeterministicQuery's "years" mode (shared with the skeleton-grid fast path,
                 // where this exact shape already flows through) reads each entry as camelCase
@@ -11483,7 +11542,7 @@ function applyRibbonView() {
             // function's own comment for why the API's top result can't be trusted as-is. A name
             // that matches neither comes back in `unresolved` — callers decline the whole request
             // rather than silently building formulas around a name that can never match anything.
-            const resolvePlanCompanies = async (companies) => {
+            const resolvePlanCompanies = async (companies, signal) => {
                 const resolved = [];
                 const unresolved = [];
                 await Promise.all((companies || []).filter(Boolean).map(async (name) => {
@@ -11492,6 +11551,7 @@ function applyRibbonView() {
                         const res = await fetch("https://api.goindiastocks.com/goindiastock/company_search", {
                             method: "POST",
                             headers: gapiHeaders({ "Content-Type": "application/json" }),
+                            signal,
                             body: JSON.stringify({ searchtxt: name }),
                         });
                         const data = await res.json();
@@ -11513,7 +11573,7 @@ function applyRibbonView() {
             // before this ever runs). Kept as its own function rather than changing
             // resolvePlanCompanies itself, so its existing caller's performance (parallel network
             // calls) isn't regressed for the sake of this new, order-sensitive one.
-            const resolveCompaniesInOrder = async (companies) => {
+            const resolveCompaniesInOrder = async (companies, signal) => {
                 const resolved = [];
                 const unresolved = [];
                 for (const name of (companies || []).filter(Boolean)) {
@@ -11522,6 +11582,7 @@ function applyRibbonView() {
                         const res = await fetch("https://api.goindiastocks.com/goindiastock/company_search", {
                             method: "POST",
                             headers: gapiHeaders({ "Content-Type": "application/json" }),
+                            signal,
                             body: JSON.stringify({ searchtxt: name }),
                         });
                         const data = await res.json();
@@ -12635,7 +12696,7 @@ function applyRibbonView() {
                 }
             };
 
-            const generateSql = async (userQuery, onProgress, clickTime) => {
+            const generateSql = async (userQuery, onProgress, clickTime, ctx, signal) => {
                 currentTrace = []; // fresh trace for this question — see traceLLM/traceLookup above
                 // Tool-calling agent FIRST (see runEntityToolCallingAgent's own comment) — it
                 // verifies a company/metric/period is REAL via tool calls before ever naming one,
@@ -12644,7 +12705,18 @@ function applyRibbonView() {
                 // does the OLD single-call classifier get a turn — kept exactly as it was, as a
                 // safety net, not deleted, so this change is reversible if the agent ever
                 // regresses something the old path handled fine.
-                let entityClassified = await runEntityToolCallingAgent(userQuery, onProgress);
+                let entityClassified = await runEntityToolCallingAgent(userQuery, onProgress, ctx, signal);
+                // A user Stop, detected either mid-fetch or between tool calls inside the agent's
+                // own loop — propagate it the same way an aborted fetch naturally would (thrown,
+                // named "AbortError"), so every caller all the way up to the click handler's catch
+                // block can keep using the ONE existing "was this a Stop" check, rather than this
+                // function or the old classifier/deterministic fallback chain below ever having to
+                // know abort is even a thing. Checked BEFORE the informational/matched branches —
+                // an aborted turn is not a "didn't match", it must never fall through to
+                // classifyEntityRequest and keep working after the user already asked to stop.
+                if (entityClassified && entityClassified.aborted) {
+                    const err = new Error("Stopped"); err.name = "AbortError"; throw err;
+                }
                 // Checked BEFORE the matched/unmatched fallback below — an informational result
                 // has no "matched" field at all (it isn't a classification, it's a complete
                 // answer), so the very next check would otherwise read it as unmatched and
@@ -12653,7 +12725,7 @@ function applyRibbonView() {
                     return { sql: "", tables_used: [], explanation: "", informationalAnswer: entityClassified.text };
                 }
                 if (!entityClassified || !entityClassified.matched) {
-                    entityClassified = await classifyEntityRequest(userQuery);
+                    entityClassified = await classifyEntityRequest(userQuery, signal);
                 }
                 // A rare last resort (see classifyEntityRequest's own prompt) — genuinely
                 // ambiguous between entity types, or plausibly Sector-shaped but too vague to even
@@ -12674,7 +12746,7 @@ function applyRibbonView() {
                 if (typeof clickTime === "number") {
                     console.log(`[QueryData timing] Table selection + structured extraction — started ${(tPlanStart - clickTime).toFixed(0)}ms after the Download click`);
                 }
-                let plan = await extractPlanAndTables(userQuery);
+                let plan = await extractPlanAndTables(userQuery, undefined, signal);
                 console.log(`[QueryData timing] Table selection + structured extraction — TOTAL: ${(performance.now() - tPlanStart).toFixed(0)}ms`
                     + (typeof clickTime === "number" ? ` (${(performance.now() - clickTime).toFixed(0)}ms since the Download click)` : ""));
                 // Correct/verify company names BEFORE anything downstream (schema loads, SQL/
@@ -12682,7 +12754,7 @@ function applyRibbonView() {
                 // resolvePlanCompanies' own comment for why this has to happen here, in code, not
                 // as a model-callable tool.
                 if (plan.companies && plan.companies.length) {
-                    const { resolved, unresolved } = await resolvePlanCompanies(plan.companies);
+                    const { resolved, unresolved } = await resolvePlanCompanies(plan.companies, signal);
                     if (unresolved.length) {
                         return { sql: "", tables_used: [], explanation: `Couldn't find a company matching "${unresolved.join('", "')}" — check the spelling?` };
                     }
@@ -12741,7 +12813,7 @@ function applyRibbonView() {
                 }
                 if (!result) {
                     if (onProgress) onProgress("Writing the SQL query…");
-                    result = await generateSqlFromSchemas(userQuery, schemaMarkdown, buildMetricShortlistHint(plan) + buildColumnCurationHint(tables));
+                    result = await generateSqlFromSchemas(userQuery, schemaMarkdown, buildMetricShortlistHint(plan) + buildColumnCurationHint(tables), signal);
                 }
                 console.log(`[QueryData timing] Stage 2 — TOTAL: ${(performance.now() - tStage2).toFixed(0)}ms`
                     + (typeof clickTime === "number" ? ` (${(performance.now() - clickTime).toFixed(0)}ms since the Download click)` : ""));
@@ -12761,7 +12833,7 @@ function applyRibbonView() {
                             + `insufficient: ${result.explanation || "(no reason given)"}. Reconsider from the `
                             + "full catalog with that failure in mind — a different table or column mapping may "
                             + "fit better.";
-                        const revisedPlan = await extractPlanAndTables(userQuery, extraContext);
+                        const revisedPlan = await extractPlanAndTables(userQuery, extraContext, signal);
                         const revisedTables = deriveTablesFromPlan(revisedPlan);
                         if (revisedTables) {
                             const revisedSchema = await loadSchemaAndColumns(revisedTables, onProgress);
@@ -12769,7 +12841,7 @@ function applyRibbonView() {
                                 tables = revisedTables;
                                 plan = revisedPlan;
                                 if (onProgress) onProgress("Writing the SQL query…");
-                                result = await generateSqlFromSchemas(userQuery, revisedSchema, buildMetricShortlistHint(revisedPlan) + buildColumnCurationHint(revisedTables));
+                                result = await generateSqlFromSchemas(userQuery, revisedSchema, buildMetricShortlistHint(revisedPlan) + buildColumnCurationHint(revisedTables), signal);
                                 console.log(`[QueryData timing] Stage 2 revision retry — TOTAL: ${(performance.now() - tRevision).toFixed(0)}ms`);
                             }
                             // else: the revision's own schema fetch failed — keep the original decline
@@ -12807,7 +12879,7 @@ function applyRibbonView() {
             // hold up the next one, which is the correct trade against a backend that answers
             // concurrent calls with failures.
             let qdSqlQueueTail = Promise.resolve();
-            const runGeneratedSql = (sql, userQuery, displayName, tablesUsed, title, description) => {
+            const runGeneratedSql = (sql, userQuery, displayName, tablesUsed, title, description, signal) => {
                 const send = async () => {
                     // In the builder dialog this waits for the pane's identity push before the
                     // first query goes out; in the pane it is an already-resolved promise and
@@ -12817,6 +12889,7 @@ function applyRibbonView() {
                     const res = await fetch(`${QUERY_DATA_WALLET_BASE_URL}/excel_run_query`, {
                         method: "POST",
                         headers: gapiHeaders({ "Content-Type": "application/json" }),
+                        signal,
                         body: JSON.stringify({
                             user_id: isEnterprise ? null : (Number(userId) || null),
                             enterprise_id: enterpriseId,
@@ -13042,13 +13115,19 @@ function applyRibbonView() {
             // blank block big enough to fit it. "New sheet"/"Custom cell" are gone entirely now
             // that there's no picker to choose them from.
             generateBtn.addEventListener("click", async () => {
+                // The button is currently showing "Stop" — a click here cancels the in-flight turn
+                // rather than starting a new one. Checked before reading queryInput at all: the
+                // composer's own input was already cleared when that turn started, so there is
+                // nothing meaningful to read here anyway.
+                if (tgptAbort) { tgptAbort.abort(); return; }
                 const clickTime = performance.now(); // see the "[QueryData timing]" breakdown in extractPlanAndTables/generateSql
                 const userQuery = queryInput.value.trim();
                 if (!userQuery) { showDtStatus("err", "Describe what data you want."); return; }
                 const bridge = window.__goiaChatBridge;
                 if (!bridge) { showDtStatus("err", "Chat isn't available right now."); return; }
                 if (bridge.isBusy()) { showDtStatus("err", "Still working on the last message — please wait."); return; }
-                generateBtn.disabled = true;
+                tgptAbort = new AbortController();
+                renderGenerateBtn();
                 showDtStatus("", "");
                 queryInput.value = "";
                 updateInputModeDimming();
@@ -13067,6 +13146,21 @@ function applyRibbonView() {
                 // returns or throws.
                 let toolStepCard = null;
                 let hadError = false;
+                let stopped = false; // a user Stop, not a failure — see the catch block
+                let turn; // stamped once the user's own message is narrated; undefined for the
+                          // Excel-loop-routed branch, which never reaches that line (see below)
+                // Captures the final answer narrated for THIS turn (and a short internal route tag/
+                // where-it-wrote, for the memory note — see recordTurnMemory in the finally below)
+                // without every one of the 7 success branches having to carry that bookkeeping
+                // itself. The transient "Building your table…" status line and the catch block's
+                // own error/stop narration deliberately go through plain bridge.narrate instead —
+                // neither one is ever "the answer".
+                let narratedAnswer = "", narratedRoute = "", narratedWrote = [];
+                const say = (text, route, wrote) => {
+                    narratedAnswer = text; narratedRoute = route || ""; narratedWrote = wrote ? [wrote] : [];
+                    bridge.narrate("assistant", text, turn);
+                    return text;
+                };
                 const onTableGptProgress = (text) => {
                     if (toolStepCard) bridge.updateToolStep(toolStepCard, text);
                     else toolStepCard = bridge.startToolStep(text);
@@ -13087,10 +13181,20 @@ function applyRibbonView() {
                     // Table-building path — reuses the exact pipeline built earlier this session,
                     // just narrated into the chat thread instead of a quiet direct write + status
                     // line. bridge.narrate here (not send()) since this never goes through the LLM
-                    // tool-calling loop at all.
-                    bridge.narrate("user", userQuery);
-                    bridge.narrate("assistant", "Building your table…");
-                    const result = await generateSql(userQuery, onTableGptProgress, clickTime);
+                    // tool-calling loop at all. Captures the turn number so every later narration
+                    // this turn (the status line below, and whichever branch's final answer) shares
+                    // one id — see `say`'s own comment above.
+                    turn = bridge.narrate("user", userQuery);
+                    // Gives the entity tool-calling agent this thread's own recent turns plus
+                    // compacted notes for anything already past that window — see
+                    // bridge.getSessionContext's own comment. Read right after narrating the
+                    // user's own message (so it already ends with THIS turn's question) and
+                    // deliberately BEFORE the "Building your table…" placeholder just below — that
+                    // placeholder is never part of the real conversation the agent should see, only
+                    // a transient status line for this composer's own UI.
+                    const ctx = await bridge.getSessionContext();
+                    bridge.narrate("assistant", "Building your table…", turn);
+                    const result = await generateSql(userQuery, onTableGptProgress, clickTime, ctx, tgptAbort.signal);
                     // Genuine ambiguity the entity classifier couldn't resolve on its own (see
                     // classifyEntityRequest's own "rare last resort" prompt instructions) — asked
                     // back to the user instead of guessing or declining outright. Checked BEFORE
@@ -13098,7 +13202,7 @@ function applyRibbonView() {
                     // this request, so there is nothing else to fall through to.
                     if (result.clarifyingQuestion) {
                         outcome = `ASKED FOR CLARIFICATION — ${result.clarifyingQuestion}`;
-                        bridge.narrate("assistant", result.clarifyingQuestion);
+                        say(result.clarifyingQuestion, "clarify");
                         return;
                     }
                     // An exploratory request ("what metrics does X have") that the tool-calling
@@ -13108,7 +13212,7 @@ function applyRibbonView() {
                     // nothing was ever attempted for this request beyond looking the answer up.
                     if (result.informationalAnswer) {
                         outcome = `ANSWERED INFORMATIONALLY — ${result.informationalAnswer}`;
-                        bridge.narrate("assistant", result.informationalAnswer);
+                        say(result.informationalAnswer, "informational");
                         return;
                     }
                     // TableGPT's entity-registry.json path (GIA.ENTITY()) — set only on a confident
@@ -13125,7 +13229,7 @@ function applyRibbonView() {
                         const whereText = `"${sheetName}" at ${blockAddress(formulaWriteTarget.row, formulaWriteTarget.col, 1, 1)}`;
                         const msg = `Wrote a live formula to ${whereText}.`;
                         outcome = `ENTITY FORMULA — ${msg}\n(${formula})`;
-                        bridge.narrate("assistant", msg);
+                        say(msg, "entity_formula", whereText);
                         return;
                     }
                     // The TABLE counterpart (see tryBuildEntityTableFromQuery) — a plural entity
@@ -13150,16 +13254,16 @@ function applyRibbonView() {
                             const noteText = result.entityTableNote ? ` (${result.entityTableNote})` : "";
                             const msg = `Wrote ${grid.rows.length} live formula row${grid.rows.length === 1 ? "" : "s"} to ${whereText}${noteText}.`;
                             outcome = `ENTITY TABLE — ${msg}`;
-                            bridge.narrate("assistant", msg);
+                            say(msg, "entity_table", whereText);
                             return;
                         }
                         outcome = "DECLINED — entity table resolution produced no buildable grid.";
-                        bridge.narrate("assistant", "Couldn't build a table out of that — try naming the entities, metric(s) and period more specifically?");
+                        say("Couldn't build a table out of that — try naming the entities, metric(s) and period more specifically?", "declined");
                         return;
                     }
                     if (!result.sql) {
                         outcome = `DECLINED — no SQL generated.\nExplanation: ${result.explanation || "(none given)"}`;
-                        bridge.narrate("assistant", result.explanation || "Couldn't find data matching that request in the catalog.");
+                        say(result.explanation || "Couldn't find data matching that request in the catalog.", "declined");
                         return;
                     }
 
@@ -13187,7 +13291,7 @@ function applyRibbonView() {
                                 const whereText = `"${sheetName}" at ${blockAddress(formulaWriteTarget.row, formulaWriteTarget.col, neededRows, neededCols)}`;
                                 const msg = `Wrote ${grid.rows.length} live formula row${grid.rows.length === 1 ? "" : "s"} to ${whereText}.`;
                                 outcome = `FORMULA TABLE — ${msg}\n(SQL would have been:\n${result.sql})`;
-                                bridge.narrate("assistant", msg);
+                                say(msg, "formula_table", whereText);
                                 return;
                             }
                             // buildFormulaGrid[Pivoted] declined for some other reason (shouldn't
@@ -13198,7 +13302,7 @@ function applyRibbonView() {
                     }
 
                     outcome = `SQL generated:\n${result.sql}\n\nExplanation: ${result.explanation || "(none given)"}\nTables used: ${(result.tables_used || []).join(", ") || "(none)"}`;
-                    const data = await runGeneratedSql(result.sql, userQuery, userQuery.slice(0, 31), result.tables_used, result.title, result.description);
+                    const data = await runGeneratedSql(result.sql, userQuery, userQuery.slice(0, 31), result.tables_used, result.title, result.description, tgptAbort.signal);
                     // title lives on `result` (the SQL-generation output), not the execution
                     // response — carried on `data` from here on since everything downstream (the
                     // actual write) only ever deals with one object.
@@ -13219,17 +13323,44 @@ function applyRibbonView() {
                     let msg = `Downloaded ${data.row_count.toLocaleString()} row${data.row_count === 1 ? "" : "s"} to ${whereText}.`;
                     if (data.truncated) msg += ` Stopped at this query's ${data.limit.toLocaleString()}-row limit — more rows exist.`;
                     outcome += `\n\nEXECUTION: success — ${data.row_count} row(s) written to ${whereText}${data.truncated ? " (truncated at the row limit)" : ""}.`;
-                    bridge.narrate("assistant", msg);
+                    say(msg, "sql_table", whereText);
                 } catch (e) {
-                    console.warn("[QueryData] failed:", e);
-                    lightCatalogText = null; catalogEntriesCache = null; clearCatalogCacheStorage(); // don't keep retrying against a possibly-bad cached fetch, in memory or in localStorage
-                    outcome = `ERROR: ${e.message}`;
-                    hadError = true;
-                    bridge.narrate("assistant", "⚠ " + (e.message && e.message !== "Failed to fetch" ? e.message : "Something went wrong — please try again."));
+                    // A user Stop (tgptAbort.abort()) surfaces as a plain thrown AbortError —
+                    // wherever it was actually detected (mid-fetch inside callEntityAgentTurn/
+                    // callQueryDataLLM/runGeneratedSql, the between-iteration check in
+                    // runEntityToolCallingAgent, or generateSql's own explicit re-throw) it all
+                    // lands here the same way. Not an error: no catalog-cache invalidation, no
+                    // hadError, and no memory note (see the finally below) — same rule DataGPT's
+                    // own loop follows for a stopped turn.
+                    stopped = (tgptAbort && tgptAbort.signal.aborted) || e.name === "AbortError";
+                    if (stopped) {
+                        outcome = "STOPPED by user.";
+                        bridge.narrate("assistant", "_Stopped._", turn);
+                    } else {
+                        console.warn("[QueryData] failed:", e);
+                        lightCatalogText = null; catalogEntriesCache = null; clearCatalogCacheStorage(); // don't keep retrying against a possibly-bad cached fetch, in memory or in localStorage
+                        outcome = `ERROR: ${e.message}`;
+                        hadError = true;
+                        bridge.narrate("assistant", "⚠ " + (e.message && e.message !== "Failed to fetch" ? e.message : "Something went wrong — please try again."));
+                    }
                 } finally {
                     if (toolStepCard) await bridge.finishToolStep(toolStepCard, !hadError);
                     if (currentTrace) saveQueryDataTrace(formatQueryDataTrace(userQuery, currentTrace, outcome), userQuery);
-                    generateBtn.disabled = false;
+                    // Only a finished, non-stopped, non-errored turn gets a memory note — same rule
+                    // DataGPT's own send() follows ("only finished turns are noted"). `turn` is
+                    // undefined for the Excel-loop-routed branch (it returns before ever narrating
+                    // the user's own message here — see above), which correctly skips this too:
+                    // that turn's own memory note is setupAskClaudeChat's job, not this handler's.
+                    if (!hadError && !stopped && turn !== undefined) {
+                        await bridge.recordTurnMemory({
+                            turn, intent: userQuery, route: narratedRoute,
+                            wrote: narratedWrote,
+                            unavailable: narratedRoute === "declined" ? narratedAnswer : "",
+                            answer: narratedAnswer,
+                        });
+                    }
+                    tgptAbort = null;
+                    renderGenerateBtn();
                     flushQueryDataCost(userQuery);
                 }
             });
@@ -24479,11 +24610,18 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         },
         // Appends a plain message bubble to the CURRENTLY active thread — both the visible bubble
         // AND persisted history, same shape every other message in this file uses — without
-        // involving the model/tool loop at all. `role` is "user" or "assistant".
-        narrate: (role, text) => {
-            if (!text) return;
+        // involving the model/tool loop at all. `role` is "user" or "assistant". `turn`, if given,
+        // reuses that turn number instead of allocating a fresh one — lets one exchange's user
+        // message and all of its assistant narrations (e.g. a transient "Building…" status line
+        // AND the real final answer) share one id, which recordTurnMemory's own `turn` field and
+        // sessionNotes'/memNotes' window-boundary math both need to be meaningful. Returns the turn
+        // number actually stamped, so the FIRST call in an exchange (narrating the user's own
+        // message) can hand that number to every later call in the same exchange.
+        narrate: (role, text, turn) => {
+            if (!text) return undefined;
             addMsg(role === "user" ? "user" : "bot", text);
-            history.push({ role: role === "user" ? "user" : "assistant", content: text, turn: nextTurn++ });
+            const stampedTurn = Number.isFinite(turn) ? turn : nextTurn++;
+            history.push({ role: role === "user" ? "user" : "assistant", content: text, turn: stampedTurn });
             persistActiveThread();
             // The deterministic create-path narrates the user's own request HERE instead of going
             // through send() (see generateBtn's own click handler: anything that doesn't classify
@@ -24502,6 +24640,37 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                     renderThreadList();
                 });
             }
+            return stampedTurn;
+        },
+        // Read side of the compaction/memory engine above (rawWindow/sessionNotes), exposed so the
+        // deterministic Table Builder create-path — which never goes through send(), see narrate's
+        // own comment — can give its own tool-calling agent the SAME conversation continuity this
+        // closure's own loop already gets: the raw messages still inside the window (ending with
+        // whatever was narrated most recently — call this AFTER narrating the user's own question)
+        // plus short compacted notes for turns that have already scrolled out of it. Same options
+        // the main loop's own sessionNotes() call uses (taskpane.js's "Turn notes" block) — not a
+        // second, divergent tuning. bookName resolved internally so the caller never has to know
+        // what "a book" means here.
+        getSessionContext: async () => {
+            let bookName = "";
+            try { bookName = (await getWorkbookSummarySafe()).name || ""; } catch (e) { /* best-effort */ }
+            return { rawMessages: rawWindow(), notes: sessionNotes(bookName, { maxNotes: 5, maxChars: 1500 }) };
+        },
+        // Write side of the same engine — wraps memMakeRecord/memAdd/memSave with this workbook's
+        // own book key, exactly mirroring the "Turn memory" block the main loop's own send() runs
+        // after every finished turn. `record` is whatever memMakeRecord accepts (turn/intent/route/
+        // asked/tools/tables/read/wrote/unavailable/findings/answer — see its own comment); fields
+        // TableGPT has no equivalent for are simply left unset. Best-effort: a note that fails to
+        // save just means one fewer note for a later turn to draw on, same as the main loop's own
+        // try/catch around this.
+        recordTurnMemory: async (record) => {
+            try {
+                let bookName = "";
+                try { bookName = (await getWorkbookSummarySafe()).name || ""; } catch (e) { /* best-effort */ }
+                const full = memMakeRecord({ ...record, now: Date.now() });
+                memStore = memAdd(memStore, { key: memBookKey(docUrl(), bookName), name: bookName, record: full, now: Date.now() });
+                memSave(memStore);
+            } catch (e) { /* note not saved — next turn just has one fewer note to draw on */ }
         },
         // A live, greyed-out pulsing status line — the SAME chat-card/"run" mechanism
         // ask_website_datagpt already uses for "Retrieving data… (looking up the company)" — now
