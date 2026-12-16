@@ -74,8 +74,11 @@ the full picture, nothing here duplicates it.
   (`list_entities` just returns the category text as both its own id and name). Period is also NOT
   always a fiscal year/quarter the way PMS's
   `data_year`/`data_month` are — Bulk/Block Deals' period is the deal's own calendar date
-  (`UPD_TIME`), and FII/DII Activity's is the day's own `Report_Date` (a real `DATETIME`, always
-  midnight, truncated to a plain date string the same way MTF's `trade_date` already is); Earnings
+  (`UPD_TIME`, a real `DATE`/`DATETIME` column — NOT already plain text, confirmed live after a
+  bare `UPD_TIME = {{period}}` comparison threw a SQL conversion error; truncated to a plain
+  `yyyy-mm-dd` string via `CONVERT(VARCHAR(10), …, 23)` everywhere it's read or compared, same as
+  MTF's own `trade_date`), and FII/DII Activity's is the day's own `Report_Date` (a real
+  `DATETIME`, always midnight, truncated to a plain date string the same way); Earnings
   Calls' and Upcoming Results' periods are each entity's own scheduled/expected date
   (`earning_datetime`, `year_quarter` respectively) — and, since every row in both is a FUTURE
   date (both `list_entities` queries filter to `date/earning_datetime >= today`), their

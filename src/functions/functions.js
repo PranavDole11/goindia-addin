@@ -92,6 +92,9 @@ const SCHEMA_BASE_URL = "https://ir-reports.s3.ap-south-1.amazonaws.com/dbcatalo
 const PERIOD_FORMAT_PLAIN_YEAR = "PLAIN_YEAR";
 const PERIOD_FORMAT_MONTH_YEAR_ANNUAL = "MONTH_YEAR_ANNUAL";
 const PERIOD_FORMAT_MONTH_YEAR_QUARTERLY = "MONTH_YEAR_QUARTERLY";
+// consensus_estimate's own period column (e.g. "FY2029") — annual-only, same as PLAIN_YEAR/
+// MONTH_YEAR_ANNUAL above, just a different literal shape.
+const PERIOD_FORMAT_FY_YEAR = "FY_YEAR";
 // The forward fiscal-quarter mapping sc_quater_data's own doc documents: Jun/Sep/Dec belong to
 // the NEXT fiscal year, Mar to the SAME one — same convention taskpane.js's own Table Builder
 // uses, duplicated here since this file is deliberately self-contained (see the header comment).
@@ -137,6 +140,39 @@ function runWalletQuery(sql, userQuery) {
     const result = walletQueryChain.then(() => runWalletQueryRaw(sql, userQuery));
     // The chain itself must never stay rejected, or one failure would poison every later call.
     walletQueryChain = result.then(() => {}, () => {});
+    return result;
+}
+
+// The JSON-backed ("dynamic" metric_type) entities' counterpart to runWalletQueryRaw/
+// runWalletQuery above — see the "json_path_value" step kind below, and the matching
+// /excel_entity_json_lookup endpoint (backend/routers/wallet.py) for what moved server-side and
+// why: the fetch-and-walk of a company's/contract's JSON file used to happen right here, once per
+// cell, with no cache; now this just hands over a URL + a small traversal recipe and gets back
+// the one value, with the server caching the fetched JSON across every caller for a few minutes.
+// Serialized through its OWN chain, separate from walletQueryChain above — this never touches SQL
+// Server/pyodbc at all (plain Python dict/list traversal + a requests.get to S3), so there's no
+// reason to believe it shares the SQL endpoint's own documented concurrency issue, but there's
+// also no live evidence it doesn't; running its own independent one-at-a-time queue costs little
+// (every /excel_entity_json_lookup call that matters is one per GIA.ENTITY cell, same modest
+// volume batching already keeps SQL calls to) and avoids learning the hard way that it does.
+async function runEntityJsonLookupRaw(url, urlPrefix, path, values) {
+    const res = await fetch("https://api.goindiastocks.com/wallet/excel_entity_json_lookup", {
+        method: "POST",
+        headers: { "Authorization": `Bearer ${GOINDIASTOCKS_API_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ url, url_prefix: urlPrefix || null, path, values }),
+    });
+    if (!res.ok) {
+        let detail = "";
+        try { detail = (await res.json()).detail || ""; } catch (e) { /* body wasn't JSON */ }
+        throw new Error(detail || String(res.status));
+    }
+    return res.json(); // { value } or { error }
+}
+
+let entityJsonLookupChain = Promise.resolve();
+function runEntityJsonLookup(url, urlPrefix, path, values) {
+    const result = entityJsonLookupChain.then(() => runEntityJsonLookupRaw(url, urlPrefix, path, values));
+    entityJsonLookupChain = result.then(() => {}, () => {});
     return result;
 }
 
@@ -230,6 +266,7 @@ function parseFiscalLabel(period) {
 const classifyPeriodFormat = (example, dataFrequency) => {
     const ex = String(example || "").trim();
     if (/^\d{4}$/.test(ex)) return { format: PERIOD_FORMAT_PLAIN_YEAR };
+    if (/^FY\d{4}$/i.test(ex)) return { format: PERIOD_FORMAT_FY_YEAR };
     const monthYear = ex.match(/^([A-Za-z]{3})(\d{4})$/);
     if (monthYear) {
         const freq = String(dataFrequency || "").toLowerCase();
@@ -240,6 +277,7 @@ const classifyPeriodFormat = (example, dataFrequency) => {
 };
 const literalPeriodValue = (periodInfo, requested) => {
     if (periodInfo.format === PERIOD_FORMAT_PLAIN_YEAR) return requested.quarterNo ? null : String(requested.fiscalYear);
+    if (periodInfo.format === PERIOD_FORMAT_FY_YEAR) return requested.quarterNo ? null : `FY${requested.fiscalYear}`;
     if (periodInfo.format === PERIOD_FORMAT_MONTH_YEAR_ANNUAL) {
         return requested.quarterNo ? null : `${periodInfo.monthPrefix}${requested.fiscalYear}`;
     }
@@ -325,30 +363,16 @@ const loadTableSchemaUncached = async (qualified) => {
  *   is given (falling back to annual if the metric has no quarterly form), otherwise the annual
  *   slot (falling back to quarterly) — then fetches that table's schema the same way.
  */
-async function resolveGetArgs(metric, period, quarterNo, table, column, periodLiteral) {
-    if (table && column && periodLiteral) {
-        return { table: qualifyTable(table), column, periodColumn: "", periodLiteral, modeColumn: "", estimateColumn: "" };
-    }
-
-    let short = table ? shortTableName(table) : null;
-    let candidateColumns = column ? String(column).split("|") : null;
-
-    if (!short || !candidateColumns) {
-        if (!metric) return { error: "metric is required when table/column aren't both given" };
-        const entry = (METRIC_REGISTRY.metrics || []).find((m) => m.name === metric);
-        if (!entry) return { error: `"${metric}" isn't a known metric` };
-        const slot = quarterNo ? (entry.quarterly || entry.annual) : (entry.annual || entry.quarterly);
-        if (!slot || !slot.prefer) return { error: `"${metric}" has no resolvable table` };
-        short = short || slot.prefer;
-        candidateColumns = candidateColumns || slot.columns || [];
-    }
-
+// The per-table resolution body resolveGetArgs runs for its primary (annual/quarterly) slot —
+// factored out so the same logic can also resolve a metric's consensus-estimate fallback slot
+// below, against a different table/column but the same period/quarterNo.
+async function resolveTableColumnArgs(short, candidateColumns, period, quarterNo, tableOverride, periodLiteral) {
     // The caller's OWN table argument (when given) is what must be qualified, not `short` — by
     // this point `short` has already been reduced to the bare name (shortTableName above), which
     // throws away a caller-supplied qualifier. table is only ever ABSENT when short instead came
     // from METRIC_REGISTRY's own slot.prefer (always a bare name genuinely in GIAStock_Data), so
     // qualifyTable's short-name fallback is still exactly right for that case.
-    const qualified = qualifyTable(table || short);
+    const qualified = qualifyTable(tableOverride || short);
     let schema;
     try { schema = await loadTableSchema(qualified); } catch (e) { return { error: `couldn't load "${qualified}"'s schema: ${e.message}` }; }
 
@@ -372,16 +396,20 @@ async function resolveGetArgs(metric, period, quarterNo, table, column, periodLi
     // Some tables (e.g. sc_cagr_data) store both actual historical values AND future consensus
     // estimates under the same period key, flagged by this column — mirrors taskpane.js's own
     // loadPeriodJoinMetadata/buildDeterministicQuery estimateFilter, so GET() can't silently
-    // return a forecast instead of the real actual for a period both exist for.
+    // return a forecast instead of the real actual for a period both exist for. A dedicated
+    // estimates table (consensus_estimate) carries no such flag — every row there already IS an
+    // estimate, so there's nothing to exclude.
     const estimateColumn = names.find((n) => n.toLowerCase() === "estimate") || "";
-    const yearName = names.find((n) => n.toLowerCase() === "year");
+    // Most tables key a period by a "year" column; consensus_estimate instead has "period"
+    // (its own example value "FY2029" — PERIOD_FORMAT_FY_YEAR above).
+    const periodColName = names.find((n) => n.toLowerCase() === "year") || names.find((n) => n.toLowerCase() === "period");
 
     let resolvedPeriodLiteral = periodLiteral || "";
     let periodColumn = "";
-    if (yearName) {
-        periodColumn = yearName;
+    if (periodColName) {
+        periodColumn = periodColName;
         if (!resolvedPeriodLiteral) {
-            const periodInfo = classifyPeriodFormat(schema.details.get(yearName).example, schema.frequency);
+            const periodInfo = classifyPeriodFormat(schema.details.get(periodColName).example, schema.frequency);
             if (!periodInfo) return { error: `${short}'s period format wasn't recognized` };
             const fiscalYear = parseInt(period, 10);
             if (!Number.isFinite(fiscalYear)) return { error: "a numeric fiscal year is required" };
@@ -395,6 +423,40 @@ async function resolveGetArgs(metric, period, quarterNo, table, column, periodLi
         return { error: `${short} has no period column to filter a quarter on` };
     }
     return { table: qualified, column: cols.join("|"), periodColumn, periodLiteral: resolvedPeriodLiteral, modeColumn, estimateColumn };
+}
+
+async function resolveGetArgs(metric, period, quarterNo, table, column, periodLiteral) {
+    if (table && column && periodLiteral) {
+        return { table: qualifyTable(table), column, periodColumn: "", periodLiteral, modeColumn: "", estimateColumn: "" };
+    }
+
+    let short = table ? shortTableName(table) : null;
+    let candidateColumns = column ? String(column).split("|") : null;
+    let registryEntry = null;
+
+    if (!short || !candidateColumns) {
+        if (!metric) return { error: "metric is required when table/column aren't both given" };
+        registryEntry = (METRIC_REGISTRY.metrics || []).find((m) => m.name === metric);
+        if (!registryEntry) return { error: `"${metric}" isn't a known metric` };
+        const slot = quarterNo ? (registryEntry.quarterly || registryEntry.annual) : (registryEntry.annual || registryEntry.quarterly);
+        if (!slot || !slot.prefer) return { error: `"${metric}" has no resolvable table` };
+        short = short || slot.prefer;
+        candidateColumns = candidateColumns || slot.columns || [];
+    }
+
+    const resolved = await resolveTableColumnArgs(short, candidateColumns, period, quarterNo, table, periodLiteral);
+    if (resolved.error) return resolved;
+
+    // "estimates if otherwise": an ANNUAL request (never quarterly — consensus_estimate has no
+    // quarterly grain) for a metric the registry gives a dedicated estimate column mirrors
+    // taskpane.js's own Table Builder (resolveStandardMetric's `future && !quarterly && entry.estimate`
+    // branch) — tried by getInner only once the primary actuals table comes back with no row for
+    // this period, never as a substitute for an actual that genuinely exists.
+    if (!quarterNo && registryEntry && registryEntry.estimate) {
+        const fallback = await resolveTableColumnArgs("consensus_estimate", [registryEntry.estimate], period, quarterNo, null, null);
+        if (!fallback.error) resolved.fallback = fallback;
+    }
+    return resolved;
 }
 
 // ── Batching ──────────────────────────────────────────────────────────────────────────────────
@@ -708,6 +770,27 @@ function enqueueValue(request) {
     });
 }
 
+// Validates + enqueues one resolveGetArgs()/resolveTableColumnArgs() result. Shared by getInner's
+// primary lookup and its consensus-estimate fallback (see resolveGetArgs) so both go through the
+// exact same table/column safety checks.
+async function fetchResolvedValue(rawCompany, resolved) {
+    const safeTable = safeIdentifier(resolved.table);
+    const isDefaultDatabaseTable = safeTable && /^GIAStock_Data\.dbo\.[A-Za-z_][A-Za-z0-9_]*$/.test(safeTable);
+    if (!isDefaultDatabaseTable) return { error: "GET_ERROR: invalid or disallowed table" };
+    const candidates = String(resolved.column).split("|").map(safeColumnName).filter(Boolean);
+    if (!candidates.length) return { error: "GET_ERROR: invalid column" };
+    return enqueueValue({
+        company: rawCompany,
+        table: safeTable,
+        column: resolved.column,
+        candidates,
+        periodColumn: resolved.periodColumn || "",
+        periodLiteral: resolved.periodLiteral || "",
+        modeColumn: resolved.modeColumn || "",
+        estimateColumn: resolved.estimateColumn || "",
+    });
+}
+
 // Cross-bundle handle, same pattern as taskpane.js's own window.__goiaChatBridge — the add-in runs
 // a SharedRuntime, so the task pane shares this page and can drop these caches (e.g. behind a
 // future "Refresh values" control) and then force a recalculation.
@@ -778,28 +861,21 @@ async function getInner(companyName, metric, period, quarter, table, column, per
 
         const resolved = await resolveGetArgs(metric, effectivePeriod, quarterNo, table, column, periodLiteral);
         if (resolved.error) return `GET_ERROR: ${resolved.error}`;
-        const safeTable = safeIdentifier(resolved.table);
-        const isDefaultDatabaseTable = safeTable && /^GIAStock_Data\.dbo\.[A-Za-z_][A-Za-z0-9_]*$/.test(safeTable);
-        if (!isDefaultDatabaseTable) {
-            return "GET_ERROR: invalid or disallowed table";
-        }
-        const candidates = String(resolved.column).split("|").map(safeColumnName).filter(Boolean);
-        if (!candidates.length) return "GET_ERROR: invalid column";
 
         // Handed to the batcher rather than fetched here, so a sheet full of these costs one query
         // per TABLE instead of one per cell — see enqueueValue/flushBatch above. identity
         // resolution is WHOAMI's job to prove first — user_id/enterprise_id left unset here on
         // purpose (see runWalletQuery).
-        const hit = await enqueueValue({
-            company: rawCompany,
-            table: safeTable,
-            column: resolved.column,
-            candidates,
-            periodColumn: resolved.periodColumn || "",
-            periodLiteral: resolved.periodLiteral || "",
-            modeColumn: resolved.modeColumn || "",
-            estimateColumn: resolved.estimateColumn || "",
-        });
+        let hit = await fetchResolvedValue(rawCompany, resolved);
+        if (hit.error) return hit.error;
+
+        // "estimates if otherwise" (see resolveGetArgs) — the actuals table had no row for this
+        // period at all (e.g. a future fiscal year); only now does the consensus-estimate fallback
+        // get a try, never ahead of a genuine actual for the same period.
+        if (!hit.found && resolved.fallback) {
+            const fallbackHit = await fetchResolvedValue(rawCompany, resolved.fallback);
+            if (!fallbackHit.error) hit = fallbackHit;
+        }
         // The single most common end-user-visible outcome (a typo'd name, or a period the
         // company hasn't reported yet) — kept free of the GET_ERROR: prefix the other branches
         // use, since those are developer/power-user-facing argument mistakes, not this one.
@@ -909,16 +985,13 @@ function substituteEntityValues(sql, values) {
 //   - "validate_column" — a metric name that has to become a column to SELECT rather than a
 //     value to compare against (see substituteEntityValues' own comment above for why this can't
 //     be a plain substitution).
-//   - "fetch_json" — fetches a URL an earlier step already resolved (e.g. from a DB column) and
-//     parses it as JSON. The URL is TRUSTED content (it came from our own database, never from a
-//     formula argument directly), but the entry's own "metrics_json_url_prefix" is still checked
-//     as a cheap extra guard against ever fetching somewhere unexpected if that data were ever
-//     wrong — taskpane.js's dtFnLoadDynamicJson checks the SAME field before its own fetch.
-//   - "json_metric_value" — walks a parsed JSON value's nested sections/metrics/data arrays
-//     (Operational: one metrics_json blob per company, with no SQL row per metric at all) to
-//     find the one data point matching a metric name + period, using field names declared on the
-//     ENTRY itself ("json_shape"), never hardcoded here — the exact same "shape lives in the
-//     registry, not in code" rule every other step kind already follows.
+//   - "json_path_value" — Operational AND F&O's own per-company/per-contract JSON (one blob on
+//     S3, not a SQL table at all) — fetching that file and walking it BOTH moved server-side (see
+//     runEntityJsonLookup above and backend/routers/wallet.py's own _run_json_path), so this step
+//     just hands step.path + whatever's resolved so far to /excel_entity_json_lookup and stores
+//     back whatever value it returns. A new JSON-backed entity, however differently shaped,
+//     needs only a new "path" written in its own registry entry — see _run_json_path's own
+//     docstring for the three operations ("get"/"flatten"/"find") a path can chain.
 //   - "json_flat_value" — a FLAT, single-level JSON object (Mutual Fund Scheme:
 //     mf_fund_alldatapoints.data, one blob per scheme with ~150 top-level keys, no sections/
 //     periods nesting at all) — looks up ONE already-resolved key name directly as a property.
@@ -944,14 +1017,8 @@ function substituteEntityValues(sql, values) {
 //     "<instrument_name>|<field_key>" string (no spare argument slot exists for "which contract"),
 //     split apart into named values here before anything else runs. Generic, not F&O-specific —
 //     any entity whose metricName needs to carry more than one piece of identity can reuse it.
-//   - "json_dict_path_value" — F&O: walks an OBJECT-nested JSON (a dict keyed by fininstrm_id,
-//     each with its own dict keyed by date) rather than the array-of-named-metrics shape
-//     "json_metric_value" assumes. step.path is literal keys (registry-authored) and/or
-//     already-resolved values, used purely as property lookups — safe the same way
-//     "json_flat_value"'s own key lookup is.
 async function runEntitySteps(entry, seedValues) {
     const steps = entry.resolve_steps || [];
-    const shape = entry.json_shape || {};
     const values = Object.assign({}, seedValues);
     for (const step of steps) {
         for (const need of step.needs || []) {
@@ -964,38 +1031,6 @@ async function runEntitySteps(entry, seedValues) {
                 return { error: `"${candidate}" isn't a real column on ${step.table}` };
             }
             values[step.produces] = candidate;
-            continue;
-        }
-        if (step.kind === "fetch_json") {
-            const url = String(values[step.url_value] || "");
-            if (!url) return { error: `no URL available for step "${step.name}"` };
-            // entry.metrics_json_url_prefix (not a step-local field) — same value taskpane.js's
-            // own dtFnLoadDynamicJson checks before fetching, so both sides agree on where this
-            // entity's JSON is allowed to live.
-            if (entry.metrics_json_url_prefix && !url.startsWith(entry.metrics_json_url_prefix)) {
-                return { error: `step "${step.name}"'s URL doesn't match the expected location` };
-            }
-            const res = await fetch(url);
-            if (!res.ok) return { error: `fetching JSON for step "${step.name}" returned ${res.status}` };
-            values[step.produces] = await res.json();
-            continue;
-        }
-        if (step.kind === "json_metric_value") {
-            const json = values[step.json_value];
-            const metricNameWanted = String(values[step.metric_name_value] || "");
-            const periodWanted = String(values[step.period_value] || "");
-            const sections = (json && json[shape.sections_field]) || [];
-            let found;
-            for (const section of sections) {
-                for (const metric of (section[shape.metrics_field] || [])) {
-                    if (String(metric[shape.metric_name_field] || "") !== metricNameWanted) continue;
-                    const point = (metric[shape.data_field] || []).find((d) => String(d[shape.period_field] || "") === periodWanted);
-                    if (point) { found = point[shape.value_field]; break; }
-                }
-                if (found !== undefined) break;
-            }
-            if (found === undefined) return { error: `no match at step "${step.name}"` };
-            values[step.produces] = found;
             continue;
         }
         if (step.kind === "json_flat_value") {
@@ -1078,29 +1113,45 @@ async function runEntitySteps(entry, seedValues) {
             for (let i = 0; i < names.length; i++) values[names[i]] = parts[i] !== undefined ? parts[i] : "";
             continue;
         }
-        if (step.kind === "json_dict_path_value") {
-            // F&O: contracts is a dict keyed by fininstrm_id, each with a "days" dict keyed by
-            // date — OBJECT nesting, not the array-of-named-metrics shape "json_metric_value"
-            // walks. step.path is an ORDERED list of {literal} (a fixed key, written directly in
-            // the registry) or {value} (an already-resolved value, used as a plain property
-            // lookup — safe the same way "json_flat_value"'s own key lookup is: a JS property
-            // access can't be hijacked into anything else just by controlling its content).
-            // Parses its own JSON text itself if it hasn't been parsed yet, same as
-            // "json_flat_value".
-            const raw = values[step.json_value];
-            let cur;
+        if (step.kind === "normalize_date") {
+            // Every date-keyed entity's own fetch_value/list_periods_for_entity compares against
+            // ONE canonical spelling — CONVERT(VARCHAR(10), col, 23), i.e. ISO "yyyy-mm-dd" (see
+            // Bulk/Block Deals' own entity-registry.json comment on why that CONVERT exists at
+            // all). A period cell doesn't always arrive in that exact spelling though — reported
+            // live: TableGPT's own "flip rows and columns" edit (the free-form Excel tool loop,
+            // not the deterministic Table Builder) rewrote an already-working "10-12-2026" header
+            // as "10/12/2026", silently breaking every formula under it. Rather than chase down
+            // every place that could introduce a different separator, this accepts DD-MM-YYYY or
+            // DD/MM/YYYY (either separator, the convention every date-keyed period picker in this
+            // app already uses) and reduces it to the ISO form the SQL actually needs. Anything
+            // that doesn't match this one shape (already ISO, or some other spelling entirely) is
+            // passed through untouched — the SQL comparison then simply matches or doesn't, same
+            // as before this step existed, never silently misreading a date it isn't sure about.
+            const raw = String(values[step.value_value] || "").trim();
+            const m = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+            values[step.produces] = m ? `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}` : raw;
+            continue;
+        }
+        if (step.kind === "json_path_value") {
+            // Operational AND F&O both resolve through this one step kind now — see the module
+            // comment on runEntityJsonLookup above, and backend/routers/wallet.py's own
+            // _run_json_path (the ONE generic "get"/"flatten"/"find" engine both entities' own
+            // registry "path" lists are written against). Nothing is fetched or walked here any
+            // more — this just hands the already-resolved URL + this step's own "path" + every
+            // value resolved so far to the backend and returns whatever it sends back.
+            const url = String(values[step.url_value] || "");
+            if (!url) return { error: `no URL available for step "${step.name}"` };
+            let resp;
             try {
-                cur = typeof raw === "string" ? JSON.parse(raw) : raw;
+                resp = await runEntityJsonLookup(url, entry.metrics_json_url_prefix, step.path || [], values);
             } catch (e) {
-                return { error: `step "${step.name}"'s JSON didn't parse: ${e.message}` };
+                return { error: `step "${step.name}" failed: ${e.message}` };
             }
-            for (const seg of (step.path || [])) {
-                if (cur === null || cur === undefined || typeof cur !== "object") { cur = undefined; break; }
-                const key = Object.prototype.hasOwnProperty.call(seg, "literal") ? seg.literal : String(values[seg.value] || "");
-                cur = cur[key];
+            if (resp && resp.error) return { error: resp.error, plain: true };
+            if (!resp || resp.value === undefined || resp.value === null) {
+                return { error: `no match at step "${step.name}"` };
             }
-            if (cur === undefined || cur === null) return { error: `no match at step "${step.name}"` };
-            values[step.produces] = cur;
+            values[step.produces] = resp.value;
             continue;
         }
         const sql = substituteEntityValues(step.sql, values);

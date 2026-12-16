@@ -1165,12 +1165,13 @@
                                                      (right), sharing one row directly above the table — by
                                                      request, so the table's own top-right corner always has
                                                      a dropdown sitting just above it. The Range side always
-                                                     shows; the pill side is shown only when the fixed axis is
-                                                     Companies or Metrics — with Period fixed, the period is
-                                                     picked per metric from the chip under each metric header
-                                                     instead (one shared period by default, see
-                                                     dtFnV4GridPeriodForMetric), so a second picker for the
-                                                     same thing would be two ways to do one job. Toggled in
+                                                     shows; the pill side shows for every fixed axis, Period
+                                                     included — with Period fixed, this is the large, table-
+                                                     wide picker that sets the ONE shared period every metric
+                                                     follows by default (dtFnV4PickGridFixedValue writes
+                                                     gridPeriods directly); the chip under each metric header
+                                                     (dtFnV4GridPeriodForMetric) is the separate, smaller
+                                                     control for overriding just that one metric. Toggled in
                                                      dtFnV4RenderCellGridMode. -->
                                                 <div class="dt-v4-grid-pillrow" id="dtV4GridPillRow">
                                                     <span class="dt-v4-grid-insertat">
@@ -2096,6 +2097,11 @@
                        visibility — dims the pill's text rather than disabling the control outright
                        (opening it still works; it just has nothing real to show yet). */
                     .dt-v4-grid-periodpill.locked #dtV4GridFixedPillText { color: #9aa7b8; }
+                    /* No value picked for this axis yet — the pill is showing its generic label
+                       ("Period", "Bulk/Block Deals", …) as a PLACEHOLDER, not a real selection, so
+                       it's greyed out instead of the dark blue a real pick gets (same grey as
+                       .locked above) — set in dtFnV4RenderCellGridMode. */
+                    .dt-v4-grid-periodpill.placeholder #dtV4GridFixedPillText { color: #9aa7b8; font-weight: 700; }
                     /* Wider than before (130px) and scrollable now — the list can hold a long
                        metric/company catalog, not just a handful of periods. */
                     .dt-v4-grid-periodpop {
@@ -2174,6 +2180,11 @@
                     .dt-v4-simtable .corner {
                         background: #0f2847; color: #fff; cursor: pointer;
                         display: flex; align-items: center; justify-content: center; text-align: center;
+                        /* .dt-v4-gridwrap rounds its corners (11px) and clips via overflow, but a
+                           border-collapse table's own cell backgrounds don't reliably pick up that
+                           clip — the square cell paints past/short of the wrapper's rounded corner.
+                           Match it explicitly so the corner cell's own background looks rounded. */
+                        border-top-left-radius: 10px;
                     }
                     .dt-v4-simtable .corner:hover { background: #173760; }
                     .dt-v4-cornerslot { display: inline-flex; flex-direction: column; align-items: center; gap: 1px; }

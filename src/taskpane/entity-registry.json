@@ -13,6 +13,7 @@
   "entity_types": [
     {
       "entity": "Sector",
+      "classifier_description": "Broad catalog of non-company sector-level, macro-economic, and commodity/market data — NOT limited to one industry's own financial aggregates. Spans 22 real sectors: Agriculture, AMC, Apparel, Auto, Aviation, Bank, Capital Goods, Chemical, Commodities, Financial Markets, FMCG, Government Procurement, Hospitality, Infrastructure, Insurance, Internet, Media, Mining, Oil & Gas, Pharmaceuticals, Real Estate, Retail. Each sector holds many metrics (800+ in total) further subdivided by a separate, much finer 'category' label — often a specific commodity, region, company, operator, or sub-market (real examples: 'Precious Metals | GOLD', 'Metals | COPPER', 'Real Estate | Mumbai | Malabar Hill', 'Bank Credit | Industry | Textiles | Cotton Textiles', 'Airports | Delhi | International Corridor', 'Power | Renewable', 'Telecom | TOWERS | OPERATORS | Financials | Revenues') — that category catalog is too large to enumerate here, so an exact category/metric spelling can't be verified from this description alone. Fits here: commodity/agri/metal/chemical prices (e.g. domestic gold/silver price), macro-economic indicators (RBI/bank-credit/WPI data), real-estate micro-market prices, aviation/airport traffic, insurance or mutual-fund sector aggregates, UPI/payments data, and broad sector-wide industry aggregates (total revenue, market cap, etc. for an industry as a whole) — anything that is a SECTOR-, COMMODITY-, or MACRO-level series, never one listed company's own financials. When a request plausibly belongs here, pick the real sector name it most likely falls under (a commodity price almost always means the 'Commodities' sector) and pass the user's own wording through as metricText — never invent a specific category string that isn't actually in the request.",
       "metric_type": "row",
       "formula_picker_v4": {
         "enabled": true,
@@ -55,6 +56,7 @@
     },
     {
       "entity": "PMS",
+      "classifier_description": "Portfolio Management Service (PMS) providers — AUM, client count, net flows/additions, fee structure, by PMS PROVIDER NAME (e.g. 'Motilal Oswal PMS', 'ASK Investment Managers') — not a listed company's own financials, and not a mutual fund scheme.",
       "_comment": "metric_type \"column\": unlike Sector, the metric here is one of a small, FIXED set of real columns on apmi_pms_extra (every PMS provider shares the same columns) — so 'available_metrics' is a plain curated list, not a query, and resolving one needs the live-schema-validated 'validate_column' step (see runEntitySteps in functions.js) rather than a row lookup. id/pms_id/pms_name/scraped_at are deliberately left out of available_metrics: they're identifiers/metadata, not metrics.",
       "metric_type": "column",
       "formula_picker_v4": {
@@ -132,6 +134,7 @@
     },
     {
       "entity": "MTF",
+      "classifier_description": "Margin Trading Facility (MTF) — broker-wide quantity/amount financed under MTF, by company name, one row per trading day. A margin-financing activity metric, not the company's own financial-statement figures, and not a share-price series.",
       "_comment": "metric_type \"column\": same shape as PMS — mtf_daily has a small FIXED set of real metric columns. Entity resolution skips basic_info/fincode entirely (unlike every other entity type) and matches directly against mtf_daily's OWN company_name_raw column instead: every row carries that label whether or not fincode happens to be populated (fincode is NULL for some companies — confirmed live), so matching on company_name_raw works uniformly for both cases without two separate resolution paths. mtf_id/symbol_raw/unmapped_symbol_raw/source_file/loaded_at/exchange deliberately left out of available_metrics: identifiers/metadata, not metrics.",
       "metric_type": "column",
       "formula_picker_v4": {
@@ -153,6 +156,14 @@
           "table": "GIS.dbo.mtf_daily",
           "column_value": "metricName",
           "produces": "metricColumn"
+        },
+        {
+          "name": "normalize_date",
+          "_comment": "fetch_value's own period compares against CONVERT(VARCHAR(10), trade_date, 23), i.e. ISO 'yyyy-mm-dd' — a period cell doesn't always arrive already in that spelling (DD-MM-YYYY/DD/MM/YYYY typed or pasted in both normalize to it; anything else passes through untouched).",
+          "kind": "normalize_date",
+          "value_value": "period",
+          "produces": "period",
+          "needs": ["period"]
         },
         {
           "name": "fetch_value",
@@ -189,7 +200,8 @@
     },
     {
       "entity": "Bulk/Block Deals",
-      "_comment": "metric_type \"column\": same shape as PMS/MTF — bulk_block_record is one row per DEAL (not one row per company), with a small FIXED set of real deal-detail columns. Period here is the deal's own calendar date (UPD_TIME, already a plain 'YYYY-MM-DD' string per its own schema doc — no CONVERT needed, unlike MTF's trade_date), never a fiscal year/quarter — this table has no such concept. Entity resolution uses this table's OWN FINCODE/Company_Name columns directly (both present on every row per its schema doc) rather than basic_info, same single-table convention MTF uses for its own fallback case. Multiple distinct deals can share the same company+date; fetch_value's TOP 1 just takes one of them — same ambiguity GET()'s own batching already tolerated when this lived there (see GET_ERROR comment history) — moved out of GIA.GET() entirely (see functions.js's isDefaultDatabaseTable — GET() is financial metrics/companies only now) and into here instead. id/FINCODE/DateInserted deliberately left out of available_metrics: identifiers/metadata, not metrics (matches taskpane.js's own TABLE_COLUMN_CURATION for this same table).",
+      "classifier_description": "Individual bulk/block trade deal records on the exchange — volume, trade price, deal value, buyer/seller client name, by company name and the deal's own calendar date. Not the company's own reported financials, and not a daily closing/market-price series.",
+      "_comment": "metric_type \"column\": same shape as PMS/MTF — bulk_block_record is one row per DEAL (not one row per company), with a small FIXED set of real deal-detail columns. Period here is the deal's own calendar date (UPD_TIME), never a fiscal year/quarter — this table has no such concept. UPD_TIME is a real DATE/DATETIME column, NOT already plain 'YYYY-MM-DD' text (that was this comment's own earlier, wrong assumption) — confirmed live: list_periods_for_entity without a CONVERT returned space-separated text like '2026 10 08' as a candidate, and fetch_value's bare 'UPD_TIME = {{period}}' comparison against that text then failed outright with a SQL conversion error rather than just finding no match. Fixed the same way MTF's own trade_date already is — CONVERT(VARCHAR(10), UPD_TIME, 23) everywhere a period is read or compared, so every candidate and every comparison agree on one canonical 'yyyy-mm-dd' spelling. Entity resolution uses this table's OWN FINCODE/Company_Name columns directly (both present on every row per its schema doc) rather than basic_info, same single-table convention MTF uses for its own fallback case. Multiple distinct deals can share the same company+date; fetch_value's TOP 1 just takes one of them — same ambiguity GET()'s own batching already tolerated when this lived there (see GET_ERROR comment history) — moved out of GIA.GET() entirely (see functions.js's isDefaultDatabaseTable — GET() is financial metrics/companies only now) and into here instead. id/FINCODE/DateInserted deliberately left out of available_metrics: identifiers/metadata, not metrics (matches taskpane.js's own TABLE_COLUMN_CURATION for this same table).",
       "metric_type": "column",
       "formula_picker_v4": {
         "enabled": true,
@@ -225,8 +237,16 @@
           "produces": "metricColumn"
         },
         {
+          "name": "normalize_date",
+          "_comment": "fetch_value's own period compares against CONVERT(VARCHAR(10), UPD_TIME, 23), i.e. ISO 'yyyy-mm-dd' — a period cell doesn't always arrive already in that spelling (DD-MM-YYYY/DD/MM/YYYY typed or pasted in both normalize to it; anything else passes through untouched).",
+          "kind": "normalize_date",
+          "value_value": "period",
+          "produces": "period",
+          "needs": ["period"]
+        },
+        {
           "name": "fetch_value",
-          "sql": "SELECT TOP 1 {{{metricColumn}}} FROM GIAStock.dbo.bulk_block_record WHERE FINCODE = {{entityId}} AND UPD_TIME = {{period}}",
+          "sql": "SELECT TOP 1 {{{metricColumn}}} FROM GIAStock.dbo.bulk_block_record WHERE FINCODE = {{entityId}} AND CONVERT(VARCHAR(10), UPD_TIME, 23) = {{period}}",
           "needs": ["entityId", "metricColumn", "period"],
           "produces": "value"
         }
@@ -245,9 +265,9 @@
           "where": "n.Company_Name IS NOT NULL AND n.Company_Name <> ''",
           "_comment_where": "Qualified with the 'n' alias — this entity_name.table is the SAME table as filter.table itself (a self-join, see this filter's own top _comment), so an unqualified Company_Name here is ambiguous between t1 and n on EVERY query, not just sometimes (see PMS's entity_name.where for the live-confirmed version of this exact bug)."
         },
-        "period_expr": "UPD_TIME",
-        "period_expr_template": "{a}.UPD_TIME",
-        "_comment_period_expr_template": "THIS ONE IS A LIVE BUG FIX, not just groundwork. entity_name.table above is the SAME table as filter.table (a self-join), so the unqualified period_expr 'UPD_TIME' is ambiguous between t1 and n on EVERY Bulk/Block Deals screen -- confirmed live against the real server: \"Ambiguous column name 'UPD_TIME'. (209)\". Every filter on this entity failed 100% of the time until dtFnV4BuildFilterSql started routing through dtFnV4FilterPeriodExpr(f, 't1').",
+        "period_expr": "CONVERT(VARCHAR(10), UPD_TIME, 23)",
+        "period_expr_template": "CONVERT(VARCHAR(10), {a}.UPD_TIME, 23)",
+        "_comment_period_expr_template": "Two live bug fixes layered on the same expression. (1) entity_name.table above is the SAME table as filter.table (a self-join), so the unqualified column 'UPD_TIME' is ambiguous between t1 and n on EVERY Bulk/Block Deals screen -- confirmed live against the real server: \"Ambiguous column name 'UPD_TIME'. (209)\". Every filter on this entity failed 100% of the time until dtFnV4BuildFilterSql started routing through dtFnV4FilterPeriodExpr(f, 't1'). (2) UPD_TIME is a real DATE/DATETIME column, not plain text — the CONVERT(VARCHAR(10), …, 23) wrapping (same as MTF's own trade_date) is needed so a period filter compares against the same canonical 'yyyy-mm-dd' text every OTHER period read here now uses, same reasoning as resolve_steps' own fetch_value fix.",
         "numeric_metrics": [
           "VOLUME",
           "TRADEPRICE",
@@ -260,13 +280,14 @@
           "sql": "SELECT DISTINCT FINCODE, Company_Name FROM GIAStock.dbo.bulk_block_record WHERE Company_Name IS NOT NULL AND Company_Name <> '' ORDER BY Company_Name"
         },
         "list_periods_for_entity": {
-          "sql": "SELECT DISTINCT UPD_TIME AS period FROM GIAStock.dbo.bulk_block_record WHERE FINCODE = {{entityId}} ORDER BY period DESC",
+          "sql": "SELECT DISTINCT CONVERT(VARCHAR(10), UPD_TIME, 23) AS period FROM GIAStock.dbo.bulk_block_record WHERE FINCODE = {{entityId}} ORDER BY period DESC",
           "needs": ["entityId"]
         }
       }
     },
     {
       "entity": "Mutual Fund Scheme",
+      "classifier_description": "Mutual-fund-SCHEME-level data (AUM, NAV, expense ratio, portfolio composition, etc.), looked up by the scheme's own name (e.g. 'HDFC Flexi Cap Fund') — not a listed company's own financials, and not a PMS provider.",
       "_comment": "metric_type \"column\", but with TWO things different from PMS/MTF/Bulk-Block Deals: (1) the metric catalog is LIVE-QUERIED (ui_queries.list_available_metrics against mf_general_name_mapping, GIS's own authoritative human-name -> JSON-key lookup table) rather than a hand-curated available_metrics array — that table is purpose-built for exactly this ('removes the need to hardcode JSON paths' per its own schema doc), so there's no guessing at real field names/labels and no maintenance burden here when a field is added upstream. access_type = 'VALUE' excludes every ARRAY-shaped field (fund managers, benchmarks, holdings, country exposure, ...) that can't be a single Excel cell anyway. (2) the actual metric values live in ONE already-stored JSON blob per scheme (mf_fund_alldatapoints.data) rather than a fetched URL or real SQL columns — see the new 'json_flat_value' step kind in functions.js. There's no real per-scheme HISTORY in this table (one row per scheme_isin, continuously refreshed) — 'period' is still required for formula-shape consistency with every other entity type, but list_periods_for_entity just surfaces that one row's own DateInserted as the single available choice; the fetch step below never actually filters by it. Entity resolution goes through mf_scheme_details_mstar (the real scheme registry, with a real name column) rather than mf_fund_alldatapoints itself, which has NO name column at all — the scheme's display name only exists inside its own JSON blob (ironic, but confirmed live).",
       "metric_type": "column",
       "formula_picker_v4": {
@@ -322,6 +343,7 @@
     },
     {
       "entity": "Earnings Calls",
+      "classifier_description": "When a listed company's next quarterly results CONFERENCE CALL is scheduled (symbol, sector, calendar ID, year/quarter) — not the reported financial figures themselves, and not whether the call is live right now.",
       "_comment": "metric_type \"column\" — replaces the old (wrong) \"Earnings Calendar\" entity, which actually exposed result_instant_detailed's financial-STATEMENT columns (Sales/EBITDA/etc.), duplicating Company Financials under a confusing name. This is genuinely about the Calendar section's \"Earnings Calls\" tab: scheduled results-call events, from GIAStock.dbo.earning_calendar_master directly (company_name/symbol/sector/calendar_id/year1/quarter all live on this one table — no basic_info join needed). THIS IS THE SIMPLE, SQL-only version: the real page's \"is the call live right now\" / corrected call time/quarter comes from a Python merge against GIS.dbo.earnings_audio_recordings inside a FastAPI endpoint (GISAPI/routers/earnings_calendar.py) — logic this registry's SQL-only resolve_steps can't run, so live/streamable/corrected-time are deliberately NOT exposed here. year1/quarter are the calendar's own values, which the product's own backend notes can occasionally be wrong (it deliberately filters by date only, never by quarter, for exactly this reason) — treat them as approximate, not authoritative. 'period' is the scheduled earning_datetime itself, ordered ASCENDING (soonest first) — the OPPOSITE of every other entity's 'most recent first' convention — deliberate, since every row here is a FUTURE date and 'latest' should mean 'the next upcoming call', not 'the furthest-out one'.",
       "metric_type": "column",
       "formula_picker_v4": {
@@ -372,6 +394,7 @@
     },
     {
       "entity": "Upcoming Results",
+      "classifier_description": "The DATE a listed company's results are expected to be announced, before they're actually reported — not the financial figures themselves once reported.",
       "_comment": "metric_type \"column\" — the Calendar section's other tab: announced-but-not-yet-reported results DATES (not the figures themselves — those are Company Financials once actually reported), from GIS.dbo.result_dates joined to basic_info for the company name/Sector. A rescheduled result adds a SECOND result_dates row for the same (fincode, year_quarter) — every query here keeps only the newest via ROW_NUMBER() OVER (PARTITION BY fincode, year_quarter ORDER BY DateInserted DESC, id DESC) = 1, mirroring the product's own backend logic exactly, so a reschedule can never surface a stale date. Company name uses COALESCE(s_name, CompName), same as the product's own query, not plain CompName. 'period' is year_quarter (e.g. 20272 = CY2027 Q2) — a company can have more than one upcoming quarter scheduled at once. Like Earnings Calls, 'latest' here means the SOONEST upcoming result: periods are ordered by their own result date ASCENDING, not the usual most-recent-first.",
       "metric_type": "column",
       "formula_picker_v4": {
@@ -419,6 +442,7 @@
     },
     {
       "entity": "IPO",
+      "classifier_description": "IPO issue details — price band, issue size, subscription numbers, listing date — for a company's own IPO (upcoming, currently open, or already listed), by IPO/company name. Not the company's post-listing financial performance.",
       "_comment": "metric_type \"column\", but resolution uses a NEW step kind (\"multi_source_value\", see functions.js) instead of a single table/column pair: a company's IPO data lives in a DIFFERENT GoIndiaStock table depending on its stage (IPO_upcoming -> IPO_active -> ipo_past for NSE; BSE_live_Issues -> BSE_Past_Issues for BSE) and the SAME conceptual metric has a DIFFERENT real column name per source (e.g. \"Issue Start Date\" is issueStartDate on NSE, StartDate on BSE) — ported directly from this app's own currentIpoDetails/upcomingIpoDetails/pastIpoDetails API routes (Python, GoIndiaStock DB), including their exact BSE filter conditions (TypeOfIssue='IPO', Stock='bse' OR NULL, in_nse_flag IS NULL OR 0). Tries sources in the ORDER listed, first one with both the metric AND a matching row wins — an upcoming company correctly gets \"no match\" for \"Listing Date\" (no source maps that metric before the company even has a row in either past table) rather than querying tables it could never be found in. No per-stage entity resolution step is needed (unlike PMS's own id lookup) — each source matches directly on its own name column (company or SecurityName), same direct-match convention MTF/Bulk-Block Deals already use. There's no real period dimension (an IPO happens once) — period is still required for formula-shape consistency, so list_periods_for_entity always returns the single literal 'Latest' rather than querying anything; no resolve_steps ever reference it. BSE_live_Issues returned no live rows when this was built (no BSE IPO currently open) — its own metric_columns are inferred from BSE_Past_Issues' identical column set (same vendor feed, confirmed via the Python's own WHERE clause referencing the SAME column names on both tables), not independently verified against a live BSE_live_Issues row — worth confirming once a live BSE IPO actually exists. \"Status\" (computed as a literal 'Live'/'Upcoming' string in the Python for NSE, a real column only on BSE) is deliberately left out of available_metrics — this step kind only maps to real columns, never a literal constant, and a dedicated status metric wasn't worth a new kind for this first pass.",
       "metric_type": "column",
       "formula_picker_v4": {
@@ -528,6 +552,7 @@
     },
     {
       "entity": "FII/DII Activity",
+      "classifier_description": "Market-wide daily FII/FPI vs DII cash buy/sell/net activity for the whole market — not scoped to any one company, sector, or security.",
       "_comment": "metric_type \"column\" — Provisional_Data is market-WIDE daily FII/FPI vs DII buy/sell activity, not per-company data at all. The \"entity\" here is the Category column itself (only two real values, 'FII/FPI'/'DII') — matched directly against this one table, same no-separate-instances-table convention MTF/Bulk-Block Deals already use (no basic_info join, no dedicated master table — Category IS the entity name). Report_Date is a real DATETIME (confirmed from a live sample, '...T00:00:00.000Z'), truncated to a plain 'YYYY-MM-DD' string the same way MTF's own trade_date already is, for the same reason (the time component is always midnight — there's no finer-than-daily grain to preserve).",
       "metric_type": "column",
       "formula_picker_v4": {
@@ -550,6 +575,14 @@
           "table": "GoIndiaStock.dbo.Provisional_Data",
           "column_value": "metricName",
           "produces": "metricColumn"
+        },
+        {
+          "name": "normalize_date",
+          "_comment": "fetch_value's own period compares against CONVERT(VARCHAR(10), Report_Date, 23), i.e. ISO 'yyyy-mm-dd' — a period cell doesn't always arrive already in that spelling (DD-MM-YYYY/DD/MM/YYYY typed or pasted in both normalize to it; anything else passes through untouched).",
+          "kind": "normalize_date",
+          "value_value": "period",
+          "produces": "period",
+          "needs": ["period"]
         },
         {
           "name": "fetch_value",
@@ -587,11 +620,12 @@
     },
     {
       "entity": "F&O",
-      "_comment": "metric_type \"dynamic\", but a genuinely different sub-shape from Operational: entity = TICKER, not one company-JSON blob — one ticker has MANY expiry-scoped JSON blobs (one fo_bhavcopy_s3_index row per ticker+expiry+exchange), all fetched together (see taskpane.js's dtFnLoadDynamicJsonList, keyed off 'list_json_urls_for_entity' — plural, not the singular 'get_metrics_json_url_for_entity' every other 'dynamic' entity declares). Within each blob, 'contracts' is a dict keyed by fininstrm_id (not an array of named metrics), each with a flat, FIXED set of day-level fields (open_price, close_price, open_interest, ...) under 'days' (also a dict, keyed by date) — declared once as json_shape.fields and applied uniformly to every contract, since the field set never varies per contract (see dtFnBuildFlatFieldMetricItems). GIA.ENTITY()'s fixed 4-argument shape has no separate slot for 'which contract', so metricName is a compound '<instrument_name>|<field_key>' string (e.g. '360ONE26NOV840CE|close_price') — functions.js's new 'split_compound_metric' step splits it back apart, then 'json_dict_path_value' (new, for OBJECT-keyed nesting rather than json_metric_value's array-of-named-metrics shape) walks contracts[fininstrmId].days[period][fieldKey]. entityName (the ticker) rides along for a human-readable formula but resolve_steps never actually use it — the compound metricName alone fully determines the contract via fo_instrument_master.instrument_name, which also uniquely identifies a contract regardless of segment (EQ/COM) or instrument type (STO/STF/FUO/COF/COO/IDF/IDO — options/futures on stocks, commodities, and indices all share this one table). Full price/OI history only ever exists in S3 — fo_daily_snapshot is a 2-trade-date ROLLING WINDOW, not real history (confirmed from the scraper's own retention logic) — so, same as Operational, periods can only be discovered by fetching the JSON itself, never via a SQL list_periods_for_entity.",
+      "classifier_description": "Futures & Options CONTRACT-level data (price, open interest, volume) for one specific derivative contract — a ticker + expiry, optionally + strike/option type — not a company's cash-market share price, and not its financial-statement metrics.",
+      "_comment": "metric_type \"dynamic\", but a genuinely different sub-shape from Operational: entity = TICKER, not one company-JSON blob — one ticker has MANY expiry-scoped JSON blobs (one fo_bhavcopy_s3_index row per ticker+expiry+exchange). taskpane.js's dtFnLoadDynamicMetricItems resolves every expiry's own URL via SQL ('list_json_urls_for_entity' — plural, not the singular 'get_metrics_json_url_for_entity' every other 'dynamic' entity declares), then hands the whole list to the backend's /excel_entity_json_metrics (mode 'flat_fields') in one call — neither the fetch nor the walk happens in the browser any more. Within each blob, 'contracts' is a dict keyed by fininstrm_id (not an array of named metrics), each with a flat, FIXED set of day-level fields (open_price, close_price, open_interest, ...) under 'days' (also a dict, keyed by date) — declared once as json_shape.fields and applied uniformly to every contract, since the field set never varies per contract. GIA.ENTITY()'s fixed 4-argument shape has no separate slot for 'which contract', so metricName is a compound '<instrument_name>|<field_key>' string (e.g. '360ONE26NOV840CE|close_price') — functions.js's 'split_compound_metric' step splits it back apart, then the resolve_steps' own 'json_path_value' step (sent to the backend's /excel_entity_json_lookup — see its own _comment below) walks contracts[fininstrmId].days[period][fieldKey] with a plain get-only path, server-side. entityName (the ticker) rides along for a human-readable formula but resolve_steps never actually use it — the compound metricName alone fully determines the contract via fo_instrument_master.instrument_name, which also uniquely identifies a contract regardless of segment (EQ/COM) or instrument type (STO/STF/FUO/COF/COO/IDF/IDO — options/futures on stocks, commodities, and indices all share this one table). Full price/OI history only ever exists in S3 — fo_daily_snapshot is a 2-trade-date ROLLING WINDOW, not real history (confirmed from the scraper's own retention logic) — so, same as Operational, periods can only be discovered from the JSON itself, never via a SQL list_periods_for_entity.",
       "metric_type": "dynamic",
       "formula_picker_v4": {
         "enabled": true,
-        "_comment": "Brought into the v4 multi-axis flow. entities.max 1 is NOT just a style choice — dtFnV4GetAxisCandidates's own \"dynamic\" metrics branch scopes the whole metric list to state.entities[0] only (same reason Operational is capped at 1), so a second ticked ticker would silently keep showing the FIRST ticker's own contracts, which would be wrong, not just inconvenient. metrics.grouped mirrors Operational's own flag, but groups by this shape's own sectionLabel (\"<expiry_date> · <instrument_name>\", set in dtFnBuildFlatFieldMetricItems) instead of Operational's operational_sections — dtFnV4CurrentMetricSections reads item.sectionLabel generically either way. periods, same as Operational, ride along inside each metric item's own periodsFromJson rather than a SQL list.",
+        "_comment": "Brought into the v4 multi-axis flow. entities.max 1 is NOT just a style choice — dtFnV4GetAxisCandidates's own \"dynamic\" metrics branch scopes the whole metric list to state.entities[0] only (same reason Operational is capped at 1), so a second ticked ticker would silently keep showing the FIRST ticker's own contracts, which would be wrong, not just inconvenient. metrics.grouped mirrors Operational's own flag, but groups by this shape's own sectionLabel (\"<expiry_date> · <instrument_name>\", set server-side by the backend's /excel_entity_json_metrics, mode \"flat_fields\") instead of Operational's operational_sections — dtFnV4CurrentMetricSections reads item.sectionLabel generically either way. periods, same as Operational, ride along inside each metric item's own periodsFromJson rather than a SQL list.",
         "axes": {
           "entities": { "mode": "select", "max": 1 },
           "metrics": { "mode": "select", "max": null, "grouped": true },
@@ -642,23 +676,18 @@
           "produces": "fininstrmId"
         },
         {
-          "name": "fetch_json",
-          "kind": "fetch_json",
-          "url_value": "metricsJsonUrl",
-          "produces": "blob"
-        },
-        {
           "name": "extract_value",
-          "kind": "json_dict_path_value",
-          "json_value": "blob",
+          "_comment": "kind \"json_path_value\" (functions.js) sends metricsJsonUrl + this path + the resolved values below to the backend's /excel_entity_json_lookup — the server fetches (cached) and walks, nothing fetched or traversed in the browser any more. Every step here is a plain \"get\" (no \"find\" needed) — F&O's shape is object-keyed throughout (contracts by fininstrm_id, days by date), unlike Operational's array-of-named-metrics shape, which is exactly why the old json_dict_path_value step this replaces never needed a search either.",
+          "kind": "json_path_value",
+          "url_value": "metricsJsonUrl",
           "path": [
-            { "literal": "contracts" },
-            { "value": "fininstrmId" },
-            { "literal": "days" },
-            { "value": "period" },
-            { "value": "fieldKey" }
+            { "op": "get", "key": { "literal": "contracts" } },
+            { "op": "get", "key": { "value": "fininstrmId" } },
+            { "op": "get", "key": { "literal": "days" } },
+            { "op": "get", "key": { "value": "period" } },
+            { "op": "get", "key": { "value": "fieldKey" } }
           ],
-          "needs": ["blob", "fininstrmId", "period", "fieldKey"],
+          "needs": ["metricsJsonUrl", "fininstrmId", "period", "fieldKey"],
           "produces": "value"
         }
       ],
@@ -676,6 +705,7 @@
     },
     {
       "entity": "Operational",
+      "classifier_description": "ONE listed company's own business breakdowns and operational KPIs, from its own investor dashboard. THIS is where a request naming a specific BUSINESS SEGMENT, division, product line or geography belongs — 'O2C segment revenue', 'Jio revenue', 'revenue by geography', 'segment-wise revenue', 'revenue split by business', 'volumes by product' — and equally where operational KPIs belong: production/sales volumes, capacity and utilisation, realisations, order book, store/subscriber/customer counts, and any other dashboard metric a company reports about how the business is actually running. The metric catalog is per-company (each company's dashboard carries its own metrics, discovered only once that one company's data is fetched), so exact metric spellings can't be listed here — match on the SHAPE of the request (one named company + a segment/division/geography/KPI, or a split/mix/breakdown of one), and pass the user's own wording through as metricText. The ONLY thing that belongs to Company Financials instead is a company's WHOLE-COMPANY total for a statement line (its total revenue, profit, EPS, balance sheet, cash flow) with no segment, division, geography or KPI named — the moment a request narrows to a named part of the business, or asks how a total splits, it is this entity type, not that one.",
       "_comment": "metric_type \"dynamic\": entity-FIRST, unlike row/column. There's no cross-company metrics catalog to list ahead of time — operational2_dashboard has one metrics_json URL per company, and a company's own metric list only exists once that JSON is fetched and parsed. So the Formula Picker shows companies (list_entities) as a FINAL Line Item pick — the metric itself is picked afterward, in its own field, scoped to that one company's JSON (see #fnDynamicMetricField/dtFnLoadDynamicMetricItems in taskpane.js). Periods come straight out of that same JSON per metric — no separate period query exists or is needed.",
       "metric_type": "dynamic",
       "formula_picker_v4": {
@@ -696,7 +726,10 @@
         "metric_name_field": "metric_name",
         "data_field": "data",
         "period_field": "period",
-        "value_field": "value"
+        "value_field": "value",
+        "_comment_categories": "Some metrics (e.g. 'Revenue by Geography') break their values down by an extra dimension — each metric declares its own category list under categories_field, and each DATA POINT carries which one it is under category_field, alongside period/value. Declaring both fields here (as opposed to every OTHER metric, which has neither) is what turns this disambiguation on generically — functions.js's split_metric_category step splits the compound metricName apart, the resolve_steps' own json_path_value step's path then matches on BOTH metric_name and category (see its own _comment below), and the backend's /excel_entity_json_metrics (mode \"array_metrics\") fans out one picker item per category the same way.",
+        "categories_field": "categories",
+        "category_field": "category"
       },
       "metrics_json_url_prefix": "https://ir-feed.s3.ap-south-1.amazonaws.com/operational/",
       "resolve_steps": [
@@ -713,18 +746,31 @@
           "produces": "metricsJsonUrl"
         },
         {
-          "name": "fetch_json",
-          "kind": "fetch_json",
-          "url_value": "metricsJsonUrl",
-          "produces": "metricsJson"
+          "name": "split_metric_category",
+          "_comment": "A category-broken-down metric's picker item carries a compound '<metric>|<category>' metricLabel (same convention F&O's own split_compound_metric use already established) — split back apart here. A metric with no category at all (the overwhelming majority) has no '|' in its name and simply ends up with category: ''.",
+          "kind": "split_compound_metric",
+          "value_value": "metricName",
+          "separator": "|",
+          "into": ["metricName", "category"],
+          "needs": ["metricName"]
         },
         {
           "name": "extract_value",
-          "kind": "json_metric_value",
-          "json_value": "metricsJson",
-          "metric_name_value": "metricName",
-          "period_value": "period",
-          "needs": ["metricsJson", "metricName", "period"],
+          "_comment": "kind \"json_path_value\" (functions.js) sends metricsJsonUrl + this path + the resolved values below to the backend's /excel_entity_json_lookup — the server fetches (cached) and walks, nothing fetched or traversed in the browser any more. \"flatten\" combines every section's own \"metrics\" list into one before the first \"find\" searches across all of them. The second \"find\"'s category condition is skip_if_blank — an ordinary metric with no category always resolves category to \"\", which this then ignores.",
+          "kind": "json_path_value",
+          "url_value": "metricsJsonUrl",
+          "path": [
+            { "op": "get", "key": { "literal": "operational_sections" } },
+            { "op": "flatten", "field": { "literal": "metrics" } },
+            { "op": "find", "match": [{ "field": "metric_name", "equals": { "value": "metricName" } }] },
+            { "op": "get", "key": { "literal": "data" } },
+            { "op": "find", "match": [
+              { "field": "period", "equals": { "value": "period" } },
+              { "field": "category", "equals": { "value": "category" }, "skip_if_blank": true }
+            ] },
+            { "op": "get", "key": { "literal": "value" } }
+          ],
+          "needs": ["metricsJsonUrl", "metricName", "period"],
           "produces": "value"
         }
       ],
