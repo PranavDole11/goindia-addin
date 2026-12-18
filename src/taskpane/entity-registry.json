@@ -61,6 +61,7 @@
       "metric_type": "column",
       "formula_picker_v4": {
         "enabled": true,
+        "entities_label": "PMS Providers",
         "axes": {
           "entities": { "mode": "select", "max": null },
           "metrics": { "mode": "select", "max": null },
@@ -139,6 +140,7 @@
       "metric_type": "column",
       "formula_picker_v4": {
         "enabled": true,
+        "entities_label": "Companies",
         "axes": {
           "entities": { "mode": "select", "max": null },
           "metrics": { "mode": "select", "max": null },
@@ -205,6 +207,7 @@
       "metric_type": "column",
       "formula_picker_v4": {
         "enabled": true,
+        "entities_label": "Companies",
         "axes": {
           "entities": { "mode": "select", "max": null },
           "metrics": { "mode": "select", "max": null },
@@ -292,6 +295,7 @@
       "metric_type": "column",
       "formula_picker_v4": {
         "enabled": true,
+        "entities_label": "Mutual Fund Schemes",
         "axes": {
           "entities": { "mode": "select", "max": null },
           "metrics": { "mode": "select", "max": null },
@@ -348,6 +352,7 @@
       "metric_type": "column",
       "formula_picker_v4": {
         "enabled": true,
+        "entities_label": "Companies",
         "axes": {
           "entities": { "mode": "select", "max": null },
           "metrics": { "mode": "select", "max": null },
@@ -384,7 +389,8 @@
       ],
       "ui_queries": {
         "list_entities": {
-          "sql": "SELECT DISTINCT fincode, company_name FROM GIAStock.dbo.earning_calendar_master WHERE earning_datetime >= CAST(GETDATE() AS DATE) ORDER BY company_name"
+          "sql": "SELECT DISTINCT fincode, company_name FROM GIAStock.dbo.earning_calendar_master WHERE earning_datetime >= CAST(GETDATE() AS DATE) ORDER BY company_name",
+          "empty_message": "No upcoming earnings calls are currently scheduled — this list only shows calls not yet held; check back closer to results season."
         },
         "list_periods_for_entity": {
           "sql": "SELECT DISTINCT CONVERT(VARCHAR(19), earning_datetime, 120) AS period FROM GIAStock.dbo.earning_calendar_master WHERE fincode = {{entityId}} AND earning_datetime >= CAST(GETDATE() AS DATE) ORDER BY period ASC",
@@ -399,6 +405,7 @@
       "metric_type": "column",
       "formula_picker_v4": {
         "enabled": true,
+        "entities_label": "Companies",
         "axes": {
           "entities": { "mode": "select", "max": null },
           "metrics": { "mode": "select", "max": null },
@@ -432,7 +439,8 @@
       ],
       "ui_queries": {
         "list_entities": {
-          "sql": "SELECT DISTINCT r.fincode, COALESCE(b.s_name, b.CompName) AS name FROM GIS.dbo.result_dates r JOIN GIAStock_Data.dbo.basic_info b ON b.fincode = r.fincode AND b.isdefault = 'yes' WHERE r.date >= CAST(GETDATE() AS DATE) AND r.fincode IS NOT NULL ORDER BY name"
+          "sql": "SELECT DISTINCT r.fincode, COALESCE(b.s_name, b.CompName) AS name FROM GIS.dbo.result_dates r JOIN GIAStock_Data.dbo.basic_info b ON b.fincode = r.fincode AND b.isdefault = 'yes' WHERE r.date >= CAST(GETDATE() AS DATE) AND r.fincode IS NOT NULL ORDER BY name",
+          "empty_message": "No upcoming results are currently scheduled — this list only shows dates not yet announced; check back closer to results season."
         },
         "list_periods_for_entity": {
           "sql": "SELECT year_quarter AS period FROM (SELECT year_quarter, date, ROW_NUMBER() OVER (PARTITION BY fincode, year_quarter ORDER BY DateInserted DESC, id DESC) AS rn FROM GIS.dbo.result_dates WHERE fincode = {{entityId}} AND date >= CAST(GETDATE() AS DATE)) t WHERE rn = 1 ORDER BY date ASC",
@@ -447,6 +455,7 @@
       "metric_type": "column",
       "formula_picker_v4": {
         "enabled": true,
+        "entities_label": "Companies",
         "_comment": "periods.max 1 is declared rather than left to fall out of the data: list_periods_for_entity here always returns the single literal 'Latest', so the period axis can only ever hold one value anyway — saying so up front means the frontend hides this axis's \"Select all\" and swaps rather than adds, instead of offering choices that don't exist.",
         "axes": {
           "entities": { "mode": "select", "max": null },
@@ -557,6 +566,7 @@
       "metric_type": "column",
       "formula_picker_v4": {
         "enabled": true,
+        "entities_label": "Categories",
         "axes": {
           "entities": { "mode": "select", "max": null },
           "metrics": { "mode": "select", "max": null },
@@ -621,14 +631,15 @@
     {
       "entity": "F&O",
       "classifier_description": "Futures & Options CONTRACT-level data (price, open interest, volume) for one specific derivative contract — a ticker + expiry, optionally + strike/option type — not a company's cash-market share price, and not its financial-statement metrics.",
-      "_comment": "metric_type \"dynamic\", but a genuinely different sub-shape from Operational: entity = TICKER, not one company-JSON blob — one ticker has MANY expiry-scoped JSON blobs (one fo_bhavcopy_s3_index row per ticker+expiry+exchange). taskpane.js's dtFnLoadDynamicMetricItems resolves every expiry's own URL via SQL ('list_json_urls_for_entity' — plural, not the singular 'get_metrics_json_url_for_entity' every other 'dynamic' entity declares), then hands the whole list to the backend's /excel_entity_json_metrics (mode 'flat_fields') in one call — neither the fetch nor the walk happens in the browser any more. Within each blob, 'contracts' is a dict keyed by fininstrm_id (not an array of named metrics), each with a flat, FIXED set of day-level fields (open_price, close_price, open_interest, ...) under 'days' (also a dict, keyed by date) — declared once as json_shape.fields and applied uniformly to every contract, since the field set never varies per contract. GIA.ENTITY()'s fixed 4-argument shape has no separate slot for 'which contract', so metricName is a compound '<instrument_name>|<field_key>' string (e.g. '360ONE26NOV840CE|close_price') — functions.js's 'split_compound_metric' step splits it back apart, then the resolve_steps' own 'json_path_value' step (sent to the backend's /excel_entity_json_lookup — see its own _comment below) walks contracts[fininstrmId].days[period][fieldKey] with a plain get-only path, server-side. entityName (the ticker) rides along for a human-readable formula but resolve_steps never actually use it — the compound metricName alone fully determines the contract via fo_instrument_master.instrument_name, which also uniquely identifies a contract regardless of segment (EQ/COM) or instrument type (STO/STF/FUO/COF/COO/IDF/IDO — options/futures on stocks, commodities, and indices all share this one table). Full price/OI history only ever exists in S3 — fo_daily_snapshot is a 2-trade-date ROLLING WINDOW, not real history (confirmed from the scraper's own retention logic) — so, same as Operational, periods can only be discovered from the JSON itself, never via a SQL list_periods_for_entity.",
+      "_comment": "metric_type \"dynamic\", but a genuinely different sub-shape from Operational: the browser-facing entity is a specific CONTRACT (instrument_name, e.g. '360ONE27FEB1360PE'), picked via a live SQL search (ui_queries.search_entities) rather than a fixed list — one ticker has MANY contracts (every expiry x strike x type), too many (~208,885 instrument_names total) to preload client-side the way the other 'dynamic' entity (Operational) or every 'select'-mode entity's list_entities does. Each contract's own data lives inside an expiry-scoped JSON blob (one fo_bhavcopy_s3_index row per ticker+expiry+exchange) — 'contracts' inside it is a dict keyed by fininstrm_id (not an array of named metrics), each with a flat, FIXED set of day-level fields (open_price, close_price, open_interest, ...) under 'days' (also a dict, keyed by date) — declared once as json_shape.fields and applied uniformly to every contract, since the field set never varies per contract, which is exactly why 'metrics' here is a plain, static, registry-declared list (no fetch) rather than anything fetched per-entity. GIA.ENTITY()'s fixed 4-argument shape has no separate slot for 'which contract', so metricName is a compound '<instrument_name>|<field_key>' string (e.g. '360ONE26NOV840CE|close_price') — taskpane.js's buildLiveFormulaGrid composes this from the picked entity (instrument_name) + picked metric (field_key) at formula-write time. functions.js's 'split_compound_metric' step splits it back apart server-side, then the resolve_steps' own 'json_path_value' step (sent to the backend's /excel_entity_json_lookup — see its own _comment below) walks contracts[fininstrmId].days[period][fieldKey] with a plain get-only path, server-side. entityName rides along for a human-readable formula but resolve_steps never actually use it — the compound metricName alone fully determines the contract via fo_instrument_master.instrument_name, which also uniquely identifies a contract regardless of segment (EQ/COM) or instrument type (STO/STF/FUO/COF/COO/IDF/IDO — options/futures on stocks, commodities, and indices all share this one table). Full price/OI history only ever exists in S3 — fo_daily_snapshot is a 2-trade-date ROLLING WINDOW, not real history (confirmed from the scraper's own retention logic) — so, same as Operational, periods can only be discovered from the JSON itself (one contract's own blob, resolved via ui_queries.get_json_url_for_entity), never via a SQL list_periods_for_entity.",
       "metric_type": "dynamic",
       "formula_picker_v4": {
         "enabled": true,
-        "_comment": "Brought into the v4 multi-axis flow. entities.max 1 is NOT just a style choice — dtFnV4GetAxisCandidates's own \"dynamic\" metrics branch scopes the whole metric list to state.entities[0] only (same reason Operational is capped at 1), so a second ticked ticker would silently keep showing the FIRST ticker's own contracts, which would be wrong, not just inconvenient. metrics.grouped mirrors Operational's own flag, but groups by this shape's own sectionLabel (\"<expiry_date> · <instrument_name>\", set server-side by the backend's /excel_entity_json_metrics, mode \"flat_fields\") instead of Operational's operational_sections — dtFnV4CurrentMetricSections reads item.sectionLabel generically either way. periods, same as Operational, ride along inside each metric item's own periodsFromJson rather than a SQL list.",
+        "entities_label": "Contracts",
+        "_comment": "Brought into the v4 multi-axis flow. entities is CONTRACT-level (instrument_name), not ticker-level — see entities.live_search below — so a metric pick is just a plain field name, shared identically by every contract (json_shape.fields), and periods/formula identity both come from whichever contract(s) are actually picked as entities. Earlier revision had entities capped at the TICKER and metrics as a ticker-wide cross-product of (contract x field) grouped by sectionLabel; replaced because that forced date/contract/metric to be read together out of one compressed dropdown entry instead of picking a contract where a company name would normally go.",
         "axes": {
-          "entities": { "mode": "select", "max": 1 },
-          "metrics": { "mode": "select", "max": null, "grouped": true },
+          "entities": { "mode": "select", "max": null, "live_search": true },
+          "metrics": { "mode": "select", "max": null },
           "periods": { "mode": "select", "max": null }
         }
       },
@@ -693,12 +704,22 @@
       ],
       "ui_queries": {
         "list_entities": {
-          "_comment": "Both columns MUST be aliased. The ticker is its own id AND its own display name here (same convention MTF/FII-DII use), but selecting it twice unaliased produced two output columns with the SAME name, which makes the trailing ORDER BY ticker_symbol ambiguous — SQL Server rejects the whole statement, so this query returned a 400 and the F&O group silently loaded as empty from the day it was added. Confirmed live: unaliased 400s, aliased returns 410 tickers.",
+          "_comment": "Ticker-level, NOT what the entities axis itself uses any more (see search_entities below for that) — kept only because dtFnEnsureEntityGroupsLoaded's \"Data source\" tile list still reads list_entities generically for every 'dynamic' entity's own item count badge. Both columns MUST be aliased. The ticker is its own id AND its own display name here (same convention MTF/FII-DII use), but selecting it twice unaliased produced two output columns with the SAME name, which makes the trailing ORDER BY ticker_symbol ambiguous — SQL Server rejects the whole statement, so this query returned a 400 and the F&O group silently loaded as empty from the day it was added. Confirmed live: unaliased 400s, aliased returns 410 tickers.",
           "sql": "SELECT DISTINCT ticker_symbol AS id, ticker_symbol AS name FROM GIS.dbo.fo_instrument_master ORDER BY id"
         },
         "list_json_urls_for_entity": {
-          "_comment": "Plural, unlike every other 'dynamic' entity's singular get_metrics_json_url_for_entity — one ticker has MANY expiry-scoped blobs, all fetched to build its combined Metric field list.",
+          "_comment": "Plural, unlike every other 'dynamic' entity's singular get_metrics_json_url_for_entity — one ticker has MANY expiry-scoped blobs. No longer used to build a Metric field list (metrics are now a static, registry-declared list — see json_shape.fields) — kept for whatever else still resolves a ticker's full set of expiry blobs, if anything does.",
           "sql": "SELECT expiry_date, s3_key FROM GIS.dbo.fo_bhavcopy_s3_index WHERE ticker_symbol = {{entityId}} ORDER BY expiry_date DESC",
+          "needs": ["entityId"]
+        },
+        "search_entities": {
+          "_comment": "What the entities axis itself actually searches now — live, as the user types (axes.entities.live_search), the same way Company's own live company_search works, because the full contract universe (~208,885 distinct instrument_names) is far too large to preload client-side the way the 410-row ticker list (list_entities above) can. Both ticker_symbol and instrument_name are matched so typing either a bare ticker ('360ONE') or more of the contract string narrows the list the same way. Both id and name are the instrument_name itself — the contract's own display label (\"<expiry_date> · <instrument_name>\") is built client-side from expiry_date, not from a second aliased column here.",
+          "sql": "SELECT TOP 50 instrument_name AS id, instrument_name AS name, expiry_date, ticker_symbol FROM GIS.dbo.fo_instrument_master WHERE ticker_symbol LIKE {{query}} + '%' OR instrument_name LIKE {{query}} + '%' ORDER BY ticker_symbol, expiry_date DESC",
+          "needs": ["query"]
+        },
+        "get_json_url_for_entity": {
+          "_comment": "Resolves ONE contract's own expiry blob URL from its instrument_name — the browser-facing twin of resolve_steps' own 'get_json_url' step below (identical SQL), which only ever runs server-side during formula evaluation. Needed here so the taskpane itself can fetch a picked contract's JSON to read its available periods, without pulling every expiry blob of the whole ticker the way list_json_urls_for_entity does.",
+          "sql": "SELECT TOP 1 s.s3_key FROM GIS.dbo.fo_instrument_master i JOIN GIS.dbo.fo_bhavcopy_s3_index s ON s.segment = i.segment AND s.ticker_symbol = i.ticker_symbol AND s.expiry_date = i.expiry_date AND s.exchange = i.exchange WHERE i.instrument_name = {{entityId}}",
           "needs": ["entityId"]
         }
       }
@@ -710,6 +731,7 @@
       "metric_type": "dynamic",
       "formula_picker_v4": {
         "enabled": true,
+        "entities_label": "Companies",
         "max_entities": 1,
         "_comment_max_entities": "SUPERSEDED by axes.entities.max below, and ignored by the current frontend — kept only so an OLDER deployed build, which reads this field and knows nothing about 'axes', still caps this entity at one company. Safe to delete once no old build is in the wild.",
         "_comment": "entities.max 1 is the ENTIRE encoding of 'one company only' — metric names only exist once that one company's own JSON is fetched (metric_type \"dynamic\"), so the entity axis is capped at one and ticking a different company REPLACES it (and re-scopes the metric list) rather than adding to it. metrics and periods are the two freely multi-select axes. metrics.grouped: that JSON's own operational_sections become sub-headers in the pick list. periods come straight out of each ticked metric's own data array, so a (metric, period) cell a given metric has no data for renders blank rather than a formula.",

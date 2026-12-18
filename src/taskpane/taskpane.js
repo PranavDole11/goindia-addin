@@ -4257,7 +4257,20 @@ function applyRibbonView() {
                 // metric list's own substring filter — this list is small and already fully
                 // fetched, so there's no live search endpoint to call per keystroke the way
                 // Company's own field has.
-                const dtFnRenderEntityNameSuggestions = (list, filterText) => {
+                // `emptyMessage` is only ever shown when `list` ITSELF is empty (nothing available
+                // for this entity type at all) — not when the user's own typed filter just doesn't
+                // match anything in an otherwise non-empty list, which keeps the existing
+                // hide-the-dropdown behavior for a normal "no match" case.
+                const dtFnRenderEntityNameSuggestions = (list, filterText, emptyMessage) => {
+                    if (!list.length) {
+                        if (emptyMessage) {
+                            dtFnEntityNameListEl.innerHTML = `<li class="fn-suggest-empty">${dtFnEscapeHtml(emptyMessage)}</li>`;
+                            dtFnEntityNameListEl.style.display = "block";
+                        } else {
+                            dtFnEntityNameListEl.style.display = "none"; dtFnEntityNameListEl.innerHTML = "";
+                        }
+                        return;
+                    }
                     const q = String(filterText || "").trim().toLowerCase();
                     const matches = q ? list.filter((e) => e.name.toLowerCase().includes(q)) : list;
                     if (!matches.length) { dtFnEntityNameListEl.style.display = "none"; dtFnEntityNameListEl.innerHTML = ""; return; }
@@ -4267,7 +4280,8 @@ function applyRibbonView() {
                 dtFnEntityNameInputEl.addEventListener("focus", async () => {
                     if (dtFnSelectedEntry.kind !== "column-metric") return;
                     const list = await dtFnLoadEntityList(dtFnSelectedEntry.entityType);
-                    dtFnRenderEntityNameSuggestions(list, dtFnEntityNameInputEl.value);
+                    const emptyMessage = list.length ? null : await dtFnEntityListEmptyMessage(dtFnSelectedEntry.entityType);
+                    dtFnRenderEntityNameSuggestions(list, dtFnEntityNameInputEl.value, emptyMessage);
                 });
                 dtFnEntityNameInputEl.addEventListener("input", async () => {
                     if (dtFnSelectedEntry.kind !== "column-metric") return;
@@ -4278,7 +4292,8 @@ function applyRibbonView() {
                     dtFnInsertBtn.style.display = "none";
                     dtFnUpdateFormulaPreview();
                     const list = await dtFnLoadEntityList(dtFnSelectedEntry.entityType);
-                    dtFnRenderEntityNameSuggestions(list, dtFnEntityNameInputEl.value);
+                    const emptyMessage = list.length ? null : await dtFnEntityListEmptyMessage(dtFnSelectedEntry.entityType);
+                    dtFnRenderEntityNameSuggestions(list, dtFnEntityNameInputEl.value, emptyMessage);
                 });
                 dtFnEntityNameListEl.addEventListener("click", (e) => {
                     const item = e.target.closest(".fn-suggest-item[data-name]");
@@ -4459,6 +4474,20 @@ function applyRibbonView() {
                         })());
                     }
                     return dtFnEntityListCache.get(entityType);
+                };
+                // A genuinely empty list_entities result (not just "nothing matched what was
+                // typed") can be entirely expected — e.g. Earnings Calls/Upcoming Results only
+                // ever list FUTURE events, so a quiet gap between results seasons legitimately
+                // empties them out — rather than a real problem. Lets the registry itself (the one
+                // place that already knows WHY, via its own ui_queries.list_entities.empty_message)
+                // explain that in the dropdown instead of it just looking broken/blank. Cheap and
+                // registry-cached (getEntityRegistry), so there's no cost to calling this on every
+                // empty-list render.
+                const dtFnEntityListEmptyMessage = async (entityType) => {
+                    const entityTypes = await getEntityRegistry();
+                    const entry = entityTypes.find((e) => e.entity === entityType);
+                    const query = entry && entry.ui_queries && entry.ui_queries.list_entities;
+                    return (query && query.empty_message) || null;
                 };
                 // The id behind whatever #fnEntityNameInput currently shows — set only by picking
                 // a suggestion (see #fnEntityNameList's own click handler below), cleared by
@@ -5041,6 +5070,7 @@ function applyRibbonView() {
                 const dtV4MatchPopCloseBtnEl = document.getElementById("dtV4MatchPopCloseBtn");
                 const dtV4GridInsertBtnEl = document.getElementById("dtV4GridInsertBtn");
                 const dtV4GridClearBtnEl = document.getElementById("dtV4GridClearBtn");
+                const dtV4GridIncompleteHintEl = document.getElementById("dtV4GridIncompleteHint");
 
                 // FAIL LOUDLY, not silently. The wiring below dereferences these elements
                 // directly; a single missing one throws on first use and abandons EVERY
@@ -5059,6 +5089,7 @@ function applyRibbonView() {
                     dtV4GridModeBodyEl, dtV4GridStartCellInputEl, dtV4GridEndCellDisplayEl,
                     dtV4GridFixedPillEl, dtV4GridFixedPillTextEl, dtV4GridFixedPopEl, dtV4GridFixLockHintEl,
                     dtV4GridWrapEl, dtV4SimTableEl, dtV4GridAcPopEl, dtV4GridStatusEl, dtV4GridInsertBtnEl, dtV4GridClearBtnEl,
+                    dtV4GridIncompleteHintEl,
                 };
                 const dtV4MissingEls = Object.keys(dtV4RequiredEls).filter((k) => !dtV4RequiredEls[k]);
                 if (dtV4MissingEls.length) {
@@ -5130,8 +5161,69 @@ function applyRibbonView() {
                 // dtFnMetricGroups like every other entity's.
                 let dtFnV4DynamicMetricItems = [];
                 let dtFnV4DynamicMetricItemsFor = null; // which entity+company those items are for
+                // F&O (json_shape.fields entities): the entity itself IS a specific contract
+                // (instrument_name) — a small, fixed field catalog (dtFnV4GetAxisCandidates's own
+                // "metrics" branch reads json_shape.fields directly, no fetch), but PERIODS still
+                // have to come from that one contract's own JSON blob. These two maps are filled
+                // in as a live effect of normal picker use, never pre-loaded:
+                //   - dtFnV4ContractExpiryByInstrument: instrument_name -> expiry_date, filled by
+                //     dtFnV4RunGridEntitySearch's own search_entities results — lets the entity's
+                //     display label ("<expiry_date> · <instrument_name>") be built with no extra
+                //     query.
+                //   - dtFnV4ContractPeriodsResolved: instrument_name -> Set(periods), filled in
+                //     (synchronously readable, unlike the promise cache below) once
+                //     dtFnV4LoadContractPeriods actually settles — read directly by
+                //     dtFnV4PeriodsAvailableForRow's F&O-shaped callback, so the grid's blank-cell
+                //     safety net and the period dropdown always agree on one contract's own
+                //     coverage.
+                const dtFnV4ContractExpiryByInstrument = new Map();
+                const dtFnV4ContractPeriodsResolved = new Map(); // instrument_name -> Set<string>
+                const dtFnV4ContractPeriodsCache = new Map(); // instrument_name -> Promise<Set<string>> (in-flight dedup only)
+                // Resolves ONE contract's own expiry-blob URL (ui_queries.get_json_url_for_entity)
+                // and fetches just that blob's periods — NOT list_json_urls_for_entity's whole-
+                // ticker list of every expiry, which is unnecessary now that the entity picked is
+                // already one specific contract. A rejected promise is evicted, same reasoning as
+                // dtFnDynamicMetricItemsCache: a transient failure shouldn't permanently block
+                // retrying this one contract.
+                const dtFnV4LoadContractPeriods = (entry, instrumentName) => {
+                    if (!dtFnV4ContractPeriodsCache.has(instrumentName)) {
+                        const p = (async () => {
+                            const query = entry.ui_queries && entry.ui_queries.get_json_url_for_entity;
+                            if (!query || !query.sql) return new Set();
+                            const sql = query.sql.replace(/\{\{entityId\}\}/g, `'${escapeSqlLiteral(instrumentName)}'`);
+                            const data = await runGeneratedSql(sql, null, `v4 formula picker: ${entry.entity} contract json url`);
+                            const url = data.rows && data.rows[0] && data.rows[0][0];
+                            if (!url) return new Set();
+                            const resp = await dtFnCallEntityJsonMetrics({
+                                mode: "flat_fields", urls: [String(url)], url_prefix: entry.metrics_json_url_prefix || null, shape: entry.json_shape,
+                            });
+                            const periods = new Set();
+                            (resp.items || []).forEach((it) => {
+                                const [itInstrumentName] = String(it.label).split("|");
+                                if (itInstrumentName === instrumentName) (it.periods || []).forEach((p) => periods.add(p));
+                            });
+                            return periods;
+                        })();
+                        dtFnV4ContractPeriodsCache.set(instrumentName, p);
+                        p.then(
+                            (periods) => dtFnV4ContractPeriodsResolved.set(instrumentName, periods),
+                            () => dtFnV4ContractPeriodsCache.delete(instrumentName),
+                        );
+                    }
+                    return dtFnV4ContractPeriodsCache.get(instrumentName);
+                };
                 const dtFnV4CurrentMetricItems = () => {
                     const entry = dtFnEntityDefsByName.get(dtFnActiveEntityType);
+                    // F&O (json_shape.fields): synthesized straight from the registry's own static
+                    // field list — staticField marks these for dtFnV4MetricRawValue below, since
+                    // metricLabel (the field key, e.g. "open_price") is already unique on its own
+                    // within this entity type, unlike "row"/"dynamic"'s fullLabel-keyed items.
+                    if (entry && entry.json_shape && Array.isArray(entry.json_shape.fields)) {
+                        return entry.json_shape.fields.map((f) => ({
+                            display: f.label, fullLabel: `${entry.entity}: ${f.label}`,
+                            kind: "static-field", entityType: entry.entity, metricLabel: f.field, staticField: true,
+                        }));
+                    }
                     if (entry && entry.metric_type === "dynamic") return dtFnV4DynamicMetricItems;
                     const group = dtFnMetricGroups.find((g) => g.key === dtFnActiveEntityType);
                     return group ? group.items : [];
@@ -5143,8 +5235,15 @@ function applyRibbonView() {
                 //   "row"/"dynamic"   -> fullLabel, since those items carry no metricColumn and
                 //                        their own metricLabel isn't unique on its own (two
                 //                        sectors can expose the same metric name)
+                //   F&O (staticField) -> metricLabel (the field key, e.g. "open_price") directly —
+                //                        unlike "row"/"dynamic", this IS unique on its own: there
+                //                        are only ever json_shape.fields.length of these, one per
+                //                        real field, shared identically by every contract. Contract
+                //                        identity lives on the entities axis now, not here.
                 const dtFnV4MetricRawValue = (item) => (
-                    dtFnActiveEntityType === "Company" ? item.display : (item.metricColumn || item.fullLabel)
+                    dtFnActiveEntityType === "Company" ? item.display
+                        : item.staticField ? item.metricLabel
+                        : (item.metricColumn || item.fullLabel)
                 );
                 const dtFnV4FindMetricItem = (raw) => dtFnV4CurrentMetricItems().find((i) => dtFnV4MetricRawValue(i) === raw) || null;
                 // What the FORMULA's own metricName argument has to be for a raw value — NOT
@@ -5213,8 +5312,12 @@ function applyRibbonView() {
                 // autocomplete AND in the written sheet's own row labels. Prefixing the section
                 // puts back what the header used to say.
                 //
-                // Gated on coupled so PMS's and Operational's sections, which are presentational
-                // rather than identifying, are left alone. Defined here, above both callers
+                // Gated on dtFnV4GridEntitiesCoupled so PMS's and Operational's sections, which are
+                // presentational rather than identifying, are left alone. F&O used to need this too
+                // (one sectionLabel per real derivative contract) before its own entity axis became
+                // the contract itself (see entity-registry.json's F&O _comment) — a metric item has
+                // no sectionLabel worth prefixing any more there, since the contract is already
+                // named by whichever entity the cell is under. Defined here, above both callers
                 // (dtFnV4ResolveRowMetrics for the written sheet, dtFnV4GridLabelMaps for the
                 // on-screen grid), so the two can't drift into labelling the same row differently.
                 // dtFnV4GridEntitiesCoupled is declared further down but only ever called at
@@ -5233,10 +5336,24 @@ function applyRibbonView() {
                 // own label layer (dtFnV4GridLabelMaps/dtFnV4BuilderMetricLabel, above).
                 // Operational's per-metric period gaps: a (metric, period) cell whose metric has
                 // no data for that period renders blank instead of a formula. Keyed by FORMULA
-                // argument, matching what buildLiveFormulaGrid hands this callback.
+                // argument, matching what buildLiveFormulaGrid hands this callback. F&O (json_shape
+                // .fields) needs the OPPOSITE key: availability now varies per CONTRACT (entity),
+                // not per field, since every field of one contract shares the exact same day-keys —
+                // buildLiveFormulaGrid passes the cell's own entity arg as a second parameter for
+                // exactly this case; Operational's own single-arg usage above just ignores it.
                 const dtFnV4PeriodsAvailableForRow = () => {
                     const entry = dtFnEntityDefsByName.get(dtFnActiveEntityType);
                     if (!entry || entry.metric_type !== "dynamic") return null;
+                    if (entry.json_shape && Array.isArray(entry.json_shape.fields)) {
+                        // dtFnV4ContractPeriodsResolved is filled in by dtFnV4GetAxisCandidates's
+                        // own "periods" branch for this same shape — if a contract's periods were
+                        // never actually queried (e.g. only ever picked via the entity box, period
+                        // dropdown never opened), this is a known, honest "unknown" (undefined,
+                        // not an empty Set) rather than a guess — buildLiveFormulaGrid treats a
+                        // null/undefined return as "not blocked", same fallback every other entity
+                        // type already has.
+                        return (metricArg, entityArg) => dtFnV4ContractPeriodsResolved.get(entityArg) || null;
+                    }
                     const byArg = new Map();
                     dtFnV4CurrentMetricItems().forEach((item) => {
                         const arg = item.metricColumn || item.metricLabel || item.display;
@@ -5271,13 +5388,32 @@ function applyRibbonView() {
                     Object.keys(spec.metricPeriods || {}).forEach((m) => {
                         metricPeriods[dtFnV4MetricFormulaArg(m)] = spec.metricPeriods[m];
                     });
+                    const entry = dtFnEntityDefsByName.get(dtFnActiveEntityType);
+                    const contractFieldEntityNow = !!(entry && entry.json_shape && Array.isArray(entry.json_shape.fields));
+                    // F&O only (every other entity type's raw entity value already IS its own
+                    // display text, same as dtFnV4GridCellDisplay's own entities branch) — the
+                    // written sheet's row/column headers and collapsed meta-row text should read
+                    // the same expiry-prefixed label the on-screen grid and the picker already show.
+                    const entityLabels = new Map();
+                    if (contractFieldEntityNow) {
+                        (axisValues.entities || []).forEach((raw) => { if (raw != null) entityLabels.set(raw, dtFnV4GridEntityDisplay(raw)); });
+                        if (fixedVals.entities != null) entityLabels.set(fixedVals.entities, dtFnV4GridEntityDisplay(fixedVals.entities));
+                    }
                     return {
                         formulaKind: dtFnActiveEntityType === "Company" ? "GET" : "ENTITY",
                         entityType: dtFnActiveEntityType,
                         rowsAxis: spec.rowsAxis, colsAxis: spec.colsAxis,
                         axisValues, fixedVals, metricPeriods,
                         metricLabels: dtFnV4GridMetricLabels(),
+                        entityLabels,
                         periodsAvailableForRow: dtFnV4PeriodsAvailableForRow(),
+                        // F&O (json_shape.fields): tells buildLiveFormulaGrid the metric axis is
+                        // just a plain field key now and has to be composed with the cell's own
+                        // entity (the contract) to get the real metricName — see its own comment
+                        // at the call site. Also tells dtFnV4SerializeGridOpts/
+                        // dtFnV4RehydrateGridOpts below to sample periodsAvailableForRow by ENTITY
+                        // arg rather than metric arg across the dialog round trip.
+                        contractFieldEntity: contractFieldEntityNow,
                     };
                 };
 
@@ -5306,6 +5442,17 @@ function applyRibbonView() {
                     if (fv.metrics != null) args.add(fv.metrics);
                     return args;
                 };
+                // Same collection, but for the ENTITIES axis — only needed for a
+                // contractFieldEntity (F&O), whose periodsAvailableForRow is keyed by entity
+                // (the contract), not by metric (see dtFnV4PeriodsAvailableForRow's own comment).
+                const dtFnV4GridOptsEntityArgs = (opts) => {
+                    const args = new Set();
+                    const av = (opts && opts.axisValues) || {};
+                    (av.entities || []).forEach((e) => { if (e != null) args.add(e); });
+                    const fv = (opts && opts.fixedVals) || {};
+                    if (fv.entities != null) args.add(fv.entities);
+                    return args;
+                };
 
                 const dtFnV4SerializeGridOpts = (opts) => {
                     const args = dtFnV4GridOptsMetricArgs(opts);
@@ -5315,11 +5462,29 @@ function applyRibbonView() {
                             if (opts.metricLabels.has(a)) metricLabels[a] = opts.metricLabels.get(a);
                         });
                     }
+                    // F&O only — opts.entityLabels is already built pre-subsetted (see
+                    // dtFnV4GridOptsFor), so this is a plain Map->object conversion, same reasoning
+                    // as metricLabels just above.
+                    const entityLabels = {};
+                    if (opts.entityLabels) {
+                        opts.entityLabels.forEach((label, raw) => { entityLabels[raw] = label; });
+                    }
                     // null (not {}) when there is no closure at all, so the far side can tell
                     // "this entity has no per-metric period restriction" apart from "it has one
                     // and it restricts nothing" — buildLiveFormulaGrid branches on exactly that.
+                    // contractFieldEntity (F&O) samples by ENTITY arg instead (periodsAvailableByEntity)
+                    // — its periodsAvailableForRow ignores the metric arg entirely (see
+                    // dtFnV4PeriodsAvailableForRow's own F&O-shaped branch), so sampling it by
+                    // metric arg here would just record the same Set under every field's key.
                     let periodsAvailable = null;
-                    if (typeof opts.periodsAvailableForRow === "function") {
+                    let periodsAvailableByEntity = null;
+                    if (typeof opts.periodsAvailableForRow === "function" && opts.contractFieldEntity) {
+                        periodsAvailableByEntity = {};
+                        dtFnV4GridOptsEntityArgs(opts).forEach((e) => {
+                            const set = opts.periodsAvailableForRow(null, e);
+                            if (set) periodsAvailableByEntity[e] = [...set];
+                        });
+                    } else if (typeof opts.periodsAvailableForRow === "function") {
                         periodsAvailable = {};
                         args.forEach((a) => {
                             const set = opts.periodsAvailableForRow(a);
@@ -5340,7 +5505,10 @@ function applyRibbonView() {
                         // be named here, since this builds an explicit shape rather than spreading.
                         metricPeriods: opts.metricPeriods || {},
                         metricLabels,
+                        entityLabels,
                         periodsAvailable,
+                        periodsAvailableByEntity,
+                        contractFieldEntity: !!opts.contractFieldEntity,
                     };
                 };
 
@@ -5349,6 +5517,12 @@ function applyRibbonView() {
                     if (flat.periodsAvailable) {
                         Object.keys(flat.periodsAvailable).forEach((a) => {
                             sets.set(a, new Set(flat.periodsAvailable[a]));
+                        });
+                    }
+                    const entitySets = new Map();
+                    if (flat.periodsAvailableByEntity) {
+                        Object.keys(flat.periodsAvailableByEntity).forEach((e) => {
+                            entitySets.set(e, new Set(flat.periodsAvailableByEntity[e]));
                         });
                     }
                     return {
@@ -5360,9 +5534,11 @@ function applyRibbonView() {
                         fixedVals: flat.fixedVals || {},
                         metricPeriods: flat.metricPeriods || {},
                         metricLabels: new Map(Object.entries(flat.metricLabels || {})),
-                        periodsAvailableForRow: flat.periodsAvailable
-                            ? ((metricArg) => sets.get(metricArg) || null)
-                            : null,
+                        entityLabels: new Map(Object.entries(flat.entityLabels || {})),
+                        contractFieldEntity: !!flat.contractFieldEntity,
+                        periodsAvailableForRow: flat.contractFieldEntity
+                            ? (flat.periodsAvailableByEntity ? ((metricArg, entityArg) => entitySets.get(entityArg) || null) : null)
+                            : (flat.periodsAvailable ? ((metricArg) => sets.get(metricArg) || null) : null),
                     };
                 };
 
@@ -6058,6 +6234,15 @@ function applyRibbonView() {
                     const entityDefNow = dtFnEntityDefsByName.get(dtFnActiveEntityType);
                     const metricTypeNow = entityDefNow ? entityDefNow.metric_type : null;
                     if (axis === "metrics") {
+                        // F&O (or any future contract-per-entity shape, json_shape.fields): every
+                        // contract shares the exact same small, fixed field set — declared once in
+                        // the registry rather than discovered by fetching any one entity's own
+                        // JSON. Contract identity now lives entirely on the entities axis (see
+                        // entity-registry.json's F&O _comment), so this list never depends on
+                        // which entity/entities are currently picked, and needs no fetch at all.
+                        if (metricTypeNow === "dynamic" && entityDefNow.json_shape && Array.isArray(entityDefNow.json_shape.fields)) {
+                            return entityDefNow.json_shape.fields.map((f) => f.field).filter(Boolean);
+                        }
                         // "dynamic" (Operational): there IS no cross-company metric catalog —
                         // this one company's own JSON has to be fetched and parsed first, which
                         // is why its entities axis is capped at 1 in the registry. Re-scoped
@@ -6099,6 +6284,13 @@ function applyRibbonView() {
                         if (dtFnActiveEntityType === "Company") {
                             return dtFnV4CompanyIndexFilter ? dtFnV4LoadIndexCompanyNames(dtFnV4CompanyIndexFilter.val) : [];
                         }
+                        // F&O (axes.entities.live_search): same reasoning as Company just above —
+                        // the real universe (~208,885 distinct contracts) is far too large to
+                        // preload and filter client-side the way a plain list_entities axis can.
+                        // No fixed "candidates" list; dtFnV4RunGridEntitySearch queries
+                        // search_entities live instead, as the user types.
+                        const axesNow = dtFnV4AxesFor(dtFnActiveEntityType);
+                        if (axesNow && axesNow.entities && axesNow.entities.live_search) return [];
                         const list = await dtFnLoadEntityList(dtFnActiveEntityType);
                         return list.map((e) => e.name);
                     }
@@ -6150,6 +6342,27 @@ function applyRibbonView() {
                                 if (includeQuarterly) for (let q = 4; q >= 1; q--) out.push(`Q${q} FY${y}`);
                             }
                             return out;
+                        }
+                        // F&O (json_shape.fields): periods belong to the ENTITY (the specific
+                        // contract's own JSON blob) now, not the metric — every field of one
+                        // contract shares the exact same day-keys. Resolves+fetches each selected
+                        // contract's own blob (dtFnV4LoadContractPeriods, cached) and unions across
+                        // every one picked — a contract that fails to resolve is just skipped, same
+                        // "coverage gap" convention as everything else here; it also populates
+                        // dtFnV4ContractPeriodsResolved, which dtFnV4PeriodsAvailableForRow reads
+                        // straight back out of at grid-build time.
+                        if (metricTypeNow === "dynamic" && entityDefNow.json_shape && Array.isArray(entityDefNow.json_shape.fields)) {
+                            const entities = [...stateRef.entities].filter(Boolean);
+                            if (!entities.length) return [];
+                            const seen = new Set();
+                            const union = [];
+                            await Promise.all(entities.map(async (instrumentName) => {
+                                try {
+                                    const periods = await dtFnV4LoadContractPeriods(entityDefNow, instrumentName);
+                                    periods.forEach((p) => { if (!seen.has(p)) { seen.add(p); union.push(p); } });
+                                } catch (e) { /* one bad contract shouldn't block the others */ }
+                            }));
+                            return union;
                         }
                         // "dynamic" (Operational): periods ride along inside each metric item
                         // already (periodsFromJson) — no query at all. The union across every
@@ -6758,9 +6971,22 @@ function applyRibbonView() {
                     // formula, which is how a metric the catalog hasn't loaded yet still works.
                     return dtFnV4GridLabelMaps().byLower.get(t.toLowerCase()) || t;
                 };
-                // Axis-aware, so callers don't have to branch: entities and periods are already
-                // plain text the user picked themselves and are returned untouched.
-                const dtFnV4GridCellDisplay = (axis, raw) => (axis === "metrics" ? dtFnV4GridMetricDisplay(raw) : (raw == null ? "" : raw));
+                // F&O (axes.entities.live_search): the raw entity value is the bare instrument_name
+                // (needed as-is for metricName composition — see buildLiveFormulaGrid) but the
+                // user-chosen display format is expiry-first ("<expiry_date> · <instrument_name>",
+                // dtFnV4ContractExpiryByInstrument — filled in by dtFnV4RunGridEntityRegistrySearch
+                // as results arrive). Every other entity type's raw value already IS its own
+                // display text, same as before.
+                const dtFnV4GridEntityDisplay = (raw) => {
+                    if (raw == null || raw === "") return "";
+                    const expiry = dtFnV4ContractExpiryByInstrument.get(raw);
+                    return expiry ? `${expiry} · ${raw}` : raw;
+                };
+                // Axis-aware, so callers don't have to branch: periods are already plain text the
+                // user picked themselves and are returned untouched.
+                const dtFnV4GridCellDisplay = (axis, raw) => (axis === "metrics" ? dtFnV4GridMetricDisplay(raw)
+                    : axis === "entities" ? dtFnV4GridEntityDisplay(raw)
+                    : (raw == null ? "" : raw));
 
                 // ── Period cells: expansion and normalisation at the input boundary ──────
                 // Two live bugs, both Company-only. Every registry entity has its own period
@@ -6814,7 +7040,23 @@ function applyRibbonView() {
                 const dtFnV4GridArrayFor = (axis) => (axis === "entities" ? dtFnV4State.gridEntities : axis === "metrics" ? dtFnV4State.gridMetrics : dtFnV4State.gridPeriods);
                 const dtFnV4GridFilledFor = (axis) => dtFnV4GridArrayFor(axis).filter(Boolean);
                 const dtFnV4GridAxisNoun = (axis) => (axis === "entities" ? (dtFnActiveEntityType === "Company" ? "company" : dtFnActiveEntityType.toLowerCase()) : axis === "metrics" ? "metric" : "period");
-                const dtFnV4GridAxisLabel = (axis) => (axis === "entities" ? (dtFnActiveEntityType === "Company" ? "Companies" : dtFnActiveEntityType) : axis === "metrics" ? "Metrics" : "Period");
+                // What the entities axis is actually CALLED in the UI (the fixed-axis pill's
+                // placeholder text, the grid's own "+ add" slot, the matching-popup title, the
+                // axis-tab preview) — entity-registry.json's own formula_picker_v4.entities_label,
+                // not the entity TYPE name. The two often differ: "Bulk/Block Deals" names the
+                // DATA SOURCE, but its own entities axis lists company names, so a dropdown
+                // labelled "Bulk/Block Deals" read as if IT were a pickable thing rather than
+                // companies — reported live, confirmed the same mismatch exists for most other
+                // "column"/"dynamic" entities too (MTF, Mutual Fund Scheme, F&O's own contracts,
+                // …). Falls back to the entity type name when the registry leaves it unset
+                // (Sector, whose entities axis is coupled and never shown on its own anyway).
+                const dtFnV4GridAxisLabel = (axis) => {
+                    if (axis === "metrics") return "Metrics";
+                    if (axis === "periods") return "Period";
+                    if (dtFnActiveEntityType === "Company") return "Companies";
+                    const entry = dtFnEntityDefsByName.get(dtFnActiveEntityType);
+                    return (entry && entry.formula_picker_v4 && entry.formula_picker_v4.entities_label) || dtFnActiveEntityType;
+                };
 
                 // Why dtFnV4GetAxisCandidates("periods", …) would come back empty right now, in
                 // plain language — shown instead of a bare "No match"/"Loading…" so an empty
@@ -6865,7 +7107,6 @@ function applyRibbonView() {
                     const axes = dtFnV4AxesFor(dtFnActiveEntityType);
                     return !!(axes && axes.entities && axes.entities.mode === "coupled");
                 };
-
                 // Which two axes are currently typed into the grid (rows/cols) — whatever's left
                 // after dtFnV4State.gridFixedAxis — and in which order (gridAxesSwapped flips it).
                 const dtFnV4GridNonFixedAxes = () => DT_V4_GRID_AXIS_KEYS.filter((a) => a !== dtFnV4State.gridFixedAxis);
@@ -6914,6 +7155,12 @@ function applyRibbonView() {
                 // year the user actually chose — not an arbitrary quarter/year.
                 const dtFnV4GridAutoPeriodForMetric = (metric, shared) => {
                     if (!shared) return "";
+                    // Same reasoning as the quarterly/annual cases below, for a metric whose own
+                    // ONLY real reading is "Latest" (dtFnV4IsSnapshotMetric — e.g. "52 Week High",
+                    // "Market Cap"): the shared period would otherwise show as a real year/quarter
+                    // against a column that actually ignores period entirely, which reads as "this
+                    // varies by year" when it never does.
+                    if (dtFnV4IsSnapshotMetric(metric) && shared !== "Latest") return "Latest";
                     const sharedIsQuarterly = dtFnV4PeriodIsQuarterly(shared);
                     if (dtFnV4IsQuarterlyOnlyMetric(metric) && !sharedIsQuarterly) {
                         const y = parseInt(String(shared).replace(/^fy/i, ""), 10);
@@ -7003,6 +7250,22 @@ function applyRibbonView() {
                         });
                     }
                     return { mode: "grid", rowsAxis, colsAxis, axisValues, fixedVals, metricPeriods, coupledEntities: false };
+                };
+                // Names exactly which axis/axes dtFnV4GridSpec is still missing a value for — null
+                // once the table is actually buildable (mirrors dtFnV4GridSpec's own null/non-null
+                // split exactly, so the two can never disagree about whether the table is ready).
+                // A coupled entity (Sector) has no independent entities axis at all — only metrics
+                // and periods can ever be "missing" for it.
+                //
+                // Also null on a completely BLANK table (nothing picked for any axis yet) — a
+                // brand-new builder reading "Please select Companies and Metrics and Period." the
+                // instant it opens is just noise; the hint only earns its place once the user has
+                // actually started (picked at least one axis) but hasn't finished the rest.
+                const dtFnV4GridMissingAxesMessage = () => {
+                    const axesToCheck = dtFnV4GridEntitiesCoupled() ? ["metrics", "periods"] : ["entities", "metrics", "periods"];
+                    const missing = axesToCheck.filter((a) => !dtFnV4GridFilledFor(a).length);
+                    if (!missing.length || missing.length === axesToCheck.length) return null;
+                    return `Please select ${missing.map((a) => dtFnV4GridAxisLabel(a)).join(" and ")}.`;
                 };
 
                 // ── Inline cell editing — the grid's own rows/cols axes ONLY; the fixed axis
@@ -7239,13 +7502,69 @@ function applyRibbonView() {
 
                 let dtFnV4GridEntitySearchTimer = null;
                 let dtFnV4GridEntitySearchSeq = 0;
+                // F&O (axes.entities.live_search) and any future same-shaped entity: no finite
+                // client-side list exists at all (see dtFnV4GetAxisCandidates's own "entities"
+                // branch, which returns [] for these) — the real universe is too large to preload.
+                // Searches live via the registry's own search_entities query instead, sharing the
+                // SAME debounce timer/sequence guard as Company's own live fallback further below
+                // (only one entity type's search is ever in flight for a given cell at a time).
+                // Populates dtFnV4ContractExpiryByInstrument as rows arrive so the entity's own
+                // display label ("<expiry_date> · <instrument_name>") needs no extra query.
+                const dtFnV4RunGridEntityRegistrySearch = (q, existing) => {
+                    if (dtFnV4GridEntitySearchTimer) clearTimeout(dtFnV4GridEntitySearchTimer);
+                    const query = q.trim();
+                    // Company's OWN live-search fallback (dtFnV4RunGridEntityLiveSearch, just below)
+                    // gets away with rendering an empty match list here because it still has the
+                    // index-filter row to show (dtFnV4GridFilterRowHtml, Company-only) — that row is
+                    // what keeps dtFnV4RenderGridAcPop from hiding the popover outright. F&O (and any
+                    // future live_search entity) has NO such row, so the exact same call left the
+                    // popover with nothing at all to show and hid it completely — confirmed live:
+                    // clicking the cell opened nothing, reading as "the dropdown doesn't work" even
+                    // though typing would have worked once it got there. An explicit emptyHint gives
+                    // this axis the same "something is here, type to continue" entry point Company's
+                    // own filter row already provides it for free.
+                    if (!query) { dtFnV4RenderGridAcPop([], "", false, `Type to search for a ${dtFnV4GridAxisNoun("entities")}…`); return; }
+                    const editingAtCall = dtFnV4State.gridEditing;
+                    const seq = ++dtFnV4GridEntitySearchSeq;
+                    dtFnV4GridEntitySearchTimer = setTimeout(async () => {
+                        try {
+                            const entry = dtFnEntityDefsByName.get(dtFnActiveEntityType);
+                            const uiQuery = entry && entry.ui_queries && entry.ui_queries.search_entities;
+                            if (!uiQuery || !uiQuery.sql) { dtFnV4RenderGridAcPop([], query); return; }
+                            const sql = uiQuery.sql.replace(/\{\{query\}\}/g, `'${escapeSqlLiteral(query)}'`);
+                            const data = await runGeneratedSql(sql, null, `v4 formula picker: ${dtFnActiveEntityType} entity search`);
+                            if (dtFnV4State.gridEditing !== editingAtCall || seq !== dtFnV4GridEntitySearchSeq) return;
+                            const matches = [];
+                            (data.rows || []).forEach((row) => {
+                                const [id, name, expiryDate] = row;
+                                const instrumentName = String(name == null ? id : name);
+                                if (!instrumentName || existing.has(instrumentName)) return;
+                                if (expiryDate != null) dtFnV4ContractExpiryByInstrument.set(instrumentName, String(expiryDate));
+                                const label = dtFnV4ContractExpiryByInstrument.has(instrumentName)
+                                    ? `${dtFnV4ContractExpiryByInstrument.get(instrumentName)} · ${instrumentName}`
+                                    : instrumentName;
+                                matches.push({ value: instrumentName, label });
+                            });
+                            dtFnV4RenderGridAcPop(matches.slice(0, DT_V4_AC_MAX_ROWS), query);
+                        } catch (e) {
+                            console.warn(`[Formula v4 grid] ${dtFnActiveEntityType} entity search failed:`, e.message);
+                        }
+                    }, 220);
+                };
                 // Company: the same live, debounced /goindiastock/company_search fetch
                 // dtFnV4RunCompanySearch already does, just rendered into this sandbox's own
-                // popover instead of the checklist. Every other entity type: dtFnLoadEntityList's
-                // full, finite, client-side-cached list, filtered locally — no fetch at all.
+                // popover instead of the checklist. live_search-flagged entity types (F&O):
+                // dtFnV4RunGridEntityRegistrySearch above. Every other entity type:
+                // dtFnLoadEntityList's full, finite, client-side-cached list, filtered locally —
+                // no fetch at all.
                 const dtFnV4RunGridEntitySearch = (q) => {
                     const existing = new Set(dtFnV4GridFilledFor("entities"));
                     if (dtFnActiveEntityType !== "Company") {
+                        const axesNow = dtFnV4AxesFor(dtFnActiveEntityType);
+                        if (axesNow && axesNow.entities && axesNow.entities.live_search) {
+                            dtFnV4RunGridEntityRegistrySearch(q, existing);
+                            return;
+                        }
                         const editingAtCall = dtFnV4State.gridEditing;
                         dtFnLoadEntityList(dtFnActiveEntityType).then((list) => {
                             if (dtFnV4State.gridEditing !== editingAtCall) return;
@@ -7345,6 +7664,12 @@ function applyRibbonView() {
                     const existing = new Set(dtFnV4GridFilledFor("periods"));
                     const query = q.trim().toLowerCase();
                     const matches = all.filter((raw) => !existing.has(raw) && (!query || raw.toLowerCase().includes(query))).slice(0, DT_V4_AC_MAX_ROWS);
+                    // Nothing typed yet and there is only ONE real choice (e.g. a snapshot-only
+                    // metric offering just "Latest", or a thin dataset with one real date) — picking
+                    // it for the user saves a click that was never really a decision. Only while the
+                    // cell is still genuinely empty/untyped (query === ""), so this can never
+                    // override something the user is actively narrowing down by typing.
+                    if (!query && matches.length === 1) { dtFnV4CommitGridEdit(matches[0], true); return; }
                     dtFnV4RenderGridAcPop(matches, q.trim());
                 };
                 const dtFnV4RunGridCellSearch = (axis, q) => {
@@ -7362,7 +7687,15 @@ function applyRibbonView() {
                 // SAME per-metric_type logic the checklist's own axes already use
                 // (dtFnV4GetAxisCandidates), scoped to the sandbox's own current
                 // gridEntities/gridMetrics. ──
-                let dtFnV4GridFixedAllCandidates = null; // null | string[] — cached per-open, filtered locally as the user types
+                // F&O (axes.entities.live_search): true when the fixed-axis popover's entities
+                // list has no finite "give me all" candidate list at all — same reasoning as
+                // dtFnV4GetAxisCandidates's own "entities" branch.
+                const dtFnV4GridFixedEntitiesLiveSearchOnly = () => {
+                    if (dtFnActiveEntityType === "Company") return false;
+                    const axesNow = dtFnV4AxesFor(dtFnActiveEntityType);
+                    return !!(axesNow && axesNow.entities && axesNow.entities.live_search);
+                };
+                let dtFnV4GridFixedAllCandidates = null; // null | string[] — cached per-open, filtered locally as the user types; stays null for a live-search-only entities axis (see above)
                 const dtFnV4RenderGridFixedList = (matches, query) => {
                     const listEl = document.getElementById("dtV4GridFixedList");
                     if (!listEl) return;
@@ -7374,8 +7707,12 @@ function applyRibbonView() {
                     // periods gets the same real explanation the grid-axis cell popover shows
                     // (dtFnV4PeriodsEmptyHint) instead of a bare "No period found yet." when the
                     // real reason is just "no company/metric picked yet" — see that helper's own
-                    // comment.
-                    const emptyHint = !query && fixedAxis === "periods" ? dtFnV4PeriodsEmptyHint() : null;
+                    // comment. entities gets the equivalent for a live-search-only axis (F&O) —
+                    // "no match" would be wrong when nothing has been typed yet at all.
+                    const emptyHint = query ? null
+                        : fixedAxis === "periods" ? dtFnV4PeriodsEmptyHint()
+                        : (fixedAxis === "entities" && dtFnV4GridFixedEntitiesLiveSearchOnly()) ? `Type to search for a ${dtFnV4GridAxisNoun(fixedAxis)}…`
+                        : null;
                     listEl.innerHTML = matches.length
                         ? matches.slice(0, 60).map((c) => `<div class="prow ${c === fixedVal ? "sel" : ""}" data-grid-pick-fixed="${dtFnEscapeHtml(c)}">${dtFnEscapeHtml(dtFnV4GridCellDisplay(fixedAxis, c))}</div>`).join("")
                         : `<div class="prow">${query ? `No match for "${dtFnEscapeHtml(query)}".` : emptyHint ? dtFnEscapeHtml(emptyHint) : `No ${dtFnEscapeHtml(dtFnV4GridAxisNoun(dtFnV4State.gridFixedAxis))} found yet.`}</div>`;
@@ -7389,10 +7726,56 @@ function applyRibbonView() {
                 // fetched when the popover opened. The debounced per-keystroke company_search this
                 // used to run is gone — it was the reason the list sat empty reading "Type to
                 // search…" until you typed.
+                // F&O (axes.entities.live_search): no finite candidate list was ever fetched
+                // (dtFnV4GridFixedAllCandidates stays null — see dtFnV4LoadGridFixedCandidates
+                // below), so filtering means a fresh live search instead, same query
+                // dtFnV4RunGridEntityRegistrySearch's own cell popover already uses.
+                let dtFnV4GridFixedEntitySearchTimer = null;
+                let dtFnV4GridFixedEntitySearchSeq = 0;
+                const dtFnV4SearchGridFixedEntitiesLive = (query) => {
+                    if (dtFnV4GridFixedEntitySearchTimer) clearTimeout(dtFnV4GridFixedEntitySearchTimer);
+                    if (!query) { dtFnV4RenderGridFixedList([], ""); return; }
+                    const openedState = dtFnV4State;
+                    const axis = dtFnV4State.gridFixedAxis;
+                    const seq = ++dtFnV4GridFixedEntitySearchSeq;
+                    dtFnV4GridFixedEntitySearchTimer = setTimeout(async () => {
+                        try {
+                            const entry = dtFnEntityDefsByName.get(dtFnActiveEntityType);
+                            const uiQuery = entry && entry.ui_queries && entry.ui_queries.search_entities;
+                            if (!uiQuery || !uiQuery.sql) { dtFnV4RenderGridFixedList([], query); return; }
+                            const sql = uiQuery.sql.replace(/\{\{query\}\}/g, `'${escapeSqlLiteral(query)}'`);
+                            const data = await runGeneratedSql(sql, null, `v4 formula picker: ${dtFnActiveEntityType} entity search (fixed axis)`);
+                            if (dtFnV4State !== openedState || dtFnV4State.gridFixedAxis !== axis || seq !== dtFnV4GridFixedEntitySearchSeq) return;
+                            const existing = new Set(dtFnV4GridFilledFor("entities"));
+                            const matches = [];
+                            (data.rows || []).forEach((row) => {
+                                const [id, name, expiryDate] = row;
+                                const instrumentName = String(name == null ? id : name);
+                                if (!instrumentName || existing.has(instrumentName)) return;
+                                if (expiryDate != null) dtFnV4ContractExpiryByInstrument.set(instrumentName, String(expiryDate));
+                                matches.push(instrumentName);
+                            });
+                            dtFnV4RenderGridFixedList(matches.slice(0, 60), query);
+                        } catch (e) {
+                            console.warn(`[Formula v4 grid] ${dtFnActiveEntityType} entity search (fixed axis) failed:`, e.message);
+                        }
+                    }, 220);
+                };
+                // Company no longer has a live-search-only carve-out here: dtFnV4LoadGridFixedCandidates
+                // now returns a real list for it too, so every axis filters the one list that was
+                // fetched when the popover opened. The debounced per-keystroke company_search this
+                // used to run is gone — it was the reason the list sat empty reading "Type to
+                // search…" until you typed. F&O (axes.entities.live_search) is the one remaining
+                // case with no such list at all — dtFnV4GridFixedAllCandidates stays null for it,
+                // which is what routes here into a live search instead of a local filter.
                 const dtFnV4FilterGridFixedList = (query) => {
+                    const axis = dtFnV4State.gridFixedAxis;
+                    if (axis === "entities" && dtFnV4GridFixedAllCandidates === null && dtFnV4GridFixedEntitiesLiveSearchOnly()) {
+                        dtFnV4SearchGridFixedEntitiesLive(query.trim());
+                        return;
+                    }
                     const all = dtFnV4GridFixedAllCandidates || [];
                     const q = query.trim().toLowerCase();
-                    const axis = dtFnV4State.gridFixedAxis;
                     // Matches the label the user can actually see, and still the raw value, for
                     // the same reason dtFnV4RunGridMetricSearch does.
                     const hit = (c) => String(c).toLowerCase().includes(q)
@@ -7406,6 +7789,10 @@ function applyRibbonView() {
                         // — see dtFnV4CompanyDefaultNames, which also narrows to the picked index
                         // when one is set.
                         if (dtFnActiveEntityType === "Company") return dtFnV4CompanyDefaultNames();
+                        // F&O: same "no finite list at all" reasoning as dtFnV4GetAxisCandidates's
+                        // own "entities" branch — null (not []) so dtFnV4FilterGridFixedList can
+                        // tell "no list was ever fetchable" apart from "fetched, genuinely empty".
+                        if (dtFnV4GridFixedEntitiesLiveSearchOnly()) return null;
                         const list = await dtFnLoadEntityList(dtFnActiveEntityType);
                         return list.map((e) => e.name);
                     }
@@ -7429,8 +7816,21 @@ function applyRibbonView() {
                     const openedState = dtFnV4State;
                     const list = await dtFnV4LoadGridFixedCandidates(axis);
                     if (dtFnV4State !== openedState || dtFnV4State.gridFixedAxis !== axis || !dtFnV4State.gridFixedPopoverOpen) return;
-                    dtFnV4GridFixedAllCandidates = list || [];
-                    dtFnV4RenderGridFixedList(dtFnV4GridFixedAllCandidates, "");
+                    // null (F&O's live-search-only case) is kept as null, not coerced to [] —
+                    // dtFnV4FilterGridFixedList and dtFnV4RenderGridFixedList both need to tell
+                    // "no list was ever fetchable" apart from "fetched, genuinely empty".
+                    dtFnV4GridFixedAllCandidates = list;
+                    // Period only, and only while nothing is picked for it yet — a single real
+                    // choice (e.g. every metric in play being snapshot-only, so "Latest" is the
+                    // whole list) is picked for the user instead of making them click the one row,
+                    // same reasoning as dtFnV4RunGridPeriodSearch's own auto-pick. Never for
+                    // entities/metrics as the fixed axis, and never once a value is already set —
+                    // this must not silently override a real choice the user already made.
+                    if (axis === "periods" && list && list.length === 1 && !dtFnV4GridFilledFor("periods")[0]) {
+                        dtFnV4PickGridFixedValue(list[0]);
+                        return;
+                    }
+                    dtFnV4RenderGridFixedList(list || [], "");
                 };
                 const dtFnV4ToggleGridFixedPopover = () => {
                     dtFnV4State.gridFixedPopoverOpen = !dtFnV4State.gridFixedPopoverOpen;
@@ -8095,6 +8495,14 @@ function applyRibbonView() {
                     dtV4GridFixedPillEl.classList.toggle("placeholder", !fixedVal);
                     dtFnV4RenderGridEndCell();
                     dtV4GridInsertBtnEl.disabled = !spec;
+                    // A disabled button on its own gives no reason — the user has to notice it's
+                    // grey and guess why. Names exactly what's still missing (dtFnV4GridMissingAxesMessage),
+                    // so "Insert table" staying disabled is never a silent dead end.
+                    if (dtV4GridIncompleteHintEl) {
+                        const missingMsg = spec ? null : dtFnV4GridMissingAxesMessage();
+                        dtV4GridIncompleteHintEl.textContent = missingMsg || "";
+                        dtV4GridIncompleteHintEl.style.display = missingMsg ? "block" : "none";
+                    }
                     dtFnV4RenderGridFixedLockHint();
                 };
 
@@ -8230,6 +8638,24 @@ function applyRibbonView() {
                     const fullEntities = dtFnV4GridFullFilteredEntities();
                     const restoreEntities = dtFnV4State.gridEntities;
                     if (fullEntities) dtFnV4State.gridEntities = fullEntities.concat([""]);
+                    // F&O (json_shape.fields): dtFnV4GridOptsFor's own periodsAvailableForRow reads
+                    // dtFnV4ContractPeriodsResolved SYNCHRONOUSLY, which is only ever warmed as a
+                    // side effect of the periods dropdown actually having been opened for a given
+                    // contract (dtFnV4GetAxisCandidates's own "periods" branch). A contract added
+                    // without that dropdown ever being opened for it (e.g. the period was already
+                    // set before this contract was added) left the cache cold — a genuine period
+                    // mismatch then sailed straight through as "unknown, don't block" and wrote a
+                    // formula that failed at Excel-evaluation time instead of blanking the cell.
+                    // Confirmed live: "No match for that metric/period (traversal stopped at a
+                    // 'get' step)." Awaiting every picked contract's own period fetch here — right
+                    // before the spec/opts (and their periodsAvailableForRow closure) get built —
+                    // guarantees the cache is warm for every contract actually in play, so the
+                    // blank-cell safety net can never be silently skipped just because of timing.
+                    const activeEntry = dtFnEntityDefsByName.get(dtFnActiveEntityType);
+                    if (activeEntry && activeEntry.json_shape && Array.isArray(activeEntry.json_shape.fields)) {
+                        await Promise.all(dtFnV4GridFilledFor("entities").map((instrumentName) =>
+                            dtFnV4LoadContractPeriods(activeEntry, instrumentName).catch(() => {})));
+                    }
                     const spec = dtFnV4GridSpec();
                     const opts = spec ? dtFnV4GridOptsFor(spec) : null;
                     if (fullEntities) dtFnV4State.gridEntities = restoreEntities;
@@ -11848,16 +12274,28 @@ function applyRibbonView() {
             //   fixedVals,              // the 1 or 2 axes NOT in {rowsAxis, colsAxis} -> their single value
             //   metricLabels,           // optional Map<rawMetricValue, displayLabel> for header/row-label
             //                           // TEXT only — falls back to the raw value when absent
-            //   periodsAvailableForRow, // optional (metricRawValue) => Set<periodRawValue> | null —
-            //                           // Operational's per-metric period gaps; a cell whose own
-            //                           // (metric, period) pair isn't in that set renders blank
-            //                           // instead of a formula, the same "coverage gap" convention
-            //                           // GIA.GET() already has for Company Financials
+            //   entityLabels,           // optional Map<rawEntityValue, displayLabel>, same idea as
+            //                           // metricLabels but for the entities axis — F&O's own raw
+            //                           // entity value is a bare instrument_name (needed as-is for
+            //                           // metricName composition below), but the header/row-label
+            //                           // TEXT shows the expiry-prefixed display form instead
+            //   periodsAvailableForRow, // optional (metricRawValue, entityRawValue) => Set<periodRawValue>
+            //                           // | null — Operational's per-metric period gaps (keyed by
+            //                           // metric) or F&O's per-contract ones (keyed by entity,
+            //                           // contractFieldEntity below) — a cell whose own pair isn't
+            //                           // in that set renders blank instead of a formula, the same
+            //                           // "coverage gap" convention GIA.GET() already has for
+            //                           // Company Financials
+            //   contractFieldEntity,    // true for F&O (json_shape.fields entities): metricsRaw is
+            //                           // just a plain field key, composed with the cell's own
+            //                           // entitiesRaw into the real metricName argument — see where
+            //                           // metricNameArg is built below. Falsy/absent for every
+            //                           // other entity type, which keeps using metricsRaw as-is
             // }
             // Returns the exact same {title, description, columns, rows, singleCompanyName} shape
             // buildFormulaGrid does, so writeDownloadedTableToSheet serves both unmodified.
             const buildLiveFormulaGrid = (spec, writeTarget) => {
-                const { formulaKind, entityType, rowsAxis, colsAxis, axisValues, fixedVals, metricPeriods, metricLabels, periodsAvailableForRow } = spec;
+                const { formulaKind, entityType, rowsAxis, colsAxis, axisValues, fixedVals, metricPeriods, metricLabels, entityLabels, periodsAvailableForRow, contractFieldEntity } = spec;
                 const rowVals = axisValues && axisValues[rowsAxis];
                 if (!rowVals || !rowVals.length) return null;
                 const colVals = colsAxis ? axisValues[colsAxis] : [null];
@@ -11879,6 +12317,7 @@ function applyRibbonView() {
                 // while returning different years.
                 const labelFor = (axis, val) => {
                     if (axis === "rowMetric") return val.display;
+                    if (axis === "entities") return (entityLabels && entityLabels.get(val)) || val;
                     if (axis !== "metrics") return val;
                     const base = (metricLabels && metricLabels.get(val)) || val;
                     const over = periodOverrideFor(val);
@@ -11923,9 +12362,19 @@ function applyRibbonView() {
                             : (periodOverrideFor(metricsRaw) || (fixedVals || {}).periods);
 
                         if (periodsAvailableForRow) {
-                            const avail = periodsAvailableForRow(metricsRaw);
+                            const avail = periodsAvailableForRow(metricsRaw, entitiesRaw);
                             if (avail && !avail.has(periodsRaw)) { row.push(""); return; }
                         }
+
+                        // F&O (and any future contract-per-entity shape, see entity-registry.json's
+                        // F&O _comment): the picked metric is just a plain field key now (e.g.
+                        // "open_price") — the real GIA.ENTITY() metricName has to be composed with
+                        // WHICH contract this cell's own entity is, same compound
+                        // "<instrument_name>|<field_key>" shape functions.js's split_compound_metric
+                        // has always expected. Every other entity type's metricsRaw already IS the
+                        // full formula argument (dtFnV4MetricFormulaArg resolves that upstream), so
+                        // this is a no-op everywhere else.
+                        const metricNameArg = contractFieldEntity ? `${entitiesRaw}|${metricsRaw}` : metricsRaw;
 
                         const colLetterForThisCol = colLetter(firstDataCol + ci);
                         const entityArg = rowsAxis === "entities" ? `${rowLabelColLetter}${rowNum}`
@@ -11950,7 +12399,7 @@ function applyRibbonView() {
                             // quarter (if any) is carried by that cell's own "Q2 FY2025" label
                             // text, which GIA.GET parses itself — so no quarter argument then.
                             ? buildGetFormula(entityArg, { display: metricsRaw }, periodArg, fixedGet ? fixedGet.quarterArg : null)
-                            : buildEntityFormulaCell(entityType, entityArg, `"${escFormulaText(metricsRaw)}"`, periodArg));
+                            : buildEntityFormulaCell(entityType, entityArg, `"${escFormulaText(metricNameArg)}"`, periodArg));
                     });
                     rows.push(row);
                 });
@@ -11983,7 +12432,7 @@ function applyRibbonView() {
                     // this isn't Company — undefined (not this field at all) when entities isn't
                     // collapsed, same as singleCompanyName itself.
                     singleEntityLabel: collapseEntity && entityType !== "Company" ? entityType : null,
-                    singleCompanyName: collapseEntity ? fixedVals.entities : null,
+                    singleCompanyName: collapseEntity ? labelFor("entities", fixedVals.entities) : null,
                 };
             };
 
@@ -13158,6 +13607,7 @@ function applyRibbonView() {
                 let narratedAnswer = "", narratedRoute = "", narratedWrote = [];
                 const say = (text, route, wrote) => {
                     narratedAnswer = text; narratedRoute = route || ""; narratedWrote = wrote ? [wrote] : [];
+                    bridge.hideThinking(); // clear the pulsing dot — the real answer is about to show
                     bridge.narrate("assistant", text, turn);
                     return text;
                 };
@@ -13189,11 +13639,15 @@ function applyRibbonView() {
                     // compacted notes for anything already past that window — see
                     // bridge.getSessionContext's own comment. Read right after narrating the
                     // user's own message (so it already ends with THIS turn's question) and
-                    // deliberately BEFORE the "Building your table…" placeholder just below — that
-                    // placeholder is never part of the real conversation the agent should see, only
-                    // a transient status line for this composer's own UI.
+                    // deliberately BEFORE showThinking() just below — the orb is never part of the
+                    // real conversation the agent should see, only a transient status indicator for
+                    // this composer's own UI.
                     const ctx = await bridge.getSessionContext();
-                    bridge.narrate("assistant", "Building your table…", turn);
+                    // The same pulsing dot DataGPT's own loop shows while waiting — replaces the old
+                    // static "Building your table…" bubble, which just sat there unchanged for
+                    // however long the build actually took. say() (below) hides it right before the
+                    // real answer appears; the catch block hides it too, for a stopped/errored turn.
+                    bridge.showThinking();
                     const result = await generateSql(userQuery, onTableGptProgress, clickTime, ctx, tgptAbort.signal);
                     // Genuine ambiguity the entity classifier couldn't resolve on its own (see
                     // classifyEntityRequest's own "rare last resort" prompt instructions) — asked
@@ -13332,6 +13786,7 @@ function applyRibbonView() {
                     // lands here the same way. Not an error: no catalog-cache invalidation, no
                     // hadError, and no memory note (see the finally below) — same rule DataGPT's
                     // own loop follows for a stopped turn.
+                    bridge.hideThinking(); // clear the pulsing dot regardless of which of the two messages below is about to show
                     stopped = (tgptAbort && tgptAbort.signal.aborted) || e.name === "AbortError";
                     if (stopped) {
                         outcome = "STOPPED by user.";
@@ -19985,6 +20440,21 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         while (lines.length && lines.join("\n").length > maxChars) lines.shift();
         return lines.join("\n");
     }
+    // Turn notes for the current workbook, for turns OLDER than the raw window: the newest
+    // messages are sent as they are and their notes would only repeat them. Promoted to this outer
+    // scope (not send()'s own, where it originally lived) because the TableGPT bridge's own
+    // getSessionContext (see __goiaChatBridge further down) needs it too, and a nested function's
+    // own locals aren't visible outside it — the exact "ReferenceError: sessionNotes is not
+    // defined" this fixes, reported live from a TableGPT "what operational metrics does X have"
+    // question, the same scope-promotion mistake made twice earlier this session with
+    // dtFnEntityDefsByName/dtFnEnsureEntityGroupsLoaded. Nothing it reads (history,
+    // RAW_WINDOW_MESSAGES, memNotes, memStore, memBookKey, docUrl) was ever send()-specific, so the
+    // move changes no behavior for send()'s own call site, which keeps working unchanged via
+    // closure.
+    const sessionNotes = (wbName, opts) => {
+        const turns = history.slice(-(RAW_WINDOW_MESSAGES + 1), -1).map(m => Number(m.turn)).filter(n => n > 0);
+        return memNotes(memStore, memBookKey(docUrl(), wbName), turns.length ? Math.min(...turns) : Infinity, opts);
+    };
     // What the Excel loop actually did this turn, from its own tool calls — no model involved.
     function memSummarizeActions(actions) {
         const read = [], wrote = [];
@@ -23702,13 +24172,6 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
             }
         };
 
-        // Turn notes for the current workbook, for turns OLDER than the raw window: the newest
-        // messages are sent as they are and their notes would only repeat them.
-        const sessionNotes = (wbName, opts) => {
-            const turns = history.slice(-(RAW_WINDOW_MESSAGES + 1), -1).map(m => Number(m.turn)).filter(n => n > 0);
-            return memNotes(memStore, memBookKey(docUrl(), wbName), turns.length ? Math.min(...turns) : Infinity, opts);
-        };
-
         // The index build starts FIRST (fire-and-forget promise) so the clarifier's own internal
         // await on it costs nothing beyond the build's own time — it doesn't wait for anything else
         // first. If the clarifier ends up asking a question, the build still isn't wasted: should it
@@ -24672,6 +25135,15 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 memSave(memStore);
             } catch (e) { /* note not saved — next turn just has one fewer note to draw on */ }
         },
+        // The same pulsing navy dot DataGPT's own loop shows while waiting (showThinking/
+        // hideThinking, see their own comment above — "deliberately NOT a chat bubble"), exposed so
+        // the Table Builder create-path can show the SAME "something is happening" indicator
+        // instead of a static "Building your table…" bubble that just sits there unexplained for
+        // however long the build actually takes. Both already live at this closure's own outer
+        // scope (well before send()), so — unlike sessionNotes — there's no scope-promotion risk
+        // here; this is a plain passthrough.
+        showThinking: () => showThinking(),
+        hideThinking: () => hideThinking(),
         // A live, greyed-out pulsing status line — the SAME chat-card/"run" mechanism
         // ask_website_datagpt already uses for "Retrieving data… (looking up the company)" — now
         // exposed on the bridge so the deterministic Table Builder create-path (which never goes

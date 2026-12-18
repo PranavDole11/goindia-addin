@@ -1229,6 +1229,10 @@
                                                     </div>
                                                 </div>
                                                 <div class="fb-status" id="dtV4GridStatusEl" style="display:none;"></div>
+                                                <!-- Names exactly what's missing (companies/metrics/period) while
+                                                     "Insert table" stays disabled — a grey button on its own gives
+                                                     no reason. See dtFnV4GridMissingAxesMessage in taskpane.js. -->
+                                                <div class="fb-status err" id="dtV4GridIncompleteHint" style="display:none;"></div>
                                                 <!-- "Copy formula list" moved here from the now-removed checklist
                                                      builder — cheap to keep, since the sandbox already builds the
                                                      same grid Insert writes (see dtV4CopyListBtnEl in taskpane.js).
