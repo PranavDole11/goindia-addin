@@ -1154,6 +1154,24 @@ async function runEntitySteps(entry, seedValues) {
             values[step.produces] = resp.value;
             continue;
         }
+        // Every "kind" handled above either returns or continues, so reaching here is meant to mean
+        // "this is a plain SQL step". It also catches a step whose kind THIS build doesn't
+        // implement — and that is not hypothetical: entity-registry.json is fetched live from S3
+        // (ENTITY_REGISTRY_URL) by EVERY shipped version at once, so a registry that starts using a
+        // step kind added after some older build went out is handed to that older build too. Without
+        // this guard it falls straight into substituteEntityValues(undefined, ...) and throws a bare
+        // "Cannot read properties of undefined (reading 'replace')" TypeError — no step name, no
+        // kind, nothing pointing at the real cause (an out-of-date add-in). Fail readably instead.
+        if (typeof step.sql !== "string" || !step.sql) {
+            if (step.kind) {
+                return {
+                    error:
+                        `step "${step.name}" needs a newer version of this add-in ` +
+                        `(it uses "${step.kind}", which this build doesn't support)`,
+                };
+            }
+            return { error: `step "${step.name}" has no SQL to run` };
+        }
         const sql = substituteEntityValues(step.sql, values);
         const data = await runWalletQuery(sql, `[GIA.ENTITY] ${step.name}`);
         const row = (data.rows || [])[0];
