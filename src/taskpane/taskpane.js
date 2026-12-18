@@ -5197,10 +5197,37 @@ function applyRibbonView() {
                             const resp = await dtFnCallEntityJsonMetrics({
                                 mode: "flat_fields", urls: [String(url)], url_prefix: entry.metrics_json_url_prefix || null, shape: entry.json_shape,
                             });
-                            const periods = new Set();
+                            // ~1% of instrument_names resolve to TWO different fininstrm_id rows
+                            // (entity-registry.json's own resolve_fininstrm_id comment) — each with
+                            // a DIFFERENT, overlapping slice of real daily history. The blob's own
+                            // flat_fields response has no way to tell which of possibly-several
+                            // items sharing one exact label ("<instrument_name>|<field_key>") came
+                            // from which fininstrm_id, but resolve_fininstrm_id's own deterministic
+                            // tie-break (ORDER BY first_seen_date ASC) only ever picks ONE at
+                            // formula-evaluation time — a period this UNIONED across both duplicates
+                            // could read as available here, get picked (even auto-selected), and
+                            // still fail at Excel-evaluation time if it only ever existed under the
+                            // OTHER duplicate's own history (confirmed live: "No match for that
+                            // metric/period" on an otherwise perfectly normal, actively-traded
+                            // contract). INTERSECTING same-label items instead — only a date every
+                            // duplicate agrees on counts as "available" — is the safe direction:
+                            // whichever duplicate resolve_fininstrm_id actually picks, an intersected
+                            // period is guaranteed valid for it too. A per-field group with only one
+                            // item (the overwhelmingly common, non-duplicated case) intersects with
+                            // nothing and is unaffected. Different FIELDS of the same contract can
+                            // still disagree (that's the ordinary, already-handled "coverage gap" a
+                            // blank cell communicates) — only UNIONED across fields, same as before.
+                            const byLabel = new Map();
                             (resp.items || []).forEach((it) => {
                                 const [itInstrumentName] = String(it.label).split("|");
-                                if (itInstrumentName === instrumentName) (it.periods || []).forEach((p) => periods.add(p));
+                                if (itInstrumentName !== instrumentName) return;
+                                if (!byLabel.has(it.label)) byLabel.set(it.label, []);
+                                byLabel.get(it.label).push(new Set(it.periods || []));
+                            });
+                            const periods = new Set();
+                            byLabel.forEach((sets) => {
+                                const common = sets.reduce((acc, s) => new Set([...acc].filter((p) => s.has(p))));
+                                common.forEach((p) => periods.add(p));
                             });
                             return periods;
                         })();
@@ -7275,6 +7302,12 @@ function applyRibbonView() {
                     return `<input type="text" id="dtV4GridEditInput" class="dt-v4-gridcellinput" value="${val}" autocomplete="off">`;
                 };
                 const dtFnV4StartGridEdit = (axis, index) => {
+                    // A FRESH edit session always starts F&O's own drill-down back at "company" —
+                    // never inherited from whatever stage a PREVIOUS cell's edit session (on this
+                    // same or a different cell) happened to leave it at. Gated on the axis/entity
+                    // shape, not the entity NAME, so any future live_search entity gets this for
+                    // free too.
+                    if (axis === "entities" && dtFnV4FnoIsLiveSearchEntity()) dtFnV4FnoPickerStage = { stage: "company" };
                     dtFnV4State.gridEditing = { axis, index };
                     // Display text, not the raw identity — this string goes straight into the
                     // <input> the user reads and edits (dtFnV4GridEditInputHtml); whatever comes
@@ -7408,13 +7441,18 @@ function applyRibbonView() {
                 // same as before.
                 const dtFnV4GridFilterRowHtml = (axis) => {
                     if (axis === "entities") {
-                        if (dtFnActiveEntityType !== "Company") return "";
-                        const n = dtFnV4ActiveIndexFilterCount();
-                        return `<div class="dt-v4-acfilter" data-v4-open-filters="1">`
-                            + DT_V4_FILTER_ICON
-                            + `<span>Filter companies by index…</span>`
-                            + (n ? `<span class="dt-v4-filters-count">${n}</span>` : "")
-                            + `</div>`;
+                        if (dtFnActiveEntityType === "Company") {
+                            const n = dtFnV4ActiveIndexFilterCount();
+                            return `<div class="dt-v4-acfilter" data-v4-open-filters="1">`
+                                + DT_V4_FILTER_ICON
+                                + `<span>Filter companies by index…</span>`
+                                + (n ? `<span class="dt-v4-filters-count">${n}</span>` : "")
+                                + `</div>`;
+                        }
+                        // F&O's own company -> expiry -> contract drill-down: a pinned "back" row
+                        // once past the "company" stage, reusing this SAME pinned-row slot instead
+                        // of a third, parallel mechanism — see dtFnV4FnoBackRowHtml.
+                        return dtFnV4FnoBackRowHtml();
                     }
                     if (axis === "metrics") {
                         if (!dtFnV4FilterSupportsEntityType(dtFnActiveEntityType)) return "";
@@ -7448,7 +7486,11 @@ function applyRibbonView() {
                     // A match is either a plain string (entities, periods — what the user picks
                     // IS what's stored) or a {value, label} pair (metrics, where the two differ —
                     // see dtFnV4GridMetricDisplay). data-grid-pick always carries the stored
-                    // identity; only the text shown is the label.
+                    // identity; only the text shown is the label. F&O's own "company"/"expiry"
+                    // drill-down stages instead carry data-v4-fno-advance — see
+                    // dtFnV4GridPickAttr — since clicking THOSE rows advances the picker rather
+                    // than committing a real grid value.
+                    const pickAttr = dtFnV4GridPickAttr(editing.axis);
                     dtV4GridAcPopEl.innerHTML = filterRow
                         + (matches.length ? `<div class="ach">Matches</div>`
                             : loading ? `<div class="ach">Loading…</div>`
@@ -7457,7 +7499,7 @@ function applyRibbonView() {
                         + matches.map((m) => {
                             const value = (m && typeof m === "object") ? m.value : m;
                             const label = (m && typeof m === "object") ? m.label : m;
-                            return `<div class="acrow" data-grid-pick="${dtFnEscapeHtml(value)}">${dtFnV4HighlightGridMatch(label, query)}</div>`;
+                            return `<div class="acrow" ${pickAttr}="${dtFnEscapeHtml(value)}">${dtFnV4HighlightGridMatch(label, query)}</div>`;
                         }).join("");
                     // display:block BEFORE measuring offsetHeight below — a display:none element
                     // always measures 0.
@@ -7502,54 +7544,216 @@ function applyRibbonView() {
 
                 let dtFnV4GridEntitySearchTimer = null;
                 let dtFnV4GridEntitySearchSeq = 0;
-                // F&O (axes.entities.live_search) and any future same-shaped entity: no finite
-                // client-side list exists at all (see dtFnV4GetAxisCandidates's own "entities"
-                // branch, which returns [] for these) — the real universe is too large to preload.
-                // Searches live via the registry's own search_entities query instead, sharing the
-                // SAME debounce timer/sequence guard as Company's own live fallback further below
-                // (only one entity type's search is ever in flight for a given cell at a time).
-                // Populates dtFnV4ContractExpiryByInstrument as rows arrive so the entity's own
-                // display label ("<expiry_date> · <instrument_name>") needs no extra query.
+
+                // ── F&O's own entities-axis drill-down: company -> expiry -> contract ──────────
+                // Retired search_entities' capped (TOP 50) ticker/instrument_name LIKE-search — a
+                // liquid ticker's furthest-out expiry alone can carry 50+ strike/type rows, so
+                // that cap silently made whole NEARER expiry months unreachable no matter what was
+                // typed (confirmed live, reported as "not enough items load"). Replaced with three
+                // small, UNCAPPED lookups, each scoped tightly enough that a cap is never needed:
+                // a one-time full company list, then one company's own expiries, then one
+                // company+expiry's own contracts.
+                //
+                // dtFnV4FnoPickerStage tracks where the CURRENT edit session is in that drill-down
+                // — null outside of actively editing a live_search entities cell/pill. Reset to
+                // {stage:"company"} wherever a FRESH edit session begins (dtFnV4StartGridEdit,
+                // dtFnV4OpenGridFixedPopover), never inside the search functions themselves (which
+                // re-run on every keystroke within the SAME session).
+                let dtFnV4FnoPickerStage = null;
+                const dtFnV4FnoIsLiveSearchEntity = () => {
+                    const axesNow = dtFnV4AxesFor(dtFnActiveEntityType);
+                    return !!(axesNow && axesNow.entities && axesNow.entities.live_search);
+                };
+
+                // GET /pms/companies — a sibling F&O/MTF dashboard router on the same
+                // api.goindiastocks.com host (confirmed live, public, no auth required), returning
+                // the COMPLETE company universe with real names already joined in. Fetched once,
+                // cached for the session, then filtered locally per keystroke — same shape as
+                // dtFnLoadEntityList's own promise-cache, just sourced from a REST endpoint
+                // instead of SQL since this endpoint already does the ticker/company-name JOIN
+                // search_entities would otherwise have needed to do itself.
+                let dtFnV4FnoCompaniesPromise = null;
+                const dtFnV4LoadFnoCompanies = () => {
+                    if (!dtFnV4FnoCompaniesPromise) {
+                        dtFnV4FnoCompaniesPromise = (async () => {
+                            const res = await fetch("https://api.goindiastocks.com/pms/companies", { headers: gapiHeaders() });
+                            if (!res.ok) throw new Error(`F&O companies list returned ${res.status}`);
+                            const data = await res.json();
+                            return (data || []).map((c) => ({
+                                segment: c.segment, ticker: c.ticker_symbol, exchange: c.exchange,
+                                label: `${c.company_name} (${c.ticker_symbol} · ${c.exchange})`,
+                            }));
+                        })();
+                        dtFnV4FnoCompaniesPromise.catch(() => { dtFnV4FnoCompaniesPromise = null; });
+                    }
+                    return dtFnV4FnoCompaniesPromise;
+                };
+                // GET /pms/company-expiries — one company's own expiry dates only, small and
+                // complete (no cap concern at this scale). Cached per (segment, ticker, exchange).
+                const dtFnV4FnoExpiriesCache = new Map();
+                const dtFnV4LoadCompanyExpiries = (segment, ticker, exchange) => {
+                    const key = `${segment}|${ticker}|${exchange}`;
+                    if (!dtFnV4FnoExpiriesCache.has(key)) {
+                        const p = (async () => {
+                            const url = `https://api.goindiastocks.com/pms/company-expiries?segment=${encodeURIComponent(segment)}&ticker=${encodeURIComponent(ticker)}&exchange=${encodeURIComponent(exchange)}`;
+                            const res = await fetch(url, { headers: gapiHeaders() });
+                            if (!res.ok) throw new Error(`company-expiries returned ${res.status}`);
+                            const data = await res.json();
+                            return (data || []).map((e) => e.date).filter(Boolean);
+                        })();
+                        dtFnV4FnoExpiriesCache.set(key, p);
+                        p.catch(() => dtFnV4FnoExpiriesCache.delete(key));
+                    }
+                    return dtFnV4FnoExpiriesCache.get(key);
+                };
+                // Every contract (strike x option type, or the single futures row) for one exact
+                // (segment, ticker, expiry, exchange) — naturally small (one company's own one
+                // expiry), so no cap is needed, unlike the retired search_entities. Reuses the
+                // standard SQL ui_queries mechanism (list_contracts_for_expiry), same as every
+                // other registry query — not the ~2 MB REST contract blob, which carries full
+                // day-level history this picker has no use for.
+                const dtFnV4FnoContractsCache = new Map();
+                const dtFnV4LoadContractsForExpiry = (entry, segment, ticker, expiry, exchange) => {
+                    const key = `${segment}|${ticker}|${expiry}|${exchange}`;
+                    if (!dtFnV4FnoContractsCache.has(key)) {
+                        const p = (async () => {
+                            const query = entry.ui_queries && entry.ui_queries.list_contracts_for_expiry;
+                            if (!query || !query.sql) return [];
+                            const sql = query.sql
+                                .replace(/\{\{segment\}\}/g, `'${escapeSqlLiteral(segment)}'`)
+                                .replace(/\{\{ticker\}\}/g, `'${escapeSqlLiteral(ticker)}'`)
+                                .replace(/\{\{expiry\}\}/g, `'${escapeSqlLiteral(expiry)}'`)
+                                .replace(/\{\{exchange\}\}/g, `'${escapeSqlLiteral(exchange)}'`);
+                            const data = await runGeneratedSql(sql, null, `v4 formula picker: F&O contracts for ${ticker} ${expiry}`);
+                            return (data.rows || []).map((row) => {
+                                const [instrumentName, strikePrice, optionType, finInstrmTp] = row;
+                                // "1220 CE"/"1220 PE" for an option; the instrument type code
+                                // (e.g. "STF") for a futures row, which has no strike/option_type.
+                                const label = optionType
+                                    ? `${strikePrice != null ? strikePrice : ""} ${optionType}`.trim()
+                                    : (finInstrmTp || "Futures");
+                                return { instrumentName: String(instrumentName == null ? "" : instrumentName), label: label || String(instrumentName) };
+                            }).filter((c) => c.instrumentName);
+                        })();
+                        dtFnV4FnoContractsCache.set(key, p);
+                        p.catch(() => dtFnV4FnoContractsCache.delete(key));
+                    }
+                    return dtFnV4FnoContractsCache.get(key);
+                };
+                // The pinned "back" row shown once the drill-down has moved past "company" — same
+                // pinned-row slot dtFnV4GridFilterRowHtml already gives Company's own index filter,
+                // reused here instead of a third, parallel mechanism (see dtFnV4GridFilterRowHtml's
+                // own "entities" branch, which calls this).
+                const dtFnV4FnoBackRowHtml = () => {
+                    if (!dtFnV4FnoPickerStage || dtFnV4FnoPickerStage.stage === "company") return "";
+                    const label = dtFnV4FnoPickerStage.stage === "contract" ? dtFnV4FnoPickerStage.company.label : "companies";
+                    return `<div class="dt-v4-acfilter" data-v4-fno-back="1">← Back to ${dtFnEscapeHtml(label)}</div>`;
+                };
+                // Which attribute a rendered entities-axis row should carry: the generic
+                // data-grid-pick (a real, final commit) everywhere EXCEPT F&O's own "company"/
+                // "expiry" stages, which advance the drill-down instead of committing anything —
+                // see the mousedown handlers below, which check this new attribute FIRST.
+                const dtFnV4GridPickAttr = (axis) => (
+                    axis === "entities" && dtFnV4FnoPickerStage && dtFnV4FnoPickerStage.stage !== "contract"
+                        ? "data-v4-fno-advance" : "data-grid-pick"
+                );
+                // Clears whichever popover/input is actually live and re-runs its search for the
+                // (now-updated) dtFnV4FnoPickerStage — shared by both the cell popover and the
+                // "Fix: Entity" pill, which are mutually exclusive editing surfaces.
+                const dtFnV4FnoRetriggerSearch = () => {
+                    if (dtFnV4State.gridEditing) {
+                        dtFnV4State.gridEditValue = "";
+                        const el = document.getElementById("dtV4GridEditInput");
+                        if (el) { el.value = ""; el.focus(); }
+                        dtFnV4RunGridCellSearch("entities", "");
+                        return;
+                    }
+                    if (dtFnV4State.gridFixedPopoverOpen) {
+                        const el = document.getElementById("dtV4GridFixedSearchInput");
+                        if (el) { el.value = ""; el.focus(); }
+                        dtFnV4FilterGridFixedList("");
+                    }
+                };
+                const dtFnV4FnoAdvanceStage = (picked) => {
+                    if (picked.startsWith("company:")) {
+                        const [segment, ticker, exchange] = picked.slice("company:".length).split("|");
+                        dtFnV4LoadFnoCompanies().then((companies) => {
+                            const found = companies.find((c) => c.segment === segment && c.ticker === ticker && c.exchange === exchange);
+                            dtFnV4FnoPickerStage = { stage: "expiry", company: found || { segment, ticker, exchange, label: ticker } };
+                            dtFnV4FnoRetriggerSearch();
+                        });
+                        return;
+                    }
+                    if (picked.startsWith("expiry:") && dtFnV4FnoPickerStage) {
+                        dtFnV4FnoPickerStage = { ...dtFnV4FnoPickerStage, stage: "contract", expiry: picked.slice("expiry:".length) };
+                        dtFnV4FnoRetriggerSearch();
+                    }
+                };
+                const dtFnV4FnoGoBackStage = () => {
+                    if (!dtFnV4FnoPickerStage) return;
+                    if (dtFnV4FnoPickerStage.stage === "contract") dtFnV4FnoPickerStage = { stage: "expiry", company: dtFnV4FnoPickerStage.company };
+                    else if (dtFnV4FnoPickerStage.stage === "expiry") dtFnV4FnoPickerStage = { stage: "company" };
+                    dtFnV4FnoRetriggerSearch();
+                };
+                // Drives the cell popover through all three stages. Populates
+                // dtFnV4ContractExpiryByInstrument once the expiry is known (stage "contract" and
+                // beyond) so the existing "<expiry> · <instrument_name>" display label (see
+                // dtFnV4GridEntityDisplay) needs no extra query of its own.
                 const dtFnV4RunGridEntityRegistrySearch = (q, existing) => {
                     if (dtFnV4GridEntitySearchTimer) clearTimeout(dtFnV4GridEntitySearchTimer);
                     const query = q.trim();
-                    // Company's OWN live-search fallback (dtFnV4RunGridEntityLiveSearch, just below)
-                    // gets away with rendering an empty match list here because it still has the
-                    // index-filter row to show (dtFnV4GridFilterRowHtml, Company-only) — that row is
-                    // what keeps dtFnV4RenderGridAcPop from hiding the popover outright. F&O (and any
-                    // future live_search entity) has NO such row, so the exact same call left the
-                    // popover with nothing at all to show and hid it completely — confirmed live:
-                    // clicking the cell opened nothing, reading as "the dropdown doesn't work" even
-                    // though typing would have worked once it got there. An explicit emptyHint gives
-                    // this axis the same "something is here, type to continue" entry point Company's
-                    // own filter row already provides it for free.
-                    if (!query) { dtFnV4RenderGridAcPop([], "", false, `Type to search for a ${dtFnV4GridAxisNoun("entities")}…`); return; }
+                    const stage = dtFnV4FnoPickerStage || (dtFnV4FnoPickerStage = { stage: "company" });
                     const editingAtCall = dtFnV4State.gridEditing;
                     const seq = ++dtFnV4GridEntitySearchSeq;
-                    dtFnV4GridEntitySearchTimer = setTimeout(async () => {
-                        try {
-                            const entry = dtFnEntityDefsByName.get(dtFnActiveEntityType);
-                            const uiQuery = entry && entry.ui_queries && entry.ui_queries.search_entities;
-                            if (!uiQuery || !uiQuery.sql) { dtFnV4RenderGridAcPop([], query); return; }
-                            const sql = uiQuery.sql.replace(/\{\{query\}\}/g, `'${escapeSqlLiteral(query)}'`);
-                            const data = await runGeneratedSql(sql, null, `v4 formula picker: ${dtFnActiveEntityType} entity search`);
-                            if (dtFnV4State.gridEditing !== editingAtCall || seq !== dtFnV4GridEntitySearchSeq) return;
-                            const matches = [];
-                            (data.rows || []).forEach((row) => {
-                                const [id, name, expiryDate] = row;
-                                const instrumentName = String(name == null ? id : name);
-                                if (!instrumentName || existing.has(instrumentName)) return;
-                                if (expiryDate != null) dtFnV4ContractExpiryByInstrument.set(instrumentName, String(expiryDate));
-                                const label = dtFnV4ContractExpiryByInstrument.has(instrumentName)
-                                    ? `${dtFnV4ContractExpiryByInstrument.get(instrumentName)} · ${instrumentName}`
-                                    : instrumentName;
-                                matches.push({ value: instrumentName, label });
-                            });
-                            dtFnV4RenderGridAcPop(matches.slice(0, DT_V4_AC_MAX_ROWS), query);
-                        } catch (e) {
-                            console.warn(`[Formula v4 grid] ${dtFnActiveEntityType} entity search failed:`, e.message);
-                        }
-                    }, 220);
+
+                    if (stage.stage === "company") {
+                        // Company's OWN live-search fallback (dtFnV4RunGridEntityLiveSearch, just
+                        // below) gets away with an empty match list because it still has the
+                        // index-filter row to show — that pinned row is what keeps
+                        // dtFnV4RenderGridAcPop from hiding the popover outright. F&O has no such
+                        // row at this stage, so the exact same call left the popover with nothing
+                        // at all to show and hid it completely — confirmed live: clicking the cell
+                        // opened nothing, reading as "the dropdown doesn't work" even though typing
+                        // would have worked once it got there. An explicit emptyHint gives this
+                        // stage the same "something is here, type to continue" entry point
+                        // Company's own filter row already provides it for free.
+                        if (!query) { dtFnV4RenderGridAcPop([], "", false, `Type to search for a ${dtFnV4GridAxisNoun("entities")}…`); return; }
+                        dtFnV4LoadFnoCompanies().then((companies) => {
+                            if (dtFnV4State.gridEditing !== editingAtCall || seq !== dtFnV4GridEntitySearchSeq || dtFnV4FnoPickerStage !== stage) return;
+                            const lq = query.toLowerCase();
+                            const matches = companies
+                                .filter((c) => c.label.toLowerCase().includes(lq)) // ticker/exchange already embedded in the label, see dtFnV4LoadFnoCompanies
+                                .map((c) => ({ value: `company:${c.segment}|${c.ticker}|${c.exchange}`, label: c.label }))
+                                .slice(0, DT_V4_AC_MAX_ROWS);
+                            dtFnV4RenderGridAcPop(matches, query);
+                        }).catch((e) => console.warn("[Formula v4 grid] F&O company list failed:", e.message));
+                        return;
+                    }
+
+                    if (stage.stage === "expiry") {
+                        dtFnV4RenderGridAcPop([], query.trim(), true);
+                        dtFnV4LoadCompanyExpiries(stage.company.segment, stage.company.ticker, stage.company.exchange).then((expiries) => {
+                            if (dtFnV4State.gridEditing !== editingAtCall || seq !== dtFnV4GridEntitySearchSeq || dtFnV4FnoPickerStage !== stage) return;
+                            const lq = query.toLowerCase();
+                            const matches = (query ? expiries.filter((e) => e.toLowerCase().includes(lq)) : expiries)
+                                .map((e) => ({ value: `expiry:${e}`, label: e }));
+                            dtFnV4RenderGridAcPop(matches, query, false, matches.length ? null : "No upcoming expiries found for this company.");
+                        }).catch((e) => console.warn("[Formula v4 grid] F&O expiries failed:", e.message));
+                        return;
+                    }
+
+                    // stage.stage === "contract"
+                    const entry = dtFnEntityDefsByName.get(dtFnActiveEntityType);
+                    dtFnV4RenderGridAcPop([], query.trim(), true);
+                    dtFnV4LoadContractsForExpiry(entry, stage.company.segment, stage.company.ticker, stage.expiry, stage.company.exchange).then((contracts) => {
+                        if (dtFnV4State.gridEditing !== editingAtCall || seq !== dtFnV4GridEntitySearchSeq || dtFnV4FnoPickerStage !== stage) return;
+                        contracts.forEach((c) => dtFnV4ContractExpiryByInstrument.set(c.instrumentName, stage.expiry));
+                        const lq = query.toLowerCase();
+                        const matches = contracts
+                            .filter((c) => !existing.has(c.instrumentName) && (!query || c.label.toLowerCase().includes(lq) || c.instrumentName.toLowerCase().includes(lq)))
+                            .map((c) => ({ value: c.instrumentName, label: c.label }));
+                        dtFnV4RenderGridAcPop(matches, query, false, matches.length ? null : "No contracts found for this expiry.");
+                    }).catch((e) => console.warn("[Formula v4 grid] F&O contracts failed:", e.message));
                 };
                 // Company: the same live, debounced /goindiastock/company_search fetch
                 // dtFnV4RunCompanySearch already does, just rendered into this sandbox's own
@@ -7696,25 +7900,36 @@ function applyRibbonView() {
                     return !!(axesNow && axesNow.entities && axesNow.entities.live_search);
                 };
                 let dtFnV4GridFixedAllCandidates = null; // null | string[] — cached per-open, filtered locally as the user types; stays null for a live-search-only entities axis (see above)
-                const dtFnV4RenderGridFixedList = (matches, query) => {
+                const dtFnV4RenderGridFixedList = (matches, query, emptyHintOverride) => {
                     const listEl = document.getElementById("dtV4GridFixedList");
                     if (!listEl) return;
                     const fixedVal = dtFnV4GridFilledFor(dtFnV4State.gridFixedAxis)[0] || "";
                     const fixedAxis = dtFnV4State.gridFixedAxis;
                     // Same split as the cell autocomplete: data-grid-pick-fixed carries the
                     // stored identity (dtFnV4PickGridFixedValue writes it straight into the grid
-                    // array), the text is the label.
+                    // array), the text is the label — UNLESS F&O's own "company"/"expiry" drill-
+                    // down stage is active, where a row advances the picker instead of committing
+                    // (same reasoning as the cell popover's own dtFnV4GridPickAttr). A match is
+                    // either a plain string (every other axis — what's picked IS what's stored) or
+                    // a {value, label} pair (F&O's own staged rows, where the two differ).
+                    const pickAttr = dtFnV4GridPickAttr(fixedAxis);
+                    const fixedAttr = pickAttr === "data-grid-pick" ? "data-grid-pick-fixed" : pickAttr;
                     // periods gets the same real explanation the grid-axis cell popover shows
                     // (dtFnV4PeriodsEmptyHint) instead of a bare "No period found yet." when the
                     // real reason is just "no company/metric picked yet" — see that helper's own
                     // comment. entities gets the equivalent for a live-search-only axis (F&O) —
                     // "no match" would be wrong when nothing has been typed yet at all.
-                    const emptyHint = query ? null
+                    const emptyHint = emptyHintOverride !== undefined ? emptyHintOverride
+                        : query ? null
                         : fixedAxis === "periods" ? dtFnV4PeriodsEmptyHint()
                         : (fixedAxis === "entities" && dtFnV4GridFixedEntitiesLiveSearchOnly()) ? `Type to search for a ${dtFnV4GridAxisNoun(fixedAxis)}…`
                         : null;
                     listEl.innerHTML = matches.length
-                        ? matches.slice(0, 60).map((c) => `<div class="prow ${c === fixedVal ? "sel" : ""}" data-grid-pick-fixed="${dtFnEscapeHtml(c)}">${dtFnEscapeHtml(dtFnV4GridCellDisplay(fixedAxis, c))}</div>`).join("")
+                        ? matches.slice(0, 60).map((m) => {
+                            const value = (m && typeof m === "object") ? m.value : m;
+                            const label = (m && typeof m === "object") ? m.label : dtFnV4GridCellDisplay(fixedAxis, m);
+                            return `<div class="prow ${value === fixedVal ? "sel" : ""}" ${fixedAttr}="${dtFnEscapeHtml(value)}">${dtFnEscapeHtml(label)}</div>`;
+                        }).join("")
                         : `<div class="prow">${query ? `No match for "${dtFnEscapeHtml(query)}".` : emptyHint ? dtFnEscapeHtml(emptyHint) : `No ${dtFnEscapeHtml(dtFnV4GridAxisNoun(dtFnV4State.gridFixedAxis))} found yet.`}</div>`;
                 };
                 // Company has no finite "give me all" list (see dtFnV4GetAxisCandidates's own
@@ -7730,36 +7945,60 @@ function applyRibbonView() {
                 // (dtFnV4GridFixedAllCandidates stays null — see dtFnV4LoadGridFixedCandidates
                 // below), so filtering means a fresh live search instead, same query
                 // dtFnV4RunGridEntityRegistrySearch's own cell popover already uses.
-                let dtFnV4GridFixedEntitySearchTimer = null;
+                // No debounce timer here any more — every stage's own data is already promise-
+                // cached (dtFnV4LoadFnoCompanies/dtFnV4LoadCompanyExpiries/
+                // dtFnV4LoadContractsForExpiry), so a keystroke past the first one per stage is
+                // just a cheap local array filter, not a new network call.
                 let dtFnV4GridFixedEntitySearchSeq = 0;
                 const dtFnV4SearchGridFixedEntitiesLive = (query) => {
-                    if (dtFnV4GridFixedEntitySearchTimer) clearTimeout(dtFnV4GridFixedEntitySearchTimer);
-                    if (!query) { dtFnV4RenderGridFixedList([], ""); return; }
+                    const stage = dtFnV4FnoPickerStage || (dtFnV4FnoPickerStage = { stage: "company" });
+                    // Only "company" requires typing first (same reasoning as the cell popover's
+                    // own dtFnV4RunGridEntityRegistrySearch) — "expiry"/"contract" already know
+                    // exactly which small, complete list to show, so an empty query there means
+                    // "show the whole list", not "nothing to show yet".
+                    if (stage.stage === "company" && !query) { dtFnV4RenderGridFixedList([], ""); return; }
                     const openedState = dtFnV4State;
                     const axis = dtFnV4State.gridFixedAxis;
                     const seq = ++dtFnV4GridFixedEntitySearchSeq;
-                    dtFnV4GridFixedEntitySearchTimer = setTimeout(async () => {
-                        try {
-                            const entry = dtFnEntityDefsByName.get(dtFnActiveEntityType);
-                            const uiQuery = entry && entry.ui_queries && entry.ui_queries.search_entities;
-                            if (!uiQuery || !uiQuery.sql) { dtFnV4RenderGridFixedList([], query); return; }
-                            const sql = uiQuery.sql.replace(/\{\{query\}\}/g, `'${escapeSqlLiteral(query)}'`);
-                            const data = await runGeneratedSql(sql, null, `v4 formula picker: ${dtFnActiveEntityType} entity search (fixed axis)`);
-                            if (dtFnV4State !== openedState || dtFnV4State.gridFixedAxis !== axis || seq !== dtFnV4GridFixedEntitySearchSeq) return;
-                            const existing = new Set(dtFnV4GridFilledFor("entities"));
-                            const matches = [];
-                            (data.rows || []).forEach((row) => {
-                                const [id, name, expiryDate] = row;
-                                const instrumentName = String(name == null ? id : name);
-                                if (!instrumentName || existing.has(instrumentName)) return;
-                                if (expiryDate != null) dtFnV4ContractExpiryByInstrument.set(instrumentName, String(expiryDate));
-                                matches.push(instrumentName);
-                            });
-                            dtFnV4RenderGridFixedList(matches.slice(0, 60), query);
-                        } catch (e) {
-                            console.warn(`[Formula v4 grid] ${dtFnActiveEntityType} entity search (fixed axis) failed:`, e.message);
-                        }
-                    }, 220);
+                    const stillLive = () => dtFnV4State === openedState && dtFnV4State.gridFixedAxis === axis
+                        && seq === dtFnV4GridFixedEntitySearchSeq && dtFnV4FnoPickerStage === stage;
+
+                    if (stage.stage === "company") {
+                        dtFnV4LoadFnoCompanies().then((companies) => {
+                            if (!stillLive()) return;
+                            const lq = query.toLowerCase();
+                            const matches = companies
+                                .filter((c) => c.label.toLowerCase().includes(lq)) // ticker/exchange already embedded in the label, see dtFnV4LoadFnoCompanies
+                                .map((c) => ({ value: `company:${c.segment}|${c.ticker}|${c.exchange}`, label: c.label }))
+                                .slice(0, 60);
+                            dtFnV4RenderGridFixedList(matches, query);
+                        }).catch((e) => console.warn("[Formula v4 grid] F&O company list failed (fixed axis):", e.message));
+                        return;
+                    }
+
+                    if (stage.stage === "expiry") {
+                        dtFnV4LoadCompanyExpiries(stage.company.segment, stage.company.ticker, stage.company.exchange).then((expiries) => {
+                            if (!stillLive()) return;
+                            const lq = query.toLowerCase();
+                            const matches = (query ? expiries.filter((e) => e.toLowerCase().includes(lq)) : expiries)
+                                .map((e) => ({ value: `expiry:${e}`, label: e }));
+                            dtFnV4RenderGridFixedList(matches, query, matches.length ? null : "No upcoming expiries found for this company.");
+                        }).catch((e) => console.warn("[Formula v4 grid] F&O expiries failed (fixed axis):", e.message));
+                        return;
+                    }
+
+                    // stage.stage === "contract"
+                    const entry = dtFnEntityDefsByName.get(dtFnActiveEntityType);
+                    const existing = new Set(dtFnV4GridFilledFor("entities"));
+                    dtFnV4LoadContractsForExpiry(entry, stage.company.segment, stage.company.ticker, stage.expiry, stage.company.exchange).then((contracts) => {
+                        if (!stillLive()) return;
+                        contracts.forEach((c) => dtFnV4ContractExpiryByInstrument.set(c.instrumentName, stage.expiry));
+                        const lq = query.toLowerCase();
+                        const matches = contracts
+                            .filter((c) => !existing.has(c.instrumentName) && (!query || c.label.toLowerCase().includes(lq) || c.instrumentName.toLowerCase().includes(lq)))
+                            .map((c) => ({ value: c.instrumentName, label: c.label }));
+                        dtFnV4RenderGridFixedList(matches, query, matches.length ? null : "No contracts found for this expiry.");
+                    }).catch((e) => console.warn("[Formula v4 grid] F&O contracts failed (fixed axis):", e.message));
                 };
                 // Company no longer has a live-search-only carve-out here: dtFnV4LoadGridFixedCandidates
                 // now returns a real list for it too, so every axis filters the one list that was
@@ -7800,6 +8039,11 @@ function applyRibbonView() {
                 };
                 const dtFnV4OpenGridFixedPopover = async () => {
                     const axis = dtFnV4State.gridFixedAxis;
+                    // Same "always start fresh" reasoning as dtFnV4StartGridEdit — BEFORE the
+                    // filter-row HTML below is built, since that already reads
+                    // dtFnV4FnoPickerStage (via dtFnV4FnoBackRowHtml) to decide whether to show a
+                    // back row at all.
+                    if (axis === "entities" && dtFnV4FnoIsLiveSearchEntity()) dtFnV4FnoPickerStage = { stage: "company" };
                     // Same pinned filter entry point the cell-editor popover carries (see
                     // dtFnV4GridFilterRowHtml) — the fixed-axis pill is the OTHER way to pick a
                     // company, so leaving it out would make the feature depend on which of two
@@ -8544,6 +8788,22 @@ function applyRibbonView() {
                     dtFnV4StartGridEdit(axis, parseInt(idxStr, 10));
                 });
                 dtV4GridAcPopEl.addEventListener("mousedown", (e) => {
+                    // F&O's own pinned "back" row — stays WITHIN the same edit session (unlike
+                    // the "Filter…" row below, which leaves it for a different panel), so this is
+                    // checked first and never falls through to dtFnV4CancelGridEdit.
+                    if (e.target.closest("[data-v4-fno-back]")) {
+                        e.preventDefault();
+                        dtFnV4FnoGoBackStage();
+                        return;
+                    }
+                    // F&O's own "company"/"expiry" stage rows — advance the drill-down rather
+                    // than committing a grid value (see dtFnV4GridPickAttr).
+                    const advanceRow = e.target.closest("[data-v4-fno-advance]");
+                    if (advanceRow) {
+                        e.preventDefault();
+                        dtFnV4FnoAdvanceStage(advanceRow.getAttribute("data-v4-fno-advance"));
+                        return;
+                    }
                     // The pinned "Filter…" row. preventDefault for the same reason the pick rows
                     // below do it: the cell <input> must not blur, or dtFnV4CommitGridEdit would
                     // fire on whatever half-typed text is in it before the panel even opens.
@@ -8600,6 +8860,19 @@ function applyRibbonView() {
                     });
                 }
                 dtV4GridFixedPopEl.addEventListener("click", (e) => {
+                    // F&O's own pinned "back" row — stays WITHIN this same popover (unlike the
+                    // "Filter…" row below, which closes it for a different panel).
+                    if (e.target.closest("[data-v4-fno-back]")) {
+                        dtFnV4FnoGoBackStage();
+                        return;
+                    }
+                    // F&O's own "company"/"expiry" stage rows — advance the drill-down rather
+                    // than committing a fixed-axis value (see dtFnV4GridPickAttr).
+                    const advanceRow = e.target.closest("[data-v4-fno-advance]");
+                    if (advanceRow) {
+                        dtFnV4FnoAdvanceStage(advanceRow.getAttribute("data-v4-fno-advance"));
+                        return;
+                    }
                     if (e.target.closest("[data-v4-open-filters]")) {
                         const filterAxis = dtFnV4State.gridFixedAxis;
                         dtFnV4State.gridFixedPopoverOpen = false;
