@@ -22144,7 +22144,16 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         { type: "function", function: { name: "format_cells", description: "Apply VISUAL formatting to a range — font (bold/italic/underline/color/size/name), fill color, number format, alignment, borders, column width/row height, or merge. Does NOT change cell values or formulas — use write_cells for that.", parameters: { type: "object", properties: { range: { type: "string", description: "Range to format, e.g. \"A1:D1\" or \"Sheet2!B3:B20\". For several non-contiguous blocks that all need the SAME formatting, pass them comma-separated in ONE call — e.g. \"A9:D9,A13:D13,A17:D17\" — rather than one format_cells call per block; all comma-separated areas get the identical formatting given below." }, bold: { type: "boolean" }, italic: { type: "boolean" }, underline: { type: "boolean" }, font_color: { type: "string", description: "Hex color, e.g. \"#0000FF\"." }, font_size: { type: "number" }, font_name: { type: "string" }, fill_color: { type: "string", description: "Hex background color, e.g. \"#FFFF00\"." }, number_format: { type: "string", description: "A preset (\"currency\", \"percent\", \"number\", \"integer\", \"text\") or a raw Excel number-format string, e.g. \"#,##0.00\". For Indian rupee figures prefer lakh/crore grouping — plain \"#,##0\" shows 778716 as 778,716 where an Indian reader expects 7,78,716; use [>=10000000]##\\,##\\,##\\,##0;[>=100000]##\\,##\\,##0;##,##0 instead." }, horizontal_alignment: { type: "string", enum: ["Left", "Center", "Right", "General"] }, vertical_alignment: { type: "string", enum: ["Top", "Center", "Bottom"] }, wrap_text: { type: "boolean" }, borders: { type: "string", enum: ["thin", "medium", "thick", "none"], description: "Border weight applied to all four edges plus inside gridlines." }, border_color: { type: "string", description: "Hex color for borders set via `borders`. Default black." }, column_width: { type: "number", description: "Column width in POINTS — a different, much bigger scale than the 'characters' unit Excel's own Format > Column Width dialog shows, and bigger than it sounds for a width. Excel's own default column is about 48pt. As a guide: a plain numeric/financial figure column usually needs 60-90pt; a short label column 100-150pt; a long row-label column (e.g. a P&L line item name) 180-280pt; a free-text/notes column 250-400pt with wrap_text:true. Anything under ~40pt will almost always truncate ordinary content. If you're not setting several columns to a deliberately IDENTICAL width, prefer the autofit tool over guessing a number here — it sizes each column to its own actual content." }, row_height: { type: "number", description: "Row height in points. Excel's own default row is about 15pt (one line of 11pt text) — a title/header band is often 20-28pt. After turning on wrap_text for multi-line content, prefer the autofit tool (rows:true) over guessing a height, since it fits however many lines the wrap actually produced." }, merge: { type: "boolean", description: "Merge (true) or unmerge (false) the range." } }, required: ["range"] } } },
         { type: "function", function: { name: "create_chart", description: "Create a chart from a data range — the core way to turn a comparison table into a visual. Use this whenever the user asks to \"chart\", \"graph\", \"visualize\", or \"plot\" something.", parameters: { type: "object", properties: { source_range: { type: "string", description: "Data range for the chart, e.g. \"A1:D12\" or \"Sheet1!A1:D12\". ALWAYS include the header row and the label column — that is the ONLY way each series gets a name (Revenue, PAT, ...) instead of \"Series1\". A range starting on a data row produces an unlabelled chart." }, chart_type: { type: "string", enum: ["column", "column_stacked", "bar", "bar_stacked", "line", "line_markers", "area", "area_stacked", "pie", "doughnut", "scatter", "radar"], description: "Chart type. Default column." }, title: { type: "string", description: "Chart title." }, x_axis_title: { type: "string" }, y_axis_title: { type: "string" }, legend_position: { type: "string", enum: ["right", "left", "top", "bottom", "none"] }, position: { type: "string", description: "Optional top-left cell for the chart, e.g. \"J2\". Omit to have charts auto-placed in a column below the data without overlapping." }, secondary_series: { type: "array", items: { type: "string" }, description: "Series names (matching the header cells in source_range) to plot on a SECONDARY axis. Use when one series is orders of magnitude smaller than another — revenue in the tens of thousands alongside PAT in the hundreds, or a margin % beside absolute figures. On a column/bar chart these series are automatically drawn as a LINE, because a secondary-axis bar would otherwise render on top of the primary bars and hide them; you do not need to ask for that." }, secondary_chart_type: { type: "string", enum: ["column", "bar", "line", "line_markers", "area", "scatter"], description: "Override how the secondary series is drawn. Defaults to line_markers on a column/bar chart." }, secondary_axis_title: { type: "string", description: "Axis title for the secondary axis." } }, required: ["source_range"] } } },
         { type: "function", function: { name: "conditional_format", description: "Add or clear conditional formatting rules — highlight cells that meet a condition (e.g. \"highlight negative numbers in red\"), or apply a color scale/gradient across a range (e.g. \"color-scale this range\").", parameters: { type: "object", properties: { action: { type: "string", enum: ["add", "clear"], description: "\"add\" a rule, or \"clear\" every rule in the range." }, range: { type: "string", description: "Target range, e.g. \"A1:D10\" or \"Sheet2!B2:B50\"." }, type: { type: "string", enum: ["cell_value", "formula", "color_scale"], description: "Rule type for action=\"add\"." }, operator: { type: "string", enum: ["Between", "NotBetween", "EqualTo", "NotEqualTo", "GreaterThan", "LessThan", "GreaterThanOrEqual", "LessThanOrEqual"], description: "Required for type=\"cell_value\"." }, value: { description: "Comparison value for type=\"cell_value\", e.g. 0 or \"=$B$2\"." }, value2: { description: "Second value, for Between/NotBetween." }, formula: { type: "string", description: "Custom formula for type=\"formula\", e.g. \"=A1<0\"." }, fill_color: { type: "string", description: "Hex fill color applied when the rule matches (cell_value/formula rules)." }, font_color: { type: "string" }, bold: { type: "boolean" }, italic: { type: "boolean" }, underline: { type: "boolean" }, min_color: { type: "string", description: "Color-scale low-end hex color. Default red." }, mid_color: { type: "string", description: "Color-scale midpoint hex color. Default yellow." }, max_color: { type: "string", description: "Color-scale high-end hex color. Default green." } }, required: ["action", "range"] } } },
-        { type: "function", function: { name: "modify_structure", description: "Insert/delete rows or columns, rename/delete/hide/unhide a sheet, freeze panes, or delete charts. Deleting anything asks for confirmation first (unless auto-apply is on) since it can destroy data — inserting, renaming, hiding, and unhiding do not, since nothing is lost.", parameters: { type: "object", properties: { action: { type: "string", enum: ["insert_row", "delete_row", "insert_column", "delete_column", "rename_sheet", "delete_sheet", "hide_sheet", "unhide_sheet", "freeze_rows", "freeze_columns", "unfreeze", "delete_chart", "delete_all_charts"] }, sheet: { type: "string", description: "Target sheet name. Required for sheet actions; for row/column actions, omit to use the active sheet." }, position: { type: "number", description: "1-indexed row number (insert_row/delete_row) or 1-indexed column number (insert_column/delete_column)." }, count: { type: "number", description: "Number of rows/columns to insert or delete, or to freeze. Default 1." }, chart_name: { type: "string", description: "Chart name, for delete_chart. get_workbook_overview lists the charts on a sheet." }, new_name: { type: "string", description: "New name, for rename_sheet." } }, required: ["action"] } } },
+        { type: "function", function: { name: "modify_structure", description: "Insert/delete rows or columns, rename/delete/hide/unhide a sheet, set a sheet's tab colour, freeze panes, or delete charts. Deleting anything asks for confirmation first (unless auto-apply is on) since it can destroy data — inserting, renaming, hiding, unhiding, and setting a tab colour do not, since nothing is lost.", parameters: { type: "object", properties: { action: { type: "string", enum: ["insert_row", "delete_row", "insert_column", "delete_column", "rename_sheet", "delete_sheet", "hide_sheet", "unhide_sheet", "set_tab_color", "freeze_rows", "freeze_columns", "unfreeze", "delete_chart", "delete_all_charts"] }, sheet: { type: "string", description: "Target sheet name. Required for sheet actions; for row/column actions, omit to use the active sheet." }, position: { type: "number", description: "1-indexed row number (insert_row/delete_row) or 1-indexed column number (insert_column/delete_column)." }, count: { type: "number", description: "Number of rows/columns to insert or delete, or to freeze. Default 1." }, chart_name: { type: "string", description: "Chart name, for delete_chart. get_workbook_overview lists the charts on a sheet." }, new_name: { type: "string", description: "New name, for rename_sheet." }, tab_color: { type: "string", description: "Hex colour, e.g. \"#173760\", for set_tab_color." } }, required: ["action"] } } },
+        // The two tool gaps the financial-model plan's own Architecture decision 5 flagged —
+        // §3.7's presentation standard calls for data validation on Tier-0 cells and print setup
+        // on every sheet, and neither had any tool support at all before this. Added here, as
+        // plain EXCEL_TOOLS entries (not self-managed UI — same generic "Running X…" card as
+        // conditional_format/autofit get), so they're available to any chat turn, not just an
+        // fmMode one — a user asking "add a Yes/No dropdown to this cell" outside the financial-
+        // model flow gets the same capability for free.
+        { type: "function", function: { name: "data_validation", description: "Add or clear a data-validation rule on a range — a dropdown list (e.g. Yes/No) or a numeric range restriction (e.g. a stake must be 0-100%). Use this on Tier 0 / manual-input cells so an invalid value is caught immediately instead of silently breaking a downstream formula.", parameters: { type: "object", properties: { action: { type: "string", enum: ["add", "clear"] }, range: { type: "string", description: "Target range, e.g. \"B5\" or \"Sheet2!B5:B10\"." }, type: { type: "string", enum: ["list", "decimal", "whole_number"], description: "Required for action=\"add\"." }, list_values: { type: "array", items: { type: "string" }, description: "For type=\"list\" — the allowed values, e.g. [\"Yes\", \"No\"]." }, min: { type: "number", description: "For type=\"decimal\"/\"whole_number\" — minimum allowed value, e.g. 0 for a 0-20% holding discount STORED AS A FRACTION (0 to 0.2), not 0-20." }, max: { type: "number", description: "For type=\"decimal\"/\"whole_number\" — maximum allowed value, matching the SAME fraction-vs-whole-number convention as the cell's own number format." }, error_message: { type: "string", description: "Message shown if the user enters an invalid value." } }, required: ["action", "range"] } } },
+        { type: "function", function: { name: "print_setup", description: "Set print layout for a sheet — orientation, fit-to-page-width scaling, repeating title rows, and a page-number footer. Use this once a sheet is finished, so a multi-page model prints legibly instead of Excel's cramped portrait default.", parameters: { type: "object", properties: { sheet: { type: "string", description: "Sheet name. Omit to use the active sheet." }, orientation: { type: "string", enum: ["Portrait", "Landscape"] }, fit_to_width: { type: "boolean", description: "Scale the sheet to fit on one page WIDE — it can still print tall across several pages, just never wide." }, title_rows: { type: "string", description: "Rows to repeat on every printed page, in Excel's own absolute range syntax, e.g. \"$1:$2\" for the first two rows." }, page_numbers: { type: "boolean", description: "Add a \"Page X of Y\" footer." } } } } },
         { type: "function", function: { name: "named_ranges", description: "Manage named ranges — lets you (and the AI) refer to \"WACC\" instead of a guessed cell address. Deleting a name asks for confirmation first since any formula referencing it by name would break.", parameters: { type: "object", properties: { action: { type: "string", enum: ["add", "update", "delete", "list"] }, name: { type: "string", description: "The named range's name. Required for add/update/delete." }, reference: { type: "string", description: "Cell/range reference for add/update, e.g. \"Sheet1!$B$8\" or \"='Assumptions'!$B$8\"." }, scope: { type: "string", description: "Optional sheet name to scope the name to that sheet instead of the whole workbook." } }, required: ["action"] } } },
         { type: "function", function: { name: "autofit", description: "Auto-fit column widths and/or row heights to their ACTUAL content — the reliable way to size columns, since Excel computes the width itself instead of you guessing a column_width number in format_cells (a common, easy mistake: that property's unit is POINTS, not the 'characters' unit Excel's own column-width dialog shows, so a guessed number is often far too small and truncates the numbers). Call this after writing a new sheet or table, and prefer it over format_cells' column_width/row_height unless you deliberately need several columns at one IDENTICAL width.", parameters: { type: "object", properties: { range: { type: "string", description: "Range/sheet to auto-fit, e.g. \"A1:F1\" or \"Sheet2!A:F\". Omit to auto-fit the active sheet's whole used range." }, columns: { type: "boolean", description: "Auto-fit column widths. Default true." }, rows: { type: "boolean", description: "Auto-fit row heights. Default true." } } } } },
         { type: "function", function: { name: "tables", description: "Convert a range into a proper Excel Table (sortable/filterable, with structured references) — use when the user asks to make a range \"a proper table,\" or wants to sort a range that already is one. \"delete\" only removes the Table wrapper (filters/styling) — the underlying data is left exactly as-is, same as Excel's own \"Convert to Range.\"", parameters: { type: "object", properties: { action: { type: "string", enum: ["create", "sort", "rename", "delete"] }, range: { type: "string", description: "Source range for action=\"create\", e.g. \"A1:E20\" or \"Sheet1!A1:E20\"." }, has_headers: { type: "boolean", description: "Whether the first row is a header row. Default true." }, name: { type: "string", description: "Table name — assigned name for create, or the target table's current name for sort/rename/delete." }, new_name: { type: "string", description: "New name, for action=\"rename\"." }, sort_column: { type: "number", description: "0-indexed column within the table to sort by, for action=\"sort\". Default 0." }, sort_ascending: { type: "boolean", description: "Sort ascending. Default true." } }, required: ["action"] } } },
@@ -22371,10 +22380,57 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `   find and fix the actual error — never adjust a check row's own formula to make it read\n` +
         `   zero.\n` +
         `6. Once it's clean, hide the sheet (modify_structure, hide_sheet) — it's meant to be kept\n` +
-        `   for traceability, not shown to the user as the deliverable.\n` +
-        `7. Report back plainly: the ground-truth sheet is built and its integrity checks pass (or\n` +
-        `   don't — say which). Make clear this hidden sheet is NOT the finished, presentable model\n` +
-        `   — that part of the feature isn't built yet.\n` +
+        `   for traceability, not shown to the user as the deliverable. Hidden does not mean\n` +
+        `   unreachable: a formula on another sheet can still reference it freely, which is exactly\n` +
+        `   what the FINAL SHEETS section below does.\n\n` +
+        `FINAL SHEETS (only after the ground-truth sheet is built, verified, and hidden)\n` +
+        `Build Segment Build, P&L, Balance Sheet, Cash Flow, DCF, Sensitivity, and Segment ROIC (one\n` +
+        `sheet each) — the polished, user-facing version. No SOTP sheet yet (still deferred). Cover\n` +
+        `and Summary, and the full 28-row Checks sheet, are also not built yet — don't create them.\n` +
+        `1. Each final sheet gets its OWN formulas, written again from Inputs/FM Assumptions using\n` +
+        `   the SAME rules as the ground-truth sheet (step 3 above) — never a cross-sheet reference\n` +
+        `   INTO "_FM_GroundTruth" for a headline number, and never a copy-pasted value out of it.\n` +
+        `   The point of building it twice is to catch a mistake in either pass; referencing one\n` +
+        `   from the other would defeat that.\n` +
+        `2. Presentation, on every final sheet:\n` +
+        `   - Navy (#173760) title band, white bold text, with a hyperlink back to a cell named\n` +
+        `     "Cover" (even though the Cover sheet itself doesn't exist yet in this version — link\n` +
+        `     it to A1 of whichever sheet you built first, so the convention is in place).\n` +
+        `   - Text colour: blue (#1155CC) for a hard-coded input, black for a formula referencing\n` +
+        `     the SAME sheet, green (#38761D) for a formula linking ANOTHER sheet. Yellow fill\n` +
+        `     (#FFF2CC) on key-lever/Tier-0 cells.\n` +
+        `   - Use named_ranges to create defined names for the headline cells you write: Price,\n` +
+        `     Shares, RiskFree, ERP, ValuationDate, TerminalGrowth, HoldingDiscount, WACC_Point,\n` +
+        `     DCF_ValuePerShare (SOTP_ValuePerShare only once SOTP exists).\n` +
+        `   - Set each sheet's tab colour with modify_structure's set_tab_color action: green for\n` +
+        `     the statement sheets (Segment Build, P&L, Balance Sheet, Cash Flow, Segment ROIC),\n` +
+        `     purple for valuation sheets (DCF, Sensitivity).\n` +
+        `   - Conditional formats (conditional_format): red for a check row that isn't 0, red for\n` +
+        `     negative upside, "BELOW WACC" rows on Segment ROIC in red, a red-white-green colour\n` +
+        `     scale on the Sensitivity grid.\n` +
+        `   - Data validation (data_validation) on every Tier-0/manual cell you reference here —\n` +
+        `     a list of Yes/No where that's the shape, a decimal range (e.g. 0 to 0.2) for a\n` +
+        `     percentage-shaped one.\n` +
+        `   - Finish each sheet with print_setup: Landscape, fit_to_width:true, title_rows covering\n` +
+        `     its own header band, and page_numbers:true.\n` +
+        `   - autofit every sheet before considering it done, same house-style rule as the rest of\n` +
+        `     this chat feature.\n` +
+        `3. Reproduction check (required, not optional): for every final-sheet cell that has a\n` +
+        `   counterpart on "_FM_GroundTruth", add a row — on the SAME final sheet, in an area\n` +
+        `   clearly labelled "Reproduction check" — with a formula literally subtracting the\n` +
+        `   ground-truth cell from the final cell (e.g. \"='_FM_GroundTruth'!C12-C12\"). These rows\n` +
+        `   are temporary scaffolding for THIS version (a real Checks sheet absorbs them once it\n` +
+        `   exists, in a later version) — keep them, don't skip adding them to save time.\n` +
+        `4. Call recalculate_and_check on the WHOLE workbook (omit sheet_name), then audit_workbook\n` +
+        `   the same way, with tolerance 1 for amount-shaped reproduction-check rows and tolerance\n` +
+        `   0.0001 for rate/percentage-shaped ones (call it twice, once per tolerance, if it can't\n` +
+        `   take a per-row tolerance in one call). Every reproduction-check row must come back\n` +
+        `   inside tolerance. A row outside tolerance means one of the two passes has a real\n` +
+        `   mistake — find and fix it in whichever sheet is wrong (check the ground-truth sheet's\n` +
+        `   own logic too; it is not automatically the correct one just because it was built first).\n` +
+        `5. Report back plainly: which final sheets were built, that every reproduction-check row is\n` +
+        `   inside tolerance (or isn't — say which and why), and that this is still not the fully\n` +
+        `   finished deliverable — no Cover/Summary, no SOTP, no Checks sheet yet in this version.\n` +
         `=== END FINANCIAL MODEL MODE ===`;
 
     // The checkpoint tool itself — gather-stage-only, offered ONLY on an fmMode turn (see
@@ -24393,6 +24449,75 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         }
     }
 
+    // Excel JS API shape confirmed against node_modules/@types/office-js/index.d.ts directly
+    // (DataValidationRule/BasicDataValidation/ListDataValidation/DataValidationErrorAlert) rather
+    // than from memory — in particular the operator enum here is "GreaterThanOrEqualTo" (ending
+    // "To"), NOT conditional_format's own "GreaterThanOrEqual" a few lines up; the two tools sit on
+    // genuinely different Office.js enums despite reading almost identically.
+    async function toolDataValidation(p) {
+        if (!p || !p.range) return { error: "range is required" };
+        try {
+            let fullAddr;
+            await Excel.run(async (ctx) => {
+                const { sheet, range } = chatGetRangeAndSheet(ctx, p.range);
+                sheet.load("name");
+                range.load("address");
+                await ctx.sync();
+                fullAddr = chatQualifiedAddress(sheet.name, range.address);
+
+                if (p.action === "clear") {
+                    range.dataValidation.clear();
+                    await ctx.sync();
+                    return;
+                }
+
+                if (p.type === "list") {
+                    const values = Array.isArray(p.list_values) ? p.list_values.map((v) => String(v || "")).filter(Boolean) : [];
+                    if (!values.length) throw new Error('list_values is required for type="list"');
+                    range.dataValidation.rule = { list: { inCellDropDown: true, source: values.join(",") } };
+                } else if (p.type === "decimal" || p.type === "whole_number") {
+                    if (typeof p.min !== "number" || typeof p.max !== "number") throw new Error('min and max are required for type="decimal"/"whole_number"');
+                    const key = p.type === "decimal" ? "decimal" : "wholeNumber";
+                    range.dataValidation.rule = { [key]: { formula1: p.min, formula2: p.max, operator: "Between" } };
+                } else {
+                    throw new Error('type must be "list", "decimal", or "whole_number" for action="add"');
+                }
+                if (p.error_message) {
+                    range.dataValidation.errorAlert = { showAlert: true, style: "Stop", message: String(p.error_message), title: "Invalid value" };
+                }
+                await ctx.sync();
+            });
+            return { ok: true, address: fullAddr, action: p.action };
+        } catch (e) {
+            return { error: String(e.message || e) };
+        }
+    }
+
+    // pageLayout's own API (orientation/zoom/setPrintTitleRows/headersFooters.defaultForAllPages)
+    // confirmed the same way — against the real .d.ts, not from memory. zoom must be set as ONE
+    // plain object (x.zoom = {...}), never by assigning its own sub-properties one at a time — the
+    // type definition's own remark on PageLayoutZoomOptions says so explicitly.
+    async function toolPrintSetup(p) {
+        p = p || {};
+        try {
+            let sheetName;
+            await Excel.run(async (ctx) => {
+                const sheet = p.sheet ? ctx.workbook.worksheets.getItem(p.sheet) : ctx.workbook.worksheets.getActiveWorksheet();
+                sheet.load("name");
+                const pl = sheet.pageLayout;
+                if (p.orientation) pl.orientation = p.orientation;
+                if (p.fit_to_width) pl.zoom = { scale: null, horizontalFitToPages: 1, verticalFitToPages: null };
+                if (p.title_rows) pl.setPrintTitleRows(String(p.title_rows));
+                if (p.page_numbers) pl.headersFooters.defaultForAllPages.centerFooter = "Page &P of &N";
+                await ctx.sync();
+                sheetName = sheet.name;
+            });
+            return { ok: true, sheet: sheetName };
+        } catch (e) {
+            return { error: String(e.message || e) };
+        }
+    }
+
     // Charts are visible work, so removing them is gated like the other deletes.
     const CHAT_STRUCTURE_DESTRUCTIVE = new Set(["delete_row", "delete_column", "delete_sheet", "delete_chart", "delete_all_charts"]);
     async function toolModifyStructure(p) {
@@ -24517,6 +24642,21 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                         getSheet().visibility = "Visible";
                         await ctx.sync();
                         result = { message: `Unhid sheet "${p.sheet}"` };
+                        break;
+                    }
+                    // A third tool gap found (and closed) alongside data_validation/print_setup
+                    // while building out the financial-model plan's full §3.7 presentation
+                    // standard (tab colours by sheet type) — Worksheet.tabColor is a real,
+                    // already-used Excel.js property elsewhere in this file (the ribbon AI
+                    // Financial Model builder sets it directly), just never exposed as a chat
+                    // tool before. Added here rather than as a fourth standalone tool since it's
+                    // a single sheet-level property, the same shape as rename/hide/unhide above.
+                    case "set_tab_color": {
+                        if (!p.sheet) throw new Error("sheet is required for set_tab_color");
+                        if (!p.tab_color) throw new Error("tab_color is required for set_tab_color");
+                        getSheet().tabColor = p.tab_color;
+                        await ctx.sync();
+                        result = { message: `Set the tab colour of "${p.sheet}" to ${p.tab_color}` };
                         break;
                     }
                     default: throw new Error(`Unknown action "${p.action}"`);
@@ -24749,6 +24889,8 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
             case "format_cells": return `Formatting ${args.range}`;
             case "create_chart": return `Creating chart from ${args.source_range}`;
             case "conditional_format": return args.action === "clear" ? `Clearing conditional formatting on ${args.range}` : `Adding conditional formatting to ${args.range}`;
+            case "data_validation": return args.action === "clear" ? `Clearing data validation on ${args.range}` : `Adding data validation to ${args.range}`;
+            case "print_setup": return args.sheet ? `Setting up print layout for "${args.sheet}"` : "Setting up print layout";
             case "autofit": return args.range ? `Auto-fitting ${args.range}` : "Auto-fitting the active sheet";
             case "tables": return `${(args.action || "").replace(/^./, c => c.toUpperCase())} table${args.name ? ` "${args.name}"` : ""}`;
             case "comments": return `${(args.action || "").replace(/^./, c => c.toUpperCase())} comment${args.cell ? ` at ${args.cell}` : ""}`;
@@ -24783,6 +24925,8 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
             case "format_cells": return toolFormatCells(args);
             case "create_chart": return toolCreateChart(args);
             case "conditional_format": return toolConditionalFormat(args);
+            case "data_validation": return toolDataValidation(args);
+            case "print_setup": return toolPrintSetup(args);
             case "modify_structure": return toolModifyStructure(args);
             case "named_ranges": return toolNamedRanges(args);
             case "autofit": return toolAutofit(args);
