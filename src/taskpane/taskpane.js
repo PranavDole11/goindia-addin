@@ -22457,20 +22457,103 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `   counterpart on "_FM_GroundTruth", add a row — on the SAME final sheet, in an area\n` +
         `   clearly labelled "Reproduction check" — with a formula literally subtracting the\n` +
         `   ground-truth cell from the final cell (e.g. \"='_FM_GroundTruth'!C12-C12\"). These rows\n` +
-        `   are temporary scaffolding for THIS version (a real Checks sheet absorbs them once it\n` +
-        `   exists, in a later version) — keep them, don't skip adding them to save time.\n` +
+        `   are now absorbed into the formal Checks sheet (below) once it's built — keep adding\n` +
+        `   them here for now regardless, don't skip them to save time; they get cleaned up in\n` +
+        `   step 4 of CHECKS SHEET below, not deleted early.\n` +
         `4. Call recalculate_and_check on the WHOLE workbook (omit sheet_name), then audit_workbook\n` +
         `   the same way, with tolerance 1 for amount-shaped reproduction-check rows and tolerance\n` +
         `   0.0001 for rate/percentage-shaped ones (call it twice, once per tolerance, if it can't\n` +
         `   take a per-row tolerance in one call). Every reproduction-check row must come back\n` +
         `   inside tolerance. A row outside tolerance means one of the two passes has a real\n` +
         `   mistake — find and fix it in whichever sheet is wrong (check the ground-truth sheet's\n` +
-        `   own logic too; it is not automatically the correct one just because it was built first).\n` +
-        `5. Report back plainly: which final sheets were built (including whether SOTP applied and\n` +
-        `   was built), that every reproduction-check row is inside tolerance (or isn't — say which\n` +
-        `   and why), the SOTP-vs-DCF reconciliation result if SOTP was built, and that this is\n` +
-        `   still not the fully finished deliverable — no Cover/Summary, no Checks sheet yet in\n` +
-        `   this version.\n` +
+        `   own logic too; it is not automatically the correct one just because it was built first).\n\n` +
+        `CHECKS SHEET (A7's 28-row table — rows 22-27 only if you built SOTP, row 28 always)\n` +
+        `Most of what this table reports was already computed somewhere in steps 3-4 above — this\n` +
+        `sheet's job is to surface it as one reviewable table with a PASS/FLAG label, not to\n` +
+        `recompute it a third way. One row each: Check | Value (a formula, not a typed number) |\n` +
+        `PASS/FLAG | Rule.\n` +
+        `1. Forecast BS balances = 0 (from Balance Sheet's own check row). 2. Historical BS ties to\n` +
+        `   reported totals = 0. 3. Historical assets = liabilities + equity = 0. 4. CF closing\n` +
+        `   cash = BS cash = 0 (from Cash Flow's own check row). 5. Rebuilt PAT ties to reported =\n` +
+        `   0. 6. Segment actuals reconcile to structured EBITDA = 0 (from Segment Build). 7.\n` +
+        `   Halves add to the reported full year = 0. 8. Cash never negative (MIN across all\n` +
+        `   years >= 0). Integrity checks 1-8 must ALL show PASS before you call this done — if\n` +
+        `   any FLAGs, go back and fix the real error in whichever sheet it traces to, the same\n` +
+        `   rule as the reproduction checks above.\n` +
+        `9. HARD: terminal growth < long-run nominal GDP growth (gap > 0). 10. HARD: WACC -\n` +
+        `   terminal growth >= 3pp. 11. HARD: capex > D&A in every year revenue grows (min ratio\n` +
+        `   > 1). 12. HARD: 0 < g/RONIC < 1. These four are hard constraints on the assumptions\n` +
+        `   themselves (A3's own cost-of-capital rules) — a FLAG here means an assumption was\n` +
+        `   wrong, not a build bug; if one flags, the checkpoint should arguably not have been\n` +
+        `   confirmed with that value, but don't silently change a user-confirmed assumption now —\n` +
+        `   report the FLAG plainly instead.\n` +
+        `13. Blended core-segment post-tax ROIC vs point WACC — show the spread; FLAG (don't\n` +
+        `    fail) if negative. 14. Net debt / EBITDA vs the rating-implied trigger (<1x AAA, 1-2x\n` +
+        `    AA, 2-3x A, >3x BBB, or the rating's own disclosed covenant if you have it) — FLAG if\n` +
+        `    over. 15. Remaining-period vs reported-period growth gap <= 15pp, or the checkpoint's\n` +
+        `    own reasoning already explained a larger one. 16. Current-FY EBITDA vs consensus,\n` +
+        `    within 5%. 17. Next-FY EPS vs consensus, within 10%. 18. Terminal value's share of\n` +
+        `    DCF EV < 75%. 19. Risk-free rate freshness <= 30 days old (from its own as-of date on\n` +
+        `    Inputs). 20. Point beta inside the measured low-high range. 21. NCI deduction and the\n` +
+        `    holding discount are separate bridge steps — record "Yes" (true by construction, per\n` +
+        `    step (h) above). FLAGs on 13-21 are reported, never silently patched.\n` +
+        `22-27 (ONLY if you built SOTP — omit these 6 rows entirely otherwise, don't show them as\n` +
+        `    N/A): 22. Segment LTM EBITDA including Others = consolidated LTM EBITDA (0). 23.\n` +
+        `    Implied outside-investor share vs the reported NCI share of PAT, gap <= 4pp (from\n` +
+        `    step (j)'s own stake-calibration check). 24. At least 2 peers per segment (1 is\n` +
+        `    allowed but FLAGs). 25. Every Tier 0 stake is marked verified — "Yes", else FLAG and\n` +
+        `    name which segment's stake is still unverified. 26. EV gap to the DCF fully explained\n` +
+        `    by segment gaps (0 — from step (j)'s own required reconciliation). 27. SOTP vs DCF\n` +
+        `    value per share within 25%, OR the one-sentence reconciliation explanation from step\n` +
+        `    (j) is quoted here so a reviewer reads it before judging the gap as a problem.\n` +
+        `28. (ALWAYS applies, SOTP or not): record whether the announcements scan from the\n` +
+        `    balance-sheet date to the valuation date actually happened back in the gather stage —\n` +
+        `    "Yes" with each value-moving item you found listed (or "none found"), or "No" naming\n` +
+        `    what couldn't be read. This is a plain Yes/No + note, not a numeric formula — it's\n` +
+        `    recording whether a PROCESS step happened, not reconciling a number.\n` +
+        `1. Build this table (navy band, tab colour red, same presentation rules as the other final\n` +
+        `   sheets). Conditional-format: green fill on PASS, amber/red on FLAG.\n` +
+        `2. Build the CONSOLIDATED reproduction-check section here too — one row per final-sheet\n` +
+        `   headline cell vs. its "_FM_GroundTruth" counterpart (the same subtraction-formula\n` +
+        `   convention from FINAL SHEETS step 3), gathered from every final sheet (Segment Build,\n` +
+        `   P&L, Balance Sheet, Cash Flow, DCF, Sensitivity, Segment ROIC, SOTP if built) into ONE\n` +
+        `   place.\n` +
+        `3. Call audit_workbook on the whole workbook again and confirm every row here — the 28\n` +
+        `   (or 22, without SOTP) check rows AND the consolidated reproduction-check rows — is\n` +
+        `   PASS/inside tolerance, or is a FLAG you can name and explain.\n` +
+        `4. NOW clean up: go back to each final sheet and clear/delete its own OWN "Reproduction\n` +
+        `   check" scaffolding block (the one FINAL SHEETS step 3 had you add) — the Checks sheet\n` +
+        `   is the one place that content lives now, so leaving it duplicated on both would just\n` +
+        `   be confusing, not extra-safe.\n\n` +
+        `COVER SHEET\n` +
+        `A navy title band, then a hyperlinked list of every sheet you built (in the order: Cover,\n` +
+        `Summary, Inputs, Input Review, FM Assumptions, Segment Build, P&L, Balance Sheet, Cash\n` +
+        `Flow, DCF, SOTP if built, Sensitivity, Segment ROIC, Checks), plus a small "results at a\n` +
+        `glance" block showing Price, DCF_ValuePerShare (low/point/high), and SOTP_ValuePerShare if\n` +
+        `built — read via the defined names you already created, not retyped. Tab colour navy.\n\n` +
+        `SUMMARY SHEET\n` +
+        `1. The run card: value per share by method (DCF at low/point/high beta, the sensitivity\n` +
+        `   band's own min/max, the SOTP grid's own min/max if built, street consensus target, and\n` +
+        `   the 52-week range) vs. the current price. SOTP vs DCF side by side if both exist.\n` +
+        `2. Key financials (revenue, EBITDA, PAT) for the last reported year and the first forecast\n` +
+        `   year, as formulas linking P&L.\n` +
+        `3. The 5 assumptions that move value most — reuse whichever drivers you marked\n` +
+        `   key_lever:true at the checkpoint; link each to its own cell on FM Assumptions, don't\n` +
+        `   retype the value.\n` +
+        `4. Model health: a one-line rollup of the Checks sheet (e.g. "8/8 integrity checks PASS;\n` +
+        `   2 FLAGs" with what they are), linking to the Checks sheet's own cells, not retyped.\n` +
+        `5. The conflicts list from the checkpoint (reasonableness/conflicting-evidence content),\n` +
+        `   summarised in a few lines.\n` +
+        `6. Three charts (create_chart): (a) a value-per-share-by-method "football field" — one bar\n` +
+        `   or marker per method from step 1 above; (b) revenue and EBITDA, last reported year plus\n` +
+        `   every forecast year; (c) SOTP value per share by segment, ONLY if SOTP was built.\n` +
+        `7. Navy band, tab colour navy, print_setup and autofit like every other sheet.\n\n` +
+        `5. Report back to the user in a short final message — this IS the finished deliverable now\n` +
+        `   (no more "not built yet" caveats): the DCF value-per-share range vs. the current price\n` +
+        `   (and the SOTP value, side by side, if built), the five assumptions that move value\n` +
+        `   most, any data gaps or conflicting evidence from the checkpoint, how it compares to\n` +
+        `   street consensus, and the Checks sheet's own health rollup (integrity checks all PASS,\n` +
+        `   or name what FLAGged and why).\n` +
         `=== END FINANCIAL MODEL MODE ===`;
 
     // The checkpoint tool itself — gather-stage-only, offered ONLY on an fmMode turn (see
@@ -25401,11 +25484,13 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
             const convo = [{ role: "system", content: system }, ...rawWindow()];
             // fmMode-scoped per Architecture decision 7 — the write stage builds BOTH the hidden
             // ground-truth sheet and the final presentation sheets, roughly double the
-            // formula-writing volume of an ordinary edit. Raised again in Phase 5 (80 -> 110) for
-            // the SOTP block's own extra compute/build volume on BOTH passes (peer multiples,
-            // stake calibration, the bridge, the required DCF reconciliation, a second 5x5
-            // sensitivity grid) — still a placeholder; tune from a real multi-segment run.
-            const MAX_TOOL_ITERS = fmMode ? 110 : 30;
+            // formula-writing volume of an ordinary edit. Raised in Phase 5 (80 -> 110) for SOTP's
+            // own extra compute/build volume (peer multiples, stake calibration, the bridge, the
+            // required DCF reconciliation, a second 5x5 sensitivity grid), and once more in Phase
+            // 6 (110 -> 130) for the Checks/Cover/Summary sheets, 3 charts, and the per-sheet
+            // reproduction-check cleanup pass — still a placeholder; tune from a real,
+            // full-scope (SOTP-included) multi-segment run, the last phase to actually do so.
+            const MAX_TOOL_ITERS = fmMode ? 130 : 30;
             for (let iter = 0; iter < MAX_TOOL_ITERS; iter++) {
                 // A Stop during a long tool call should not be followed by one more model call.
                 if (abortController.signal.aborted) break;
