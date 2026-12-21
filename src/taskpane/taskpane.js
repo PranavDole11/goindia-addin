@@ -6362,11 +6362,38 @@ function applyRibbonView() {
                             // selection, or one with no metric picked yet, keeps the full list.
                             const includeAnnual = !metricsInPlay.length || !metricsInPlay.every(dtFnV4IsQuarterlyOnlyMetric);
                             const includeQuarterly = !metricsInPlay.length || !metricsInPlay.every(dtFnV4IsAnnualOnlyMetric);
-                            const currentYear = new Date().getFullYear();
+                            // Live bug: this used to push BOTH the annual entry and all 4 quarters
+                            // for `currentYear + 1` unconditionally — on today's date (whatever that
+                            // is when this runs), that is next fiscal year's suggestions, including
+                            // ones that haven't even happened yet (e.g. in December, "Q4 FY<next>"
+                            // is still 3+ months in the future — the April-March fiscal year this
+                            // app uses means Q4 of the FY that STARTED this April doesn't even
+                            // BEGIN until next January; see QUARTER_MONTH_BY_NO's own comment on
+                            // that mapping). Offering a period that cannot possibly have data yet
+                            // reads as the list being wrong, not just incomplete — reported live as
+                            // "why is there a 2027 option" / "Q4 FY27 hasn't even arrived".
+                            // Fixed: every candidate is now checked against the SAME fiscal
+                            // quarter-end calendar this app already resolves a typed period
+                            // against (QUARTER_MONTH_BY_NO + the Q4-shares-the-FY's-own-year rule
+                            // literalPeriodValue uses) and dropped if that quarter/year hasn't
+                            // ended yet as of right now. An annual entry's own "ended" check is
+                            // just its Q4's — the fiscal year's last quarter IS the fiscal year's
+                            // own close.
+                            const now = new Date();
+                            const fiscalQuarterEndDate = (fiscalYear, quarterNo) => {
+                                const calendarYear = quarterNo === 4 ? fiscalYear : fiscalYear - 1;
+                                const monthIndex = { 1: 5, 2: 8, 3: 11, 4: 2 }[quarterNo]; // Jun/Sep/Dec/Mar, 0-based
+                                return new Date(calendarYear, monthIndex + 1, 0, 23, 59, 59, 999); // day 0 of next month = last day of this one
+                            };
+                            const currentYear = now.getFullYear();
                             for (let i = 0; i < 7; i++) {
                                 const y = currentYear + 1 - i;
-                                if (includeAnnual) out.push(String(y));
-                                if (includeQuarterly) for (let q = 4; q >= 1; q--) out.push(`Q${q} FY${y}`);
+                                if (includeAnnual && now >= fiscalQuarterEndDate(y, 4)) out.push(String(y));
+                                if (includeQuarterly) {
+                                    for (let q = 4; q >= 1; q--) {
+                                        if (now >= fiscalQuarterEndDate(y, q)) out.push(`Q${q} FY${y}`);
+                                    }
+                                }
                             }
                             return out;
                         }
