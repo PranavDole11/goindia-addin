@@ -8930,54 +8930,78 @@ function applyRibbonView() {
                     dtFnV4RenderGridEndCell();
                 });
                 dtV4GridInsertBtnEl.addEventListener("click", async () => {
-                    // Reported live: Apply said "5 of 156" and Insert wrote only the 5 shown — the
-                    // preview's own row cap (DT_V4_FILTER_ROWS_INTO_GRID) is a rendering limit on
-                    // the LIVE table, never a cap on what actually gets written. Swap the full
-                    // matched/ticked set in for JUST the spec/opts build below, then restore —
-                    // the on-screen preview itself must stay exactly as it was, untouched.
-                    const fullEntities = dtFnV4GridFullFilteredEntities();
-                    const restoreEntities = dtFnV4State.gridEntities;
-                    if (fullEntities) dtFnV4State.gridEntities = fullEntities.concat([""]);
-                    // F&O (json_shape.fields): dtFnV4GridOptsFor's own periodsAvailableForRow reads
-                    // dtFnV4ContractPeriodsResolved SYNCHRONOUSLY, which is only ever warmed as a
-                    // side effect of the periods dropdown actually having been opened for a given
-                    // contract (dtFnV4GetAxisCandidates's own "periods" branch). A contract added
-                    // without that dropdown ever being opened for it (e.g. the period was already
-                    // set before this contract was added) left the cache cold — a genuine period
-                    // mismatch then sailed straight through as "unknown, don't block" and wrote a
-                    // formula that failed at Excel-evaluation time instead of blanking the cell.
-                    // Confirmed live: "No match for that metric/period (traversal stopped at a
-                    // 'get' step)." Awaiting every picked contract's own period fetch here — right
-                    // before the spec/opts (and their periodsAvailableForRow closure) get built —
-                    // guarantees the cache is warm for every contract actually in play, so the
-                    // blank-cell safety net can never be silently skipped just because of timing.
-                    const activeEntry = dtFnEntityDefsByName.get(dtFnActiveEntityType);
-                    if (activeEntry && activeEntry.json_shape && Array.isArray(activeEntry.json_shape.fields)) {
-                        await Promise.all(dtFnV4GridFilledFor("entities").map((instrumentName) =>
-                            dtFnV4LoadContractPeriods(activeEntry, instrumentName).catch(() => {})));
-                    }
-                    const spec = dtFnV4GridSpec();
-                    const opts = spec ? dtFnV4GridOptsFor(spec) : null;
-                    if (fullEntities) dtFnV4State.gridEntities = restoreEntities;
-
-                    dtV4GridStatusEl.style.display = "none";
-                    if (!spec) {
-                        dtV4GridStatusEl.className = "fb-status err";
-                        dtV4GridStatusEl.textContent = "Add values for companies, metrics, and a period before inserting.";
-                        dtV4GridStatusEl.style.display = "block";
-                        return;
-                    }
+                    // Reported live: nothing told the user an insert was even in progress between
+                    // the click and the "✓ Wrote…" message showing up — on a big grid, or an F&O
+                    // table whose period warm-up below has real network fetches to make, that gap
+                    // can run several seconds with the button looking exactly as it had before the
+                    // click, reading as "nothing happened" rather than "still working". Swapped
+                    // for a spinner + label for the ENTIRE click-to-message window (not just the
+                    // dtFnV4Insert call itself — the period warm-up a few lines down is already
+                    // part of "inserting" from the user's own point of view), restored in the
+                    // finally below on every exit path — the early "Add values…" validation
+                    // return, a successful insert, OR a thrown error — so the button can never get
+                    // stuck mid-spin.
+                    const dtV4GridInsertBtnOriginalHtml = dtV4GridInsertBtnEl.innerHTML;
+                    dtV4GridInsertBtnEl.disabled = true;
+                    dtV4GridInsertBtnEl.classList.add("dt-v4-btn-busy");
+                    dtV4GridInsertBtnEl.innerHTML = `<span class="dt-v4-btn-spinner" aria-hidden="true"></span>Inserting…`;
                     try {
-                        const res = await dtFnV4Insert({
-                            kind: "grid",
-                            opts,
-                            startCell: dtV4GridStartCellInputEl.value.trim(),
-                        });
-                        dtV4GridStatusEl.className = `fb-status ${res.ok ? "ok" : "err"}`;
-                        dtV4GridStatusEl.textContent = res.message;
-                        dtV4GridStatusEl.style.display = "block";
-                    } catch (e) {
-                        dtV4GridStatusEl.className = "fb-status err"; dtV4GridStatusEl.textContent = e.message || "Insert failed."; dtV4GridStatusEl.style.display = "block";
+                        // Reported live: Apply said "5 of 156" and Insert wrote only the 5 shown —
+                        // the preview's own row cap (DT_V4_FILTER_ROWS_INTO_GRID) is a rendering
+                        // limit on the LIVE table, never a cap on what actually gets written. Swap
+                        // the full matched/ticked set in for JUST the spec/opts build below, then
+                        // restore — the on-screen preview itself must stay exactly as it was,
+                        // untouched.
+                        const fullEntities = dtFnV4GridFullFilteredEntities();
+                        const restoreEntities = dtFnV4State.gridEntities;
+                        if (fullEntities) dtFnV4State.gridEntities = fullEntities.concat([""]);
+                        // F&O (json_shape.fields): dtFnV4GridOptsFor's own periodsAvailableForRow
+                        // reads dtFnV4ContractPeriodsResolved SYNCHRONOUSLY, which is only ever
+                        // warmed as a side effect of the periods dropdown actually having been
+                        // opened for a given contract (dtFnV4GetAxisCandidates's own "periods"
+                        // branch). A contract added without that dropdown ever being opened for it
+                        // (e.g. the period was already set before this contract was added) left
+                        // the cache cold — a genuine period mismatch then sailed straight through
+                        // as "unknown, don't block" and wrote a formula that failed at
+                        // Excel-evaluation time instead of blanking the cell. Confirmed live: "No
+                        // match for that metric/period (traversal stopped at a 'get' step)."
+                        // Awaiting every picked contract's own period fetch here — right before
+                        // the spec/opts (and their periodsAvailableForRow closure) get built —
+                        // guarantees the cache is warm for every contract actually in play, so the
+                        // blank-cell safety net can never be silently skipped just because of
+                        // timing.
+                        const activeEntry = dtFnEntityDefsByName.get(dtFnActiveEntityType);
+                        if (activeEntry && activeEntry.json_shape && Array.isArray(activeEntry.json_shape.fields)) {
+                            await Promise.all(dtFnV4GridFilledFor("entities").map((instrumentName) =>
+                                dtFnV4LoadContractPeriods(activeEntry, instrumentName).catch(() => {})));
+                        }
+                        const spec = dtFnV4GridSpec();
+                        const opts = spec ? dtFnV4GridOptsFor(spec) : null;
+                        if (fullEntities) dtFnV4State.gridEntities = restoreEntities;
+
+                        dtV4GridStatusEl.style.display = "none";
+                        if (!spec) {
+                            dtV4GridStatusEl.className = "fb-status err";
+                            dtV4GridStatusEl.textContent = "Add values for companies, metrics, and a period before inserting.";
+                            dtV4GridStatusEl.style.display = "block";
+                            return;
+                        }
+                        try {
+                            const res = await dtFnV4Insert({
+                                kind: "grid",
+                                opts,
+                                startCell: dtV4GridStartCellInputEl.value.trim(),
+                            });
+                            dtV4GridStatusEl.className = `fb-status ${res.ok ? "ok" : "err"}`;
+                            dtV4GridStatusEl.textContent = res.message;
+                            dtV4GridStatusEl.style.display = "block";
+                        } catch (e) {
+                            dtV4GridStatusEl.className = "fb-status err"; dtV4GridStatusEl.textContent = e.message || "Insert failed."; dtV4GridStatusEl.style.display = "block";
+                        }
+                    } finally {
+                        dtV4GridInsertBtnEl.classList.remove("dt-v4-btn-busy");
+                        dtV4GridInsertBtnEl.innerHTML = dtV4GridInsertBtnOriginalHtml;
+                        dtV4GridInsertBtnEl.disabled = !dtFnV4GridSpec();
                     }
                 });
                 // Resets the sandbox back to its just-opened shape so the user can lay out a
