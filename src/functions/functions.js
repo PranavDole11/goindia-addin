@@ -80,6 +80,15 @@ const GOINDIASTOCKS_API_TOKEN = process.env.GOINDIASTOCKS_API_TOKEN || "";
 // override that text.
 const FETCHING_PLACEHOLDER = "#FETCHING";
 
+// GIA.ENTITY()'s own equivalent of GET()'s "Data not available" (see getInner's own comment
+// on that exact string) — the entity/metric/period combination is a real, valid thing to ask
+// for, it just has no value on record (a metric that was never scraped for this specific
+// company, an F&O contract-day with no trade, etc.). Every runEntitySteps() "no match at
+// step" case below returns this, with plain:true so entityGetInner doesn't wrap it in the
+// GET_ERROR: prefix that's reserved for actual usage/developer mistakes (bad entity type,
+// missing argument, a registry authoring error) rather than an ordinary data gap.
+const ENTITY_NO_MATCH_MESSAGE = "Fetch Error: Data not available";
+
 const BASIC_INFO_TABLE = "GIAStock_Data.dbo.basic_info";
 // get()'s own table/column arguments are attacker-controllable text that ends up straight in raw
 // SQL (see safeIdentifier + the allowlist check in get() below) — GIAStock_Data.dbo.* is allowed
@@ -1043,7 +1052,7 @@ async function runEntitySteps(entry, seedValues) {
             }
             const key = String(values[step.key_value] || "");
             const found = obj && typeof obj === "object" ? obj[key] : undefined;
-            if (found === undefined || found === null) return { error: `no match at step "${step.name}"` };
+            if (found === undefined || found === null) return { error: ENTITY_NO_MATCH_MESSAGE, plain: true };
             values[step.produces] = found;
             continue;
         }
@@ -1088,14 +1097,14 @@ async function runEntitySteps(entry, seedValues) {
                 // registry-authored) was never going to be found for a company that's already
                 // listed — the feed simply stops carrying it once an IPO moves to the historical
                 // archive. That's a data-coverage gap, not a lookup mistake, so it gets a plain,
-                // end-user-facing explanation instead of the generic "no match at step" GET_ERROR.
+                // end-user-facing explanation instead of the generic ENTITY_NO_MATCH_MESSAGE.
                 if (mappedByPreListingSourceOnly && !mappedByPostListingSource) {
                     return {
                         error: `"${metricNameWanted}" is only tracked while an IPO is upcoming or currently open — it isn't retained once the IPO lists and moves into the historical archive.`,
                         plain: true,
                     };
                 }
-                return { error: `no match at step "${step.name}"` };
+                return { error: ENTITY_NO_MATCH_MESSAGE, plain: true };
             }
             continue;
         }
@@ -1149,7 +1158,7 @@ async function runEntitySteps(entry, seedValues) {
             }
             if (resp && resp.error) return { error: resp.error, plain: true };
             if (!resp || resp.value === undefined || resp.value === null) {
-                return { error: `no match at step "${step.name}"` };
+                return { error: ENTITY_NO_MATCH_MESSAGE, plain: true };
             }
             values[step.produces] = resp.value;
             continue;
@@ -1176,7 +1185,7 @@ async function runEntitySteps(entry, seedValues) {
         const data = await runWalletQuery(sql, `[GIA.ENTITY] ${step.name}`);
         const row = (data.rows || [])[0];
         if (!row || row[0] === null || row[0] === undefined) {
-            return { error: `no match at step "${step.name}"` };
+            return { error: ENTITY_NO_MATCH_MESSAGE, plain: true };
         }
         values[step.produces] = row[0];
     }
