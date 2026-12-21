@@ -1649,6 +1649,51 @@
                         border-radius: 8px; padding: 10px 12px; font-size: 12px; line-height: 1.5;
                         margin-bottom: 12px;
                     }
+
+                    /* Financial-model checkpoint (review_fm_assumptions) — reuses .dz-overlay/
+                       .dz-header/.dz-body/.dz-footer for the same chrome every other modal here
+                       already has, but needs far more room: the full driver table can run 50+ rows
+                       for a multi-segment company (every computed assumption shown, not just the
+                       5-8 highlighted ones — see the implementation plan's own Architecture
+                       decision 4). .fm-checkpoint-box overrides ONLY .dz-box's sizing. */
+                    .fm-checkpoint-box { max-width: 900px; width: 95%; max-height: 92vh; }
+                    .fm-checkpoint-body { padding: 14px 18px; }
+                    .fm-section { margin-bottom: 16px; }
+                    .fm-section-title { font-size: 12.5px; font-weight: 700; color: #173760; margin: 0 0 6px; }
+                    .fm-reasonableness, .fm-conflicts { font-size: 12px; color: #3a4350; line-height: 1.6; }
+                    .fm-conflicts ul { margin: 0; padding-left: 18px; }
+                    .fm-conflicts li { margin-bottom: 4px; }
+                    .fm-tier0-table, .fm-drivers-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+                    .fm-tier0-table th, .fm-drivers-table th {
+                        text-align: left; background: #e8edf3; color: #173760; font-weight: 700;
+                        padding: 6px 8px; border-bottom: 1px solid #d6e0ea; position: sticky; top: 0;
+                    }
+                    .fm-tier0-table td, .fm-drivers-table td {
+                        padding: 6px 8px; border-bottom: 1px solid #eef1f5; vertical-align: top;
+                    }
+                    .fm-drivers-table tr.fm-key-lever { background: #fff2cc; }
+                    .fm-drivers-table tr.fm-key-lever td:first-child { font-weight: 700; color: #8a4b00; }
+                    .fm-driver-segment-header td {
+                        background: #d0d9f0; color: #173760; font-weight: 700; font-size: 11px;
+                        padding: 5px 8px;
+                    }
+                    .fm-tier-badge {
+                        display: inline-block; min-width: 16px; text-align: center; font-size: 10px;
+                        font-weight: 700; border-radius: 4px; padding: 1px 4px;
+                        background: #edf1f6; color: #51607a;
+                    }
+                    .fm-sotp-table { width: 100%; border-collapse: collapse; font-size: 11.5px; margin-top: 6px; }
+                    .fm-sotp-table th { text-align: left; background: #e8edf3; color: #173760; font-weight: 700; padding: 6px 8px; }
+                    .fm-sotp-table td { padding: 6px 8px; border-bottom: 1px solid #eef1f5; }
+                    .fm-sotp-verified-no { color: #b3401f; font-weight: 700; }
+                    .fm-checkpoint-footer { flex-direction: column; align-items: stretch; gap: 8px; padding: 12px 16px; }
+                    .fm-edit-input {
+                        width: 100%; box-sizing: border-box; min-height: 56px; resize: vertical;
+                        border: 1px solid #d6e0ea; border-radius: 8px; padding: 8px 10px;
+                        font-family: Arial, sans-serif; font-size: 12px; color: #2c3744;
+                    }
+                    .fm-edit-input:focus { outline: none; border-color: #7fa3d6; }
+                    .fm-checkpoint-footer-actions { display: flex; justify-content: flex-end; }
                     .dz-gen { font-size: 11px; color: #777; line-height: 1.5; }
                     .dz-gen b { color: #173760; }
                     .wallet-balance-row {
@@ -3848,6 +3893,30 @@
                                         <span class="chat-mode-item-text"><b>Auto</b><small>DataGPT edits the sheet without asking first</small></span>
                                         <span class="chat-mode-tick" data-tick="auto">✓</span>
                                     </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Financial-model checkpoint (review_fm_assumptions, Phase 2 of the
+                         financial-model skill plan). A sibling of #chatPanel, not nested inside
+                         it, so it is not affected by that element's own view-specific CSS
+                         overrides (e.g. body[data-view="datagpt"] #chatPanel above) — still a
+                         position:fixed full-viewport overlay regardless, same as every other
+                         .dz-overlay modal in this file, since no ancestor here has a transform/
+                         filter/perspective that would create a new containing block for it.
+                         Content (the driver table, reasonableness block, conflicts, Tier-0 inputs,
+                         SOTP summary) is rendered entirely by JS (see renderFmCheckpoint in
+                         taskpane.js) from the tool call's own structured arguments — nothing
+                         static here beyond the chrome and the edit textarea/button. -->
+                    <div id="fmCheckpointModal" class="dz-overlay">
+                        <div class="dz-box fm-checkpoint-box">
+                            <div class="dz-header">Review assumptions — <span id="fmCheckpointCompany">—</span></div>
+                            <div class="dz-body fm-checkpoint-body" id="fmCheckpointBody"></div>
+                            <div class="dz-footer fm-checkpoint-footer">
+                                <textarea id="fmCheckpointEditInput" class="fm-edit-input" placeholder="Leave blank to confirm as-is, or type what you'd like changed — e.g. &quot;lower the Oil &amp; Gas revenue growth to 6% and use a 6.5% risk-free rate instead&quot;."></textarea>
+                                <div class="fm-checkpoint-footer-actions">
+                                    <button id="fmCheckpointSubmit" class="dz-agree">Confirm — build the model</button>
                                 </div>
                             </div>
                         </div>

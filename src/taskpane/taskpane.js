@@ -22174,7 +22174,10 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
     // These three manage their own confirm-card/running-card lifecycle (see each function below),
     // the same way the old write_excel_sheet did via maybeConfirmAndWrite — everything else in
     // EXCEL_TOOL_NAMES gets the generic "Running X…" wrapper send() applies itself.
-    const EXCEL_SELF_MANAGED_UI_TOOLS = new Set(["create_sheet", "write_cells", "fill_formula", "undo_last_change", "modify_structure", "named_ranges", "confirm_companies"]);
+    // review_fm_assumptions included unconditionally here even though it's only ever OFFERED on an
+    // fmMode turn (see phaseTools' own fmMode branch, further down) — this Set just says how to
+    // handle the call IF it happens; a tool that's never offered simply never reaches it.
+    const EXCEL_SELF_MANAGED_UI_TOOLS = new Set(["create_sheet", "write_cells", "fill_formula", "undo_last_change", "modify_structure", "named_ranges", "confirm_companies", "review_fm_assumptions"]);
 
     // ── The two DataGPT-loop-specific tools (single-loop, two-stage architecture) ──
     // Neither is dispatched through callTool()/EXCEL_TOOL_NAMES — both are handled directly inside
@@ -22194,8 +22197,9 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
     // gather, not merely withheld by prompt instruction, so the model cannot even attempt one.
     const GATHER_TOOLS = EXCEL_TOOLS.filter(t => ["get_workbook_overview", "read_range", "search_index", "search_workbook", "confirm_companies"].includes(t.function.name)).concat([ASK_WEBSITE_DATAGPT_TOOL, FINDINGS_READY_TOOL]);
 
-    // ═══════════════ Financial-model mode (Phase 1: trigger + loop overrides + prompt only) ═══
-    // Implements the financial-model skill plan's Phase 1 — see the plan doc (DataGPT
+    // ═══════════════ Financial-model mode (Phase 1-2: trigger, loop overrides, prompt, and the
+    //                  review_fm_assumptions checkpoint) ═══════════════════════════════════════
+    // Implements the financial-model skill plan's Phases 1-2 — see the plan doc (DataGPT
     // financial-model skill — implementation plan, v2 two-step). Everything here is additive and
     // scoped to ONE turn at a time via the local `fmMode` flag computed in send(): ordinary chat
     // turns never see any of this (same regex test, same false result every time for a question
@@ -22272,16 +22276,257 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `A need with nothing available becomes a Tier 0 manual input (state the default, the\n` +
         `reason, and today's date) rather than being silently dropped. If the company has no\n` +
         `financials at all in GoIndia Data, say so plainly instead of proceeding.\n\n` +
-        // PHASE-1-ONLY SCAFFOLDING — remove this paragraph in Phase 2, once review_fm_assumptions
-        // exists. Without it, a model that finishes gathering has nothing to do but call
-        // findings_ready and improvise a build with plain EXCEL_TOOLS and no palette/checkpoint —
-        // exactly the half-built-workbook outcome Phase 1's own "test 1A-1B only" scope wants to
-        // avoid. Safe to delete this whole paragraph (and this comment) the moment Phase 2 lands.
-        `This is Phase 1 of this feature — reviewing assumptions, computing the model, and building\n` +
-        `the workbook are not wired up yet. Once you've gathered everything above (or called\n` +
-        `findings_ready because you believe you have enough), report back in plain language what\n` +
-        `you gathered and any gaps — do not attempt to write a workbook yet.\n` +
+        `REVIEWING WHAT YOU GATHERED\n` +
+        `Check freshness of every series, which EBITDA definition is being used, units (lakh vs\n` +
+        `crore vs million), segment-vs-consolidated reconciliation, and anything that looks like a\n` +
+        `one-off. If something serious has no obvious rule-based fix, you may pause and ask the\n` +
+        `user about it right now, in plain language, rather than only at the checkpoint below.\n\n` +
+        `HISTORICAL ANCHORS\n` +
+        `From the history you gathered, work out the ratios you'll argue each assumption from —\n` +
+        `revenue growth, margins, tax rate, working-capital days, and so on. These are for your own\n` +
+        `reasoning and for the evidence column below, not final modelled numbers yet.\n\n` +
+        `THE CHECKPOINT (hard pause — you MUST do this before anything else)\n` +
+        `Once you've set every assumption (per-segment growth and margin, tax rate, capex, working-\n` +
+        `capital days, the cost of capital, terminal growth, and — if applicable — SOTP peer\n` +
+        `multiples and segment stakes), call review_fm_assumptions. Put EVERY SINGLE computed\n` +
+        `driver in the "drivers" list — not a shortlist. Mark the 5-8 that move value the most\n` +
+        `with key_lever:true so the user can see which matter, but every other driver must still be\n` +
+        `in the list too, fully visible and fully editable — the user may ask to change anything\n` +
+        `you computed, not just a highlighted one. Give each driver a short, stable "key" (e.g.\n` +
+        `"oil_gas_revenue_growth") so a later edit can name it precisely.\n\n` +
+        `The tool call pauses and returns the user's decision:\n` +
+        `- If they confirmed with no changes, say so in your next message and stop there — the\n` +
+        `  actual build (the ground-truth sheet, the formatted workbook, SOTP, checks) isn't wired\n` +
+        `  up yet in this version. Do not call findings_ready or attempt to write anything.\n` +
+        `- If they typed an edit, it comes back to you as plain language (e.g. "lower the risk-free\n` +
+        `  rate to 6.5% and use 6% oil & gas growth instead of 8%") — revise the SPECIFIC driver(s)\n` +
+        `  named, recompute anything downstream of them, and call review_fm_assumptions again with\n` +
+        `  the FULL updated driver list (not just the changed ones). Keep looping until they confirm\n` +
+        `  with nothing left to change.\n` +
         `=== END FINANCIAL MODEL MODE ===`;
+
+    // The checkpoint tool itself — gather-stage-only, offered ONLY on an fmMode turn (see
+    // phaseTools' own fmMode branch below), never on an ordinary question. Carries the FULL driver
+    // table as structured arguments (not prose) so the modal can render it faithfully and the
+    // user's free-text edit can be matched back against a specific driver's own "key" — matches
+    // the plan's Architecture decision 4 ("show every single computed assumption, not just the
+    // yellow ones") and its own note that the free-text input must be able to name ANY row, not
+    // just a highlighted one.
+    const REVIEW_FM_ASSUMPTIONS_TOOL = {
+        type: "function",
+        function: {
+            name: "review_fm_assumptions",
+            description: "Show the user the full set of financial-model assumptions you've computed, and pause for them to confirm or request changes before anything is built. This is a HARD gate — call it once every assumption is set, before doing anything else. You MUST include every single computed driver, not a shortlist of the most important ones.",
+            parameters: {
+                type: "object",
+                properties: {
+                    company_name: { type: "string", description: "The company this model is for, as the user would recognise it." },
+                    drivers: {
+                        type: "array",
+                        description: "EVERY computed assumption driver — per-segment revenue growth/margins, eliminations, capex, borrowings, tax rate, NCI share, payout, working-capital days, cost-of-capital inputs, terminal items, and anything else you set a value for. Not a shortlist — every driver you computed must appear here.",
+                        items: {
+                            type: "object",
+                            properties: {
+                                key: { type: "string", description: "A short, stable identifier so a later free-text edit can name this exact driver, e.g. \"oil_gas_revenue_growth\"." },
+                                label: { type: "string", description: "Human-readable name, e.g. \"Oil & Gas revenue growth\"." },
+                                segment: { type: "string", description: "Which segment this belongs to, if any — omit for a company-wide/scalar driver." },
+                                unit: { type: "string", enum: ["percent", "currency", "days", "ratio", "years", "text"] },
+                                values_by_year: { type: "object", description: "Forecast-year label -> value, e.g. {\"FY27E\": 0.08, \"FY28E\": 0.07}. For a scalar (not per-year), use a single key, e.g. {\"value\": 0.0677}." },
+                                tier: { type: "integer", description: "0-6, per the evidence-tier table (0 = manual input, 1 = reported fact, 2 = derived, 3 = guidance/consensus, 4 = qualitative, 5 = governance judgement, 6 = sector/macro bound)." },
+                                evidence: { type: "string", description: "The real evidence this was argued from, with numbers quoted — not a vague justification." },
+                                reasoning: { type: "string", description: "One line on why this specific value was chosen." },
+                                key_lever: { type: "boolean", description: "True for the 5-8 drivers that move value the most. Purely a display emphasis — every other driver must still be included and is just as editable." },
+                            },
+                            required: ["key", "label", "unit", "values_by_year", "tier", "evidence", "reasoning"],
+                        },
+                    },
+                    reasonableness: { type: "string", description: "The reasonableness block — reported vs. implied remaining-period growth, model vs. consensus, and similar sanity checks, in plain language." },
+                    conflicts: { type: "array", items: { type: "string" }, description: "The conflicting-evidence list — guidance vs. actuals, stale data, basis differences, low-confidence segments. Empty array if there are none." },
+                    tier0_inputs: {
+                        type: "array",
+                        description: "Every Tier 0 (manual, not-in-GoIndia-Data) input, with its default, reason, and as-of date.",
+                        items: {
+                            type: "object",
+                            properties: {
+                                key: { type: "string" }, label: { type: "string" },
+                                value: { type: "string", description: "The value as a display string, e.g. \"6.77%\"." },
+                                reason: { type: "string" }, as_of: { type: "string" },
+                            },
+                            required: ["key", "label", "value", "reason"],
+                        },
+                    },
+                    sotp: {
+                        type: "object",
+                        description: "Only when a sum-of-the-parts valuation applies — omit entirely for a single-segment company.",
+                        properties: {
+                            segments: {
+                                type: "array",
+                                items: {
+                                    type: "object",
+                                    properties: {
+                                        segment: { type: "string" }, method: { type: "string" },
+                                        peers: { type: "string", description: "The peer set, as a plain comma-separated list." },
+                                        median_multiple: { type: "string" }, growth_adjustment: { type: "string" },
+                                        stake: { type: "string" }, stake_verified: { type: "boolean" },
+                                    },
+                                    required: ["segment", "method"],
+                                },
+                            },
+                            holding_discount: { type: "string" },
+                            new_energy_treatment: { type: "string", description: "How any pre-revenue/new-venture businesses are treated, if relevant." },
+                        },
+                    },
+                },
+                required: ["company_name", "drivers", "reasonableness", "conflicts", "tier0_inputs"],
+            },
+        },
+    };
+
+    // Formats one driver's value for display, per its own declared unit — the model may send
+    // either a raw number (0.08) or an already-formatted string ("8.0%"); a string passes through
+    // untouched (the model gets to pick the precision), a number gets a sensible default per unit.
+    const fmFormatDriverValue = (value, unit) => {
+        if (typeof value === "string") return value;
+        if (typeof value !== "number" || !Number.isFinite(value)) return String(value ?? "—");
+        if (unit === "percent") return `${(value * 100).toFixed(1)}%`;
+        if (unit === "currency") return value.toLocaleString("en-IN");
+        if (unit === "days") return `${value.toFixed(0)} days`;
+        if (unit === "ratio") return `${value.toFixed(2)}x`;
+        return String(value);
+    };
+    const fmFormatValuesByYear = (valuesByYear, unit) => {
+        if (!valuesByYear || typeof valuesByYear !== "object") return "—";
+        const keys = Object.keys(valuesByYear);
+        if (!keys.length) return "—";
+        if (keys.length === 1 && keys[0] === "value") return fmFormatDriverValue(valuesByYear.value, unit);
+        return keys.map((k) => `${escapeHtml(k)}: ${fmFormatDriverValue(valuesByYear[k], unit)}`).join(", ");
+    };
+
+    // Builds the #fmCheckpointBody markup from review_fm_assumptions' own structured arguments —
+    // nothing here invents or reformats a NUMBER, only lays out exactly what the model sent. Every
+    // driver is shown (see the plan's own Architecture decision 4 — "show every single computed
+    // assumption, not just the yellow ones"); key_lever:true only adds visual emphasis, never
+    // gates visibility.
+    function renderFmCheckpointHtml(args) {
+        const parts = [];
+
+        if (args.reasonableness) {
+            parts.push(`<div class="fm-section"><div class="fm-section-title">Reasonableness</div><div class="fm-reasonableness">${escapeHtml(String(args.reasonableness))}</div></div>`);
+        }
+
+        const conflicts = Array.isArray(args.conflicts) ? args.conflicts.filter(Boolean) : [];
+        if (conflicts.length) {
+            parts.push(`<div class="fm-section"><div class="fm-section-title">Conflicting evidence</div><div class="fm-conflicts"><ul>${conflicts.map((c) => `<li>${escapeHtml(String(c))}</li>`).join("")}</ul></div></div>`);
+        }
+
+        const tier0 = Array.isArray(args.tier0_inputs) ? args.tier0_inputs : [];
+        if (tier0.length) {
+            const rows = tier0.map((t) =>
+                `<tr><td>${escapeHtml(String(t.label || t.key || ""))}</td><td>${escapeHtml(String(t.value ?? ""))}</td><td>${escapeHtml(String(t.reason || ""))}</td><td>${escapeHtml(String(t.as_of || "—"))}</td></tr>`
+            ).join("");
+            parts.push(`<div class="fm-section"><div class="fm-section-title">Tier 0 — manual inputs</div><table class="fm-tier0-table"><thead><tr><th>Input</th><th>Value</th><th>Reason</th><th>As of</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+        }
+
+        const drivers = Array.isArray(args.drivers) ? args.drivers : [];
+        if (drivers.length) {
+            // Groups by segment in first-seen order, with every segment-less (scalar/company-wide)
+            // driver collected into one group shown LAST — segment build assumptions read first,
+            // cross-segment scalars (WACC inputs, terminal growth, …) read as a wrap-up after.
+            const groups = new Map();
+            const scalarKey = "__scalar__";
+            drivers.forEach((d) => {
+                const g = d.segment ? String(d.segment) : scalarKey;
+                if (!groups.has(g)) groups.set(g, []);
+                groups.get(g).push(d);
+            });
+            const orderedGroups = [...groups.keys()].filter((g) => g !== scalarKey);
+            if (groups.has(scalarKey)) orderedGroups.push(scalarKey);
+            const rows = [];
+            orderedGroups.forEach((g) => {
+                rows.push(`<tr class="fm-driver-segment-header"><td colspan="5">${g === scalarKey ? "Company-wide / scalars" : escapeHtml(g)}</td></tr>`);
+                groups.get(g).forEach((d) => {
+                    const cls = d.key_lever ? ' class="fm-key-lever"' : "";
+                    rows.push(
+                        `<tr${cls} data-fm-driver-key="${escapeHtml(String(d.key || ""))}">` +
+                        `<td>${d.key_lever ? "★ " : ""}${escapeHtml(String(d.label || d.key || ""))}</td>` +
+                        `<td>${fmFormatValuesByYear(d.values_by_year, d.unit)}</td>` +
+                        `<td><span class="fm-tier-badge">T${Number.isFinite(d.tier) ? d.tier : "?"}</span></td>` +
+                        `<td>${escapeHtml(String(d.evidence || ""))}</td>` +
+                        `<td>${escapeHtml(String(d.reasoning || ""))}</td>` +
+                        `</tr>`
+                    );
+                });
+            });
+            parts.push(`<div class="fm-section"><div class="fm-section-title">Assumptions (${drivers.length} driver${drivers.length === 1 ? "" : "s"} — ★ = moves value most)</div><table class="fm-drivers-table"><thead><tr><th>Driver</th><th>Value(s)</th><th>Tier</th><th>Evidence</th><th>Reasoning</th></tr></thead><tbody>${rows.join("")}</tbody></table></div>`);
+        }
+
+        if (args.sotp && typeof args.sotp === "object") {
+            const segs = Array.isArray(args.sotp.segments) ? args.sotp.segments : [];
+            const segRows = segs.map((s) =>
+                `<tr><td>${escapeHtml(String(s.segment || ""))}</td><td>${escapeHtml(String(s.method || ""))}</td>` +
+                `<td>${escapeHtml(String(s.peers || "—"))}</td><td>${escapeHtml(String(s.median_multiple || "—"))}</td>` +
+                `<td>${escapeHtml(String(s.growth_adjustment || "—"))}</td><td>${escapeHtml(String(s.stake || "—"))}</td>` +
+                `<td>${s.stake_verified ? "Yes" : '<span class="fm-sotp-verified-no">No — unverified</span>'}</td></tr>`
+            ).join("");
+            const extra = [];
+            if (args.sotp.holding_discount) extra.push(`<div>Holding discount: ${escapeHtml(String(args.sotp.holding_discount))}</div>`);
+            if (args.sotp.new_energy_treatment) extra.push(`<div>New/pre-revenue businesses: ${escapeHtml(String(args.sotp.new_energy_treatment))}</div>`);
+            parts.push(
+                `<div class="fm-section"><div class="fm-section-title">Sum-of-the-parts</div>` +
+                (segRows ? `<table class="fm-sotp-table"><thead><tr><th>Segment</th><th>Method</th><th>Peers</th><th>Median multiple</th><th>Growth adj.</th><th>Stake</th><th>Verified</th></tr></thead><tbody>${segRows}</tbody></table>` : "") +
+                (extra.length ? `<div class="fm-reasonableness" style="margin-top:8px;">${extra.join("")}</div>` : "") +
+                `</div>`
+            );
+        }
+
+        return parts.join("") || `<div class="fm-reasonableness">(nothing to show)</div>`;
+    }
+
+    // Shows the checkpoint modal and resolves once the user acts — EITHER confirms as-is
+    // (textarea left blank) or submits a free-text edit request. Resolves, never rejects, same
+    // convention as addCompanyConfirmCard/showDisclaimerGate. Each call is a fresh show/hide cycle
+    // — the model re-calls review_fm_assumptions (with a revised driver list) for another round
+    // rather than this function looping internally, so onclick handlers are cleared and
+    // re-attached every time to avoid stacking duplicate listeners across rounds.
+    function showFmCheckpointModal(args) {
+        return new Promise((resolve) => {
+            const modal = document.getElementById("fmCheckpointModal");
+            const companyEl = document.getElementById("fmCheckpointCompany");
+            const bodyEl = document.getElementById("fmCheckpointBody");
+            const editInput = document.getElementById("fmCheckpointEditInput");
+            const submitBtn = document.getElementById("fmCheckpointSubmit");
+            if (!modal || !bodyEl || !editInput || !submitBtn) { resolve({ confirmed: true, edit_request: null }); return; } // markup missing — don't block the turn
+            if (companyEl) companyEl.textContent = String(args.company_name || "—");
+            bodyEl.innerHTML = renderFmCheckpointHtml(args);
+            editInput.value = "";
+            const updateButtonLabel = () => { submitBtn.textContent = editInput.value.trim() ? "Send this change" : "Confirm — build the model"; };
+            updateButtonLabel();
+            const done = () => {
+                const typed = editInput.value.trim();
+                modal.style.display = "none";
+                editInput.oninput = null; submitBtn.onclick = null; modal.onclick = null;
+                resolve({ confirmed: !typed, edit_request: typed || null });
+            };
+            editInput.oninput = updateButtonLabel;
+            submitBtn.onclick = done;
+            // Deliberately NO backdrop-click-to-dismiss here (unlike showDisclaimerGate) — this is
+            // a hard gate the plan explicitly calls out as stricter than the softer confirm-card
+            // pattern; an accidental outside click must never silently count as "confirmed".
+            modal.style.display = "flex";
+            bodyEl.scrollTop = 0;
+        });
+    }
+
+    // Tool handler for review_fm_assumptions — added to EXCEL_SELF_MANAGED_UI_TOOLS below (same
+    // pattern as confirm_companies) since it renders its own modal rather than the generic
+    // "Running X…" card.
+    async function toolReviewFmAssumptions(args) {
+        if (!Array.isArray(args.drivers) || !args.drivers.length) return { error: "drivers must be a non-empty array — every computed assumption, not a shortlist" };
+        const decision = await showFmCheckpointModal(args);
+        return decision.confirmed
+            ? { confirmed: true, message: "The user confirmed every assumption with no changes. Report this and stop — do not build yet." }
+            : { confirmed: false, edit_request: decision.edit_request, message: "The user requested a change before confirming — see edit_request. Revise the named driver(s), recompute anything downstream, and call review_fm_assumptions again with the FULL updated driver list." };
+    }
 
     // ── Whole-workbook skeleton (input to the planner and to the Excel loop) ──
     // Describes everything in the open workbook as TEXT only — numbers are left out on purpose:
@@ -24447,6 +24692,7 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 );
                 return { confirmed, removed: list.filter(x => !confirmed.includes(x)) };
             }
+            case "review_fm_assumptions": return toolReviewFmAssumptions(args);
             case "get_workbook_overview": return toolWorkbookOverview({ sheet: args.sheet_name });
             case "read_range": return toolReadRange(args);
             case "create_sheet": return toolCreateSheet(args);
@@ -24905,7 +25151,12 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 // iteration's text is user-visible) went dark after the FIRST one: no pulsing dot
                 // for any later iteration's wait, even while it was still genuinely working.
                 showThinking();
-                const phaseTools = (stage === "gather" && !excelOnlyNextTurn) ? GATHER_TOOLS : EXCEL_TOOLS;
+                // review_fm_assumptions is structurally absent for an ordinary question, the same
+                // "not merely withheld by prompt instruction" guarantee findings_ready/the write
+                // tools already have — only an fmMode turn's own gather stage ever sees it.
+                const phaseTools = (stage === "gather" && !excelOnlyNextTurn)
+                    ? (fmMode ? GATHER_TOOLS.concat([REVIEW_FM_ASSUMPTIONS_TOOL]) : GATHER_TOOLS)
+                    : EXCEL_TOOLS;
                 if (stage !== lastLoggedStage) {
                     // gather and write summarise as separate collapsibles, same as the old
                     // research/write phases did.
