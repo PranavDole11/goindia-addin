@@ -9097,21 +9097,48 @@ function applyRibbonView() {
                         : dtFnV4RehydrateGridOpts(req.opts || {});
                     const typed = String(req.startCell || "").trim();
                     const parsedAddr = typed ? dtFnV4ParseCellAddress(typed) : null;
+                    // Needed up front for EITHER path now — a typed address gets the exact same
+                    // overlap check the "no address" path's getSelectedCellAnchor already did, so
+                    // this can no longer live only inside that branch (see the "parsedAddr" branch
+                    // below, which used to skip straight to dtFnV4ResolveWriteTarget with no blank
+                    // check at all — the actual overwrite bug this block exists to fix).
+                    const probe = buildLiveFormulaGrid(opts, { row: 1, col: 1 });
+                    const neededRows = (probe ? probe.rows.length : 1) + 1 + QD_TABLE_META_ROWS + (probe && probe.singleCompanyName ? 1 : 0);
+                    const neededCols = probe ? probe.columns.length : 1;
+
                     let writeTarget;
-                    if (parsedAddr) writeTarget = await dtFnV4ResolveWriteTarget(parsedAddr);
-                    else {
-                        const probe = buildLiveFormulaGrid(opts, { row: 1, col: 1 });
-                        const neededRows = (probe ? probe.rows.length : 1) + 1 + QD_TABLE_META_ROWS + (probe && probe.singleCompanyName ? 1 : 0);
-                        const neededCols = probe ? probe.columns.length : 1;
-                        writeTarget = (await getSelectedCellAnchor(neededRows, neededCols)) || (await findFirstBlankBlock(neededRows, neededCols));
+                    // Set only when the spot the user asked for (typed, or their current
+                    // selection) already had content and this had to pick somewhere else instead
+                    // — never for the ordinary "no address typed and nothing selected" case, where
+                    // landing in the first blank block is just the normal, unsurprising behavior
+                    // and doesn't deserve a "moved to avoid overwriting" notice.
+                    let movedToAvoidOverwrite = false;
+                    if (parsedAddr) {
+                        const typedTarget = await dtFnV4ResolveWriteTarget(parsedAddr);
+                        if (await dtFnV4BlockIsBlank(typedTarget.row, typedTarget.col, neededRows, neededCols)) {
+                            writeTarget = typedTarget;
+                        } else {
+                            writeTarget = await findFirstBlankBlock(neededRows, neededCols);
+                            movedToAvoidOverwrite = true;
+                        }
+                    } else {
+                        const { anchor, occupied } = await dtFnV4ReadSelectionOccupancy(neededRows, neededCols);
+                        if (anchor) {
+                            writeTarget = anchor;
+                        } else {
+                            writeTarget = await findFirstBlankBlock(neededRows, neededCols);
+                            movedToAvoidOverwrite = occupied;
+                        }
                     }
                     const grid = buildLiveFormulaGrid(opts, writeTarget);
                     if (!grid) return { ok: false, message: "Nothing to insert." };
                     const sheetName = await writeDownloadedTableToSheet(grid, writeTarget, grid.singleCompanyName ? { companyName: grid.singleCompanyName, label: grid.singleEntityLabel } : null, true);
-                    return {
-                        ok: true,
-                        message: `✓ Wrote ${grid.rows.length} row${grid.rows.length === 1 ? "" : "s"} to "${sheetName}" at ${blockAddress(writeTarget.row, writeTarget.col, grid.rows.length + 1, grid.columns.length)}.`,
-                    };
+                    let message = `✓ Wrote ${grid.rows.length} row${grid.rows.length === 1 ? "" : "s"} to "${sheetName}" at ${blockAddress(writeTarget.row, writeTarget.col, grid.rows.length + 1, grid.columns.length)}.`;
+                    if (movedToAvoidOverwrite) {
+                        const avoidedSpot = typed ? `the cell you typed (${typed})` : "your selected cell";
+                        message += ` Note: ${avoidedSpot} already had content there, so the table was placed here instead to avoid overwriting it.`;
+                    }
+                    return { ok: true, message };
                 };
 
                 // Every message both ways carries this tag, so the Google sign-in dialog's own
@@ -9538,8 +9565,18 @@ function applyRibbonView() {
             // generic warning) makes that visible in the console if it happens again. Returns null
             // if the selection can't be read OR isn't blank, so the caller can fall back to the
             // blank-space search instead.
-            const getSelectedCellAnchor = async (neededRows, neededCols) => {
-                let result = null;
+            //
+            // dtFnV4ReadSelectionOccupancy below is the SAME read, just reporting WHY it came back
+            // without an anchor — getSelectedCellAnchor collapses "unreadable selection" and
+            // "selection already has content" into the same null on purpose (every caller except
+            // the Table Builder's own dtFnV4PerformInsert just wants "give me somewhere safe to
+            // write, I don't care why this spot wasn't it"), but Table Builder's own overwrite
+            // notice (see its own comment) only makes sense for the second case — telling someone
+            // "you had nothing selected" was never worth a warning, only "your selection already
+            // had something in it, so this had to move elsewhere" is.
+            const dtFnV4ReadSelectionOccupancy = async (neededRows, neededCols) => {
+                let anchor = null;
+                let occupied = false;
                 try {
                     await Excel.run(async (context) => {
                         const range = context.workbook.getSelectedRange();
@@ -9552,15 +9589,35 @@ function applyRibbonView() {
                         checkRange.load("values");
                         await context.sync();
                         const isBlank = checkRange.values.every(row => row.every(v => v === "" || v === null || v === undefined));
-                        if (!isBlank) return; // leave result null — the selected spot already has content, fall back
+                        if (!isBlank) { occupied = true; return; } // leave anchor null — the selected spot already has content, fall back
 
-                        result = { sheetName: sheet.name, row: range.rowIndex + 1, col: range.columnIndex + 1 };
+                        anchor = { sheetName: sheet.name, row: range.rowIndex + 1, col: range.columnIndex + 1 };
                     });
                 } catch (e) {
                     console.warn(`[QueryData] couldn't read the current selection (${e.code || "?"}: ${e.message || e}), falling back to the blank-space search.`, e);
-                    result = null;
+                    anchor = null;
+                    occupied = false; // genuinely unknown, not "known occupied" — don't claim it was
                 }
-                return result;
+                return { anchor, occupied };
+            };
+            const getSelectedCellAnchor = async (neededRows, neededCols) => (await dtFnV4ReadSelectionOccupancy(neededRows, neededCols)).anchor;
+
+            // dtFnV4PerformInsert's own twin check for a TYPED start cell (the Range field, or a
+            // dialog request carrying req.startCell) — a specific address the user typed deserves
+            // the exact same "never silently overwrite" guarantee a selection-based anchor already
+            // gets above; before this existed, a typed address skipped straight to
+            // dtFnV4ResolveWriteTarget with no blank check at all, which is the actual overwrite
+            // bug this pair of checks exists to close.
+            const dtFnV4BlockIsBlank = async (row, col, neededRows, neededCols) => {
+                let blank = true;
+                await Excel.run(async (context) => {
+                    const sheet = context.workbook.worksheets.getActiveWorksheet();
+                    const checkRange = sheet.getRangeByIndexes(row - 1, col - 1, neededRows, neededCols);
+                    checkRange.load("values");
+                    await context.sync();
+                    blank = checkRange.values.every((r) => r.every((v) => v === "" || v === null || v === undefined));
+                });
+                return blank;
             };
 
             // ── Local trajectory trace (one file per question) ──
