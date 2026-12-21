@@ -22295,14 +22295,86 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `you computed, not just a highlighted one. Give each driver a short, stable "key" (e.g.\n` +
         `"oil_gas_revenue_growth") so a later edit can name it precisely.\n\n` +
         `The tool call pauses and returns the user's decision:\n` +
-        `- If they confirmed with no changes, say so in your next message and stop there — the\n` +
-        `  actual build (the ground-truth sheet, the formatted workbook, SOTP, checks) isn't wired\n` +
-        `  up yet in this version. Do not call findings_ready or attempt to write anything.\n` +
+        `- If they confirmed with no changes, the tool result tells you to call findings_ready and\n` +
+        `  proceed to BUILDING below.\n` +
         `- If they typed an edit, it comes back to you as plain language (e.g. "lower the risk-free\n` +
         `  rate to 6.5% and use 6% oil & gas growth instead of 8%") — revise the SPECIFIC driver(s)\n` +
         `  named, recompute anything downstream of them, and call review_fm_assumptions again with\n` +
         `  the FULL updated driver list (not just the changed ones). Keep looping until they confirm\n` +
-        `  with nothing left to change.\n` +
+        `  with nothing left to change.\n\n` +
+        `BUILDING THE GROUND-TRUTH SHEET (only after the checkpoint confirms — not before)\n` +
+        `A later version of this feature builds a second, fully-formatted set of sheets from this\n` +
+        `one and checks the two agree; that isn't wired up yet, so THIS hidden sheet is the only\n` +
+        `thing you're building right now — say so plainly in your final message, don't present it\n` +
+        `as a finished, presentable model.\n` +
+        `1. Check get_workbook_overview first. If a sheet named "_FM_GroundTruth" already exists\n` +
+        `   (e.g. this is a re-run), delete it (modify_structure, delete_sheet) before recreating it\n` +
+        `   — never leave two.\n` +
+        `2. create_sheet "_FM_GroundTruth". Every number from here on is a FORMULA referencing\n` +
+        `   Inputs/FM Assumptions (or another cell on this same sheet) — never a typed/pasted\n` +
+        `   result, with the one exception of a genuine Tier 0 manual input, which still belongs on\n` +
+        `   Inputs, not hardcoded here.\n` +
+        `3. Build in this order — each block only needs the ones before it, so nothing here is\n` +
+        `   circular and nothing needs iterative calculation:\n` +
+        `   a. Cost of capital: adjusted beta (low/point/high — Blume adjust each: w*raw+(1-w)*1,\n` +
+        `      w=0.67 default) -> Ke = Rf + beta*ERP; pre-tax Kd = Rf + the rating's credit spread;\n` +
+        `      WACC at market-value weights (market cap; gross borrowings at the latest\n` +
+        `      balance-sheet date). Terminal g must stay below the long-run nominal GDP growth\n` +
+        `      anchor — treat this as a hard constraint, not a suggestion.\n` +
+        `   b. Segment build: segment revenue by year -> sum -> eliminations -> consolidated\n` +
+        `      revenue. Segment EBITDA = revenue * margin; + Others (consolidated EBITDA minus the\n` +
+        `      sum of core segments) = consolidated EBITDA.\n` +
+        `   c. P&L, one year at a time: EBITDA from (b). D&A = rate * OPENING net operating block\n` +
+        `      (never closing — that would be circular). Finance cost = rate * average gross\n` +
+        `      borrowings. Other income = yield * opening treasury (cash + current + long-term\n` +
+        `      investments). PBT rebuilt from EBITDA - D&A - finance cost + other income +\n` +
+        `      associates. Tax = rate * PBT. PAT. NCI = pct * PAT. Owners' PAT = PAT - NCI. EPS on\n` +
+        `      the CURRENT share count for every year, even a historical one with a different\n` +
+        `      count. DPS = payout * EPS.\n` +
+        `   d. Balance sheet, one year at a time: net operating block(t) = block(t-1) + capex -\n` +
+        `      D&A. Inventory/receivables/payables = days/365 * revenue. Borrowings from the\n` +
+        `      assumptions' own borrowings path. Cash comes from the cash-flow statement (e) as a\n` +
+        `      pure balancing item — never a plug, never typed. Owners' equity(t) = (t-1) +\n` +
+        `      owners' PAT - dividends. NCI(t) = (t-1) + NCI PAT - NCI dividends. Add an explicit\n` +
+        `      check row: assets - liabilities - equity, every year — must be 0 (or a rounding\n` +
+        `      hair) once (d) and (e) are both built.\n` +
+        `   e. Cash flow, one year at a time: CFO = PAT + D&A - associates - change in inventory -\n` +
+        `      change in receivables + change in payables. CFI = -capex +/- change in current\n` +
+        `      investments. CFF = change in borrowings - dividends to owners - dividends to NCI.\n` +
+        `      Closing cash = opening cash + CFO + CFI + CFF. Add a check row: closing cash minus\n` +
+        `      the balance sheet's own cash row — must be 0.\n` +
+        `   f. Segment ROIC (only if segment data exists): last-4-quarter EBIT * (1 - tax rate) /\n` +
+        `      average capital employed over 5 quarter-end balances, per segment. Label each\n` +
+        `      "Above WACC" or "BELOW WACC" against the point WACC from (a).\n` +
+        `   g. FCFF and DCF: NOPAT = EBIT * (1 - t). Net reinvestment = capex - D&A + change in\n` +
+        `      trade working capital. FCFF = NOPAT - net reinvestment (EXCLUDE other income — that\n` +
+        `      only enters later, in the bridge). Discount from the valuation date at mid-period:\n` +
+        `      t = (period-end date - valuation date)/365 - 0.5. After the explicit forecast years,\n` +
+        `      fade growth and the reinvestment rate linearly to terminal levels over the fade\n` +
+        `      years (5 by default). Terminal FCFF = last fade year's NOPAT * (1+g) * (1 - g/RONIC);\n` +
+        `      TV = that / (WACC - g), discounted from the end of the fade period. RONIC = MAX(WACC,\n` +
+        `      MIN(blended segment post-tax ROIC, WACC + 2pp)).\n` +
+        `   h. Bridge: EV + cash + current investments + long-term investments (book) - gross\n` +
+        `      borrowings (all at the latest balance-sheet date) = equity including NCI. Less NCI\n` +
+        `      (= NCI's share of next-FY PAT * that equity figure). Less any debt-like events you\n` +
+        `      gathered that happened after the balance-sheet date. THEN apply the holding discount\n` +
+        `      (Tier 0, default 0%) — keep this step separate from the NCI deduction, never fold\n` +
+        `      the two together. Divide by diluted shares for value per share, at low/point/high\n` +
+        `      beta. No SOTP yet — skip it entirely even if the earlier gather suggested one applies.\n` +
+        `   i. Sensitivity: at minimum, a WACC (point +/-1.5pp in 0.5pp steps) x terminal-growth\n` +
+        `      (+/-1pp in 0.5pp steps) grid, recomputing value per share with the SAME discounting\n` +
+        `      formula as (g)-(h) for each cell — a live grid of formulas, never a pasted table.\n` +
+        `4. Call recalculate_and_check on "_FM_GroundTruth". Fix anything it flags before going\n` +
+        `   further — a formula error here means every later phase inherits it.\n` +
+        `5. Call audit_workbook scoped to "_FM_GroundTruth" and confirm the balance-sheet-tie and\n` +
+        `   cash-tie check rows from (d)/(e) are at (or extremely close to) zero. If either isn't,\n` +
+        `   find and fix the actual error — never adjust a check row's own formula to make it read\n` +
+        `   zero.\n` +
+        `6. Once it's clean, hide the sheet (modify_structure, hide_sheet) — it's meant to be kept\n` +
+        `   for traceability, not shown to the user as the deliverable.\n` +
+        `7. Report back plainly: the ground-truth sheet is built and its integrity checks pass (or\n` +
+        `   don't — say which). Make clear this hidden sheet is NOT the finished, presentable model\n` +
+        `   — that part of the feature isn't built yet.\n` +
         `=== END FINANCIAL MODEL MODE ===`;
 
     // The checkpoint tool itself — gather-stage-only, offered ONLY on an fmMode turn (see
@@ -22523,8 +22595,12 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
     async function toolReviewFmAssumptions(args) {
         if (!Array.isArray(args.drivers) || !args.drivers.length) return { error: "drivers must be a non-empty array — every computed assumption, not a shortlist" };
         const decision = await showFmCheckpointModal(args);
+        // Phase 3: the confirmed branch now tells the model to proceed — call findings_ready and
+        // build the hidden ground-truth sheet (see buildFmModeAddendum's own BUILDING section for
+        // exactly how). Phase 4's final presentation sheets still don't exist, so the model is
+        // separately told there not to present the ground-truth sheet itself as a finished model.
         return decision.confirmed
-            ? { confirmed: true, message: "The user confirmed every assumption with no changes. Report this and stop — do not build yet." }
+            ? { confirmed: true, message: "The user confirmed every assumption with no changes. Call findings_ready now, then build the hidden ground-truth sheet exactly as instructed in the BUILDING section above." }
             : { confirmed: false, edit_request: decision.edit_request, message: "The user requested a change before confirming — see edit_request. Revise the named driver(s), recompute anything downstream, and call review_fm_assumptions again with the FULL updated driver list." };
     }
 
