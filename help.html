@@ -19,6 +19,16 @@
     </ul>
     <p>Example: <code>=GIA.GET("Tata Motors", "Revenue", 2026)</code></p>
 
+    <h2 id="entity">GIA.ENTITY(entityType, entityName, metricName, period)</h2>
+    <p>Looks up one figure for an entity that isn't a company — a sector, a PMS provider, an MTF/Bulk-Block company, an F&amp;O contract, a mutual fund scheme, and so on. Build it from the Table Builder's Formula Picker rather than typing it by hand, since the exact spelling of the entity name — and what counts as a valid period — varies by entity type.</p>
+    <ul>
+        <li><b>entityType</b> — the kind of entity, e.g. "Sector", "F&amp;O", "PMS", "MTF". Must match one of the entity types offered in the Formula Picker.</li>
+        <li><b>entityName</b> — the entity's own name: a sector name, a PMS provider, a specific F&amp;O contract, a mutual fund scheme, and so on, depending on entityType.</li>
+        <li><b>metricName</b> — the metric's name, exactly as shown in the Formula Picker's metric list for that entity type.</li>
+        <li><b>period</b> — the period to look up. Pick it from the Formula Picker rather than guessing the format — it varies by metric (a plain year, a quarter label, a calendar date, or "Latest").</li>
+    </ul>
+    <p>Example: <code>=GIA.ENTITY("Sector", "Information Technology", "Revenue Growth", "FY26")</code></p>
+
     <h2 id="diagnostic">PING(), WHOAMI(), RECALCPROBE(), GETTABLE()</h2>
     <p>These are internal diagnostic functions used during development to verify the add-in's own plumbing. They don't look up any real financial data and aren't meant for everyday use.</p>
 
