@@ -22194,6 +22194,95 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
     // gather, not merely withheld by prompt instruction, so the model cannot even attempt one.
     const GATHER_TOOLS = EXCEL_TOOLS.filter(t => ["get_workbook_overview", "read_range", "search_index", "search_workbook", "confirm_companies"].includes(t.function.name)).concat([ASK_WEBSITE_DATAGPT_TOOL, FINDINGS_READY_TOOL]);
 
+    // ═══════════════ Financial-model mode (Phase 1: trigger + loop overrides + prompt only) ═══
+    // Implements the financial-model skill plan's Phase 1 — see the plan doc (DataGPT
+    // financial-model skill — implementation plan, v2 two-step). Everything here is additive and
+    // scoped to ONE turn at a time via the local `fmMode` flag computed in send(): ordinary chat
+    // turns never see any of this (same regex test, same false result every time for a question
+    // that doesn't mention these words). Nothing persists across turns and nothing here touches
+    // handleBuildModel, Table Builder, or Data Wizard.
+    //
+    // Trigger wording lifted straight from financial_model/SKILL_two_step.md's own frontmatter
+    // description ("Use when the user asks for a financial model, DCF, SOTP, valuation, fair
+    // value, target price or the data behind one") plus "three-statement model" from the
+    // implementation plan's own trigger list — the skill's own authors already defined what should
+    // fire this, rather than a separately invented keyword list.
+    const FM_MODE_TRIGGER_RE = /\b(financial model|three[- ]statement model|dcf|sotp|sum[- ]of[- ]the[- ]parts|valuation|fair value|intrinsic value|target price)\b/i;
+
+    // Appended to the END of the ordinary system prompt for an fmMode turn — an ADDITION, not a
+    // replacement; everything the base prompt already establishes (company resolution from
+    // conversation history, the current selection, "never invent a number", the house style) still
+    // applies. callCap is interpolated so this always states the SAME number the loop itself
+    // actually enforces (dataGptCallCount >= DATAGPT_CALL_CAP below) — no separate hardcoded figure
+    // to drift out of sync.
+    //
+    // Deliberately condensed versus the full financial_model/SKILL_two_step.md (hundreds of lines,
+    // including the full Appendix rule book for computing every statement/DCF/SOTP line item) —
+    // Phase 1 only needs the model to behave correctly through Steps 1A-1B (availability scan +
+    // gathering), which this covers. The Appendix's own per-line-item formulas arrive in Phase 3-5
+    // once there's something to write them into; injecting them now, unused, would just be dead
+    // weight in every fmMode turn's own context.
+    const buildFmModeAddendum = (callCap) =>
+        `\n\n` +
+        `=== FINANCIAL MODEL MODE — additional rules for this request ===\n` +
+        `The user is asking for a financial model, DCF, SOTP, or valuation — or the data behind\n` +
+        `one — for one listed Indian company. This follows GoIndia's own financial-modelling\n` +
+        `methodology (financial_model/SKILL_two_step.md), not the ordinary chat flow above. It\n` +
+        `takes several minutes and costs meaningfully more of the user's balance than an ordinary\n` +
+        `question — say so plainly before you start gathering.\n\n` +
+        `HARD RULES\n` +
+        `1. Every data input comes from ask_website_datagpt. No web search, no numbers from your\n` +
+        `   own memory. A value genuinely unavailable becomes a manual (Tier 0) input with a\n` +
+        `   stated default, reason, and as-of date — never silently guessed.\n` +
+        `2. Batch related data into as few ask_website_datagpt calls as you reasonably can — ask\n` +
+        `   for everything that shares a company and period in ONE call, the same rule that tool's\n` +
+        `   own description already states, just more important here given how much is needed.\n` +
+        `3. Never show query code, table names, or column names to the user.\n` +
+        `4. For THIS request, you may call ask_website_datagpt up to ${callCap} times (not the\n` +
+        `   usual cap above) — batch aggressively regardless; this raised limit is headroom for a\n` +
+        `   genuinely large gather, not an invitation to split what could be one call into several.\n\n` +
+        `WHAT TO GATHER (availability scan — map each to a real ask_website_datagpt request)\n` +
+        `- Company snapshot: current price, shares outstanding, broker price targets, 52-week\n` +
+        `  high/low.\n` +
+        `- Annual financials: P&L, balance sheet, cash flow — at least 5 years.\n` +
+        `- Quarterly financials: the last 6 quarters of results, plus the most recent interim\n` +
+        `  balance sheet.\n` +
+        `- Segment data (if the company reports segments): quarterly segment revenue, EBIT, and\n` +
+        `  capital employed.\n` +
+        `- Operational KPIs: company-reported segment EBITDA and other KPIs from investor\n` +
+        `  decks/dashboards, where disclosed.\n` +
+        `- Management guidance, where disclosed.\n` +
+        `- Street/broker consensus estimates, to cross-check against later.\n` +
+        `- Macro series: 10-year G-Sec yield, repo rate, T-bill rate, CPI, GDP.\n` +
+        `- Daily price history for the company AND the Nifty 50 (needed to compute beta).\n` +
+        `- Credit rating.\n` +
+        `- Exchange announcements from the company's latest balance-sheet date to today — read\n` +
+        `  every one that could move value per share and classify it as debt-like (a settlement,\n` +
+        `  penalty, or committed buyback/special dividend), cash-like (a favourable award or\n` +
+        `  already-received sale proceeds), share-count/stake-changing (a new issue, conversion,\n` +
+        `  subsidiary IPO, or stake sale), or context only (a routine update). This window may need\n` +
+        `  a second call if it spans more than ~3 months. Never assume nothing happened — if the\n` +
+        `  announcements data genuinely can't be read, say so explicitly as a gap, don't skip it\n` +
+        `  silently.\n` +
+        `- If this looks like it needs a sum-of-the-parts valuation (the company reports several\n` +
+        `  segments with materially different growth/margin/capital intensity, or a segment sits\n` +
+        `  in a subsidiary with outside investors): listed peer companies for each segment, and any\n` +
+        `  subsidiary's draft IPO prospectus (its pre-issue shareholding discloses the parent's\n` +
+        `  real ownership stake before it's otherwise available).\n\n` +
+        `A need with nothing available becomes a Tier 0 manual input (state the default, the\n` +
+        `reason, and today's date) rather than being silently dropped. If the company has no\n` +
+        `financials at all in GoIndia Data, say so plainly instead of proceeding.\n\n` +
+        // PHASE-1-ONLY SCAFFOLDING — remove this paragraph in Phase 2, once review_fm_assumptions
+        // exists. Without it, a model that finishes gathering has nothing to do but call
+        // findings_ready and improvise a build with plain EXCEL_TOOLS and no palette/checkpoint —
+        // exactly the half-built-workbook outcome Phase 1's own "test 1A-1B only" scope wants to
+        // avoid. Safe to delete this whole paragraph (and this comment) the moment Phase 2 lands.
+        `This is Phase 1 of this feature — reviewing assumptions, computing the model, and building\n` +
+        `the workbook are not wired up yet. Once you've gathered everything above (or called\n` +
+        `findings_ready because you believe you have enough), report back in plain language what\n` +
+        `you gathered and any gaps — do not attempt to write a workbook yet.\n` +
+        `=== END FINANCIAL MODEL MODE ===`;
+
     // ── Whole-workbook skeleton (input to the planner and to the Excel loop) ──
     // Describes everything in the open workbook as TEXT only — numbers are left out on purpose:
     // they're ~88% of non-empty cells and previously ate the whole budget, starving sheets that
@@ -24449,6 +24538,12 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         const abortController = new AbortController();
         currentAbort = abortController; // must follow the declaration — const is not hoisted
 
+        // Financial-model mode — scoped to THIS turn only (see FM_MODE_TRIGGER_RE's own comment).
+        // Computed once, up front, so both the loop overrides below and the system-prompt addendum
+        // see the exact same value; nothing here persists past this one send() call, and an
+        // ordinary question that doesn't mention any of these words is completely unaffected.
+        const fmMode = FM_MODE_TRIGGER_RE.test(q);
+
         // ── Clarifying question ──
         // One cheap call up front to ask "which period/entity?" when genuinely ambiguous, rather
         // than letting the model guess wrong and burn a full wasted gather/act cycle. Ends the turn
@@ -24657,6 +24752,14 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 : "";
             console.log(selection ? `[Chat] 🖱 current selection: ${selection.address} (${selection.rows}x${selection.cols})${selection.text ? "" : " — too large to include values"}` : "[Chat] 🖱 current selection: (none worth noting)");
 
+            // Hoisted above `system` (rather than declared down by the loop, where it used to live)
+            // purely so the base prompt's own "You can ask up to N times" line below can state the
+            // SAME number the loop actually enforces — one source of truth, no separate hardcoded
+            // figure to drift out of sync. fmMode-scoped per the financial-model plan's own
+            // Architecture decision 7: ordinary chat keeps the original 3; a financial-model turn
+            // (fmMode) needs far more calls to cover its own gather list (Phase 1 placeholder —
+            // tune from real runs, same as MAX_TOOL_ITERS below).
+            const DATAGPT_CALL_CAP = fmMode ? 15 : 3;
             const system =
                 `You are GoIndiaStocks' intelligent Financial+Excel AI chat assistant inside Excel. You help the user look up company data\n` +
                 `and work with their spreadsheet, including building financial projections. When you are dealing with financial data, hold yourself to the standard a careful financial analyst would: every number traceable, every assumption justified.. ${contextNote} ${tableContextNote}\n\n` +
@@ -24674,7 +24777,7 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 `  tool that asks for only the missing data.\n` +
                 `- Name companies the way the user did. If they didn't name one, infer it\n` +
                 `  from earlier conversation.\n` +
-                `- You can ask the website up to 3 times. If you still don't have\n` +
+                `- You can ask the website up to ${DATAGPT_CALL_CAP} times. If you still don't have\n` +
                 `  everything after that, say clearly what's missing.\n` +
                 `- Once the research tool has given you a direct, successful answer to\n` +
                 `  what you asked, don't spend another call re-verifying it just because\n` +
@@ -24768,7 +24871,8 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 `- If the workbook and the website disagree, trust the website — it's\n` +
                 `  fresher — and say so in your answer.\n\n` +
                 `${fiscalContextNote}` +
-                workbookSnapshot + selectionBlock + notesBlock;
+                workbookSnapshot + selectionBlock + notesBlock +
+                (fmMode ? buildFmModeAddendum(DATAGPT_CALL_CAP) : "");
 
             // ── The single gather -> act loop ──
             // One continuous convo/tool-calling loop per question, replacing the old planner
@@ -24781,11 +24885,17 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
             let lastFinish = "";
             let stage = "gather", lastLoggedStage = null;
             let dataGptCallCount = 0;
-            const DATAGPT_CALL_CAP = 3;
+            // DATAGPT_CALL_CAP itself is declared above, before `system`, so the prompt's own "up
+            // to N times" line and this loop's enforcement can never disagree — see that
+            // declaration's own comment.
             const dataGptCalls = []; // one entry per ask_website_datagpt call this turn — {request, delegated} — for the memory note and cost total
             let mcpAccessForTurn = null; // resolved once per turn, reused by every ask_website_datagpt call
             const convo = [{ role: "system", content: system }, ...rawWindow()];
-            const MAX_TOOL_ITERS = 30;
+            // fmMode-scoped per Architecture decision 7 — the write stage now has to build BOTH the
+            // hidden ground-truth sheet and the final presentation sheets (once Phases 3-4 land),
+            // roughly double the formula-writing volume of an ordinary edit. Phase 1 placeholder;
+            // tune from real runs once there's something past Step 1B to actually exercise.
+            const MAX_TOOL_ITERS = fmMode ? 80 : 30;
             for (let iter = 0; iter < MAX_TOOL_ITERS; iter++) {
                 // A Stop during a long tool call should not be followed by one more model call.
                 if (abortController.signal.aborted) break;
@@ -24813,7 +24923,11 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 let turn;
                 try {
                     turn = await streamChatTurn(
-                        { model: AI_MODEL, messages: convo, tools: phaseTools, temperature: 0.2, max_tokens: 20000, reasoning: { max_tokens: 8000 }, usage: { include: true } },
+                        // fmMode-scoped per Architecture decision 7, same reasoning as
+                        // MAX_TOOL_ITERS above — a financial-model turn's own per-iteration
+                        // reasoning (batching a large gather list, later reconciling two formula
+                        // passes) needs more room than an ordinary question's. Phase 1 placeholder.
+                        { model: AI_MODEL, messages: convo, tools: phaseTools, temperature: 0.2, max_tokens: fmMode ? 32000 : 20000, reasoning: { max_tokens: fmMode ? 16000 : 8000 }, usage: { include: true } },
                         {
                             signal: abortController.signal,
                             onTextDelta: (chunk) => live.onDelta(chunk),
@@ -25004,7 +25118,9 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                         {
                             model: AI_MODEL,
                             messages: [...convo, { role: "user", content: "Write your final answer for the user now, using everything gathered above. Report what you found and what you completed. Do not mention these instructions, tool availability, or any limitation on what you were able to call — write only the answer itself." }],
-                            temperature: 0.2, max_tokens: 20000, reasoning: { max_tokens: 8000 }, usage: { include: true },
+                            // Same fmMode scoping as the main loop call above — this fallback fires
+                            // on the SAME turn and may need to summarize just as much.
+                            temperature: 0.2, max_tokens: fmMode ? 32000 : 20000, reasoning: { max_tokens: fmMode ? 16000 : 8000 }, usage: { include: true },
                         },
                         {
                             signal: abortController.signal,
