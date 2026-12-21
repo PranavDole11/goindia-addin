@@ -22369,10 +22369,45 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `      gathered that happened after the balance-sheet date. THEN apply the holding discount\n` +
         `      (Tier 0, default 0%) — keep this step separate from the NCI deduction, never fold\n` +
         `      the two together. Divide by diluted shares for value per share, at low/point/high\n` +
-        `      beta. No SOTP yet — skip it entirely even if the earlier gather suggested one applies.\n` +
+        `      beta.\n` +
         `   i. Sensitivity: at minimum, a WACC (point +/-1.5pp in 0.5pp steps) x terminal-growth\n` +
         `      (+/-1pp in 0.5pp steps) grid, recomputing value per share with the SAME discounting\n` +
         `      formula as (g)-(h) for each cell — a live grid of formulas, never a pasted table.\n` +
+        `   j. SOTP — ONLY if the checkpoint-confirmed assumptions included an "sotp" block;\n` +
+        `      otherwise skip this step entirely, exactly as before. The checkpoint already\n` +
+        `      recorded each segment's method/peer median multiple/growth adjustment/stake/\n` +
+        `      stake_verified — this step computes the actual EV and value per share from those,\n` +
+        `      it does not re-derive which method to use.\n` +
+        `      - Per segment: EV = LTM segment EBITDA (structured basis, excl. other income) *\n` +
+        `        the confirmed median multiple (after the growth-rule discount already folded into\n` +
+        `        it at the checkpoint), EXCEPT a segment whose method is "market value x stake"\n` +
+        `        (a listed subsidiary — EV = its own market cap) or "invested capital" (pre-revenue\n` +
+        `        — EV = capital invested to date, or 0 if not disclosed, Tier 0 flagged either way).\n` +
+        `        Unallocated/Others, if negative, is capitalised at the blended core multiple as a\n` +
+        `        DEDUCTION, never multiplied as if it were a normal positive-EBITDA segment.\n` +
+        `      - Attributable EV_i = EV_i * stake_i. This REPLACES the DCF's own NCI deduction for\n` +
+        `        SOTP purposes — never apply both a stake discount AND an NCI haircut to the same\n` +
+        `        segment's value.\n` +
+        `      - Stake calibration check: implied outside-investor share = SUM((1-stake_i) *\n` +
+        `        segment NOPAT_i) / SUM(segment NOPAT_i), LTM. Compare with the reported\n` +
+        `        consolidated NCI share of PAT from the ground-truth P&L (c) — flag if the gap\n` +
+        `        exceeds 4 percentage points; a Tier 0 (unverified) stake is more likely the cause\n` +
+        `        than a data error.\n` +
+        `      - Bridge: SUM(attributable segment EV) + any pre-revenue businesses (Tier 0) + cash\n` +
+        `        + current investments + long-term investments (listed holdings at market value *\n` +
+        `        stake where available, else book value, flagged) - consolidated gross borrowings\n` +
+        `        ONCE (never per segment) - the SAME debt-like-events cells the DCF bridge (h) used.\n` +
+        `        THEN the SAME holding-discount cell (h) used, once. Divide by diluted shares.\n` +
+        `      - Reconciliation with the DCF (REQUIRED, not optional — this is how a SOTP build\n` +
+        `        checks its own correctness): DCF implied multiple = DCF EV (h, before NCI) /\n` +
+        `        consolidated LTM EBITDA. Per-segment gap_i = (that segment's own confirmed\n` +
+        `        multiple - the DCF implied multiple) * that segment's LTM EBITDA. Add a check row:\n` +
+        `        SUM(gap_i) minus (SOTP EV at 100% ownership - DCF EV) — must be 0. If it isn't,\n` +
+        `        the SOTP and DCF bridges have drifted apart somewhere; find the real mismatch\n` +
+        `        rather than forcing the check row to read zero.\n` +
+        `      - SOTP sensitivity: a 5x5 grid of value per share against the multiples of the TWO\n` +
+        `        segments with the largest attributable EV share, re-blending the Others/\n` +
+        `        unallocated multiple in every cell — live formulas, same rule as (i).\n` +
         `4. Call recalculate_and_check on "_FM_GroundTruth". Fix anything it flags before going\n` +
         `   further — a formula error here means every later phase inherits it.\n` +
         `5. Call audit_workbook scoped to "_FM_GroundTruth" and confirm the balance-sheet-tie and\n` +
@@ -22385,8 +22420,11 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `   what the FINAL SHEETS section below does.\n\n` +
         `FINAL SHEETS (only after the ground-truth sheet is built, verified, and hidden)\n` +
         `Build Segment Build, P&L, Balance Sheet, Cash Flow, DCF, Sensitivity, and Segment ROIC (one\n` +
-        `sheet each) — the polished, user-facing version. No SOTP sheet yet (still deferred). Cover\n` +
-        `and Summary, and the full 28-row Checks sheet, are also not built yet — don't create them.\n` +
+        `sheet each) — the polished, user-facing version. Also build an SOTP sheet, but ONLY if\n` +
+        `step (j) above actually produced one on "_FM_GroundTruth" — if there's no SOTP block\n` +
+        `(single-segment company, or the trigger conditions didn't apply), don't create this sheet\n` +
+        `at all, don't leave an empty one. Cover and Summary, and the full 28-row Checks sheet, are\n` +
+        `still not built yet — don't create them.\n` +
         `1. Each final sheet gets its OWN formulas, written again from Inputs/FM Assumptions using\n` +
         `   the SAME rules as the ground-truth sheet (step 3 above) — never a cross-sheet reference\n` +
         `   INTO "_FM_GroundTruth" for a headline number, and never a copy-pasted value out of it.\n` +
@@ -22401,13 +22439,13 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `     (#FFF2CC) on key-lever/Tier-0 cells.\n` +
         `   - Use named_ranges to create defined names for the headline cells you write: Price,\n` +
         `     Shares, RiskFree, ERP, ValuationDate, TerminalGrowth, HoldingDiscount, WACC_Point,\n` +
-        `     DCF_ValuePerShare (SOTP_ValuePerShare only once SOTP exists).\n` +
+        `     DCF_ValuePerShare, and SOTP_ValuePerShare too, if you built an SOTP sheet.\n` +
         `   - Set each sheet's tab colour with modify_structure's set_tab_color action: green for\n` +
         `     the statement sheets (Segment Build, P&L, Balance Sheet, Cash Flow, Segment ROIC),\n` +
-        `     purple for valuation sheets (DCF, Sensitivity).\n` +
+        `     purple for valuation sheets (DCF, Sensitivity, and SOTP if built).\n` +
         `   - Conditional formats (conditional_format): red for a check row that isn't 0, red for\n` +
         `     negative upside, "BELOW WACC" rows on Segment ROIC in red, a red-white-green colour\n` +
-        `     scale on the Sensitivity grid.\n` +
+        `     scale on the Sensitivity grid (and the SOTP sensitivity grid, if built).\n` +
         `   - Data validation (data_validation) on every Tier-0/manual cell you reference here —\n` +
         `     a list of Yes/No where that's the shape, a decimal range (e.g. 0 to 0.2) for a\n` +
         `     percentage-shaped one.\n` +
@@ -22428,9 +22466,11 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `   inside tolerance. A row outside tolerance means one of the two passes has a real\n` +
         `   mistake — find and fix it in whichever sheet is wrong (check the ground-truth sheet's\n` +
         `   own logic too; it is not automatically the correct one just because it was built first).\n` +
-        `5. Report back plainly: which final sheets were built, that every reproduction-check row is\n` +
-        `   inside tolerance (or isn't — say which and why), and that this is still not the fully\n` +
-        `   finished deliverable — no Cover/Summary, no SOTP, no Checks sheet yet in this version.\n` +
+        `5. Report back plainly: which final sheets were built (including whether SOTP applied and\n` +
+        `   was built), that every reproduction-check row is inside tolerance (or isn't — say which\n` +
+        `   and why), the SOTP-vs-DCF reconciliation result if SOTP was built, and that this is\n` +
+        `   still not the fully finished deliverable — no Cover/Summary, no Checks sheet yet in\n` +
+        `   this version.\n` +
         `=== END FINANCIAL MODEL MODE ===`;
 
     // The checkpoint tool itself — gather-stage-only, offered ONLY on an fmMode turn (see
@@ -25223,9 +25263,11 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
             // SAME number the loop actually enforces — one source of truth, no separate hardcoded
             // figure to drift out of sync. fmMode-scoped per the financial-model plan's own
             // Architecture decision 7: ordinary chat keeps the original 3; a financial-model turn
-            // (fmMode) needs far more calls to cover its own gather list (Phase 1 placeholder —
-            // tune from real runs, same as MAX_TOOL_ITERS below).
-            const DATAGPT_CALL_CAP = fmMode ? 15 : 3;
+            // (fmMode) needs far more calls to cover its own gather list. Raised again in Phase 5
+            // (15 -> 20) for SOTP's own extra gather (peer snapshots per segment, a subsidiary
+            // prospectus) — still a placeholder pending a real run's actual call count, same as
+            // MAX_TOOL_ITERS below.
+            const DATAGPT_CALL_CAP = fmMode ? 20 : 3;
             const system =
                 `You are GoIndiaStocks' intelligent Financial+Excel AI chat assistant inside Excel. You help the user look up company data\n` +
                 `and work with their spreadsheet, including building financial projections. When you are dealing with financial data, hold yourself to the standard a careful financial analyst would: every number traceable, every assumption justified.. ${contextNote} ${tableContextNote}\n\n` +
@@ -25357,11 +25399,13 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
             const dataGptCalls = []; // one entry per ask_website_datagpt call this turn — {request, delegated} — for the memory note and cost total
             let mcpAccessForTurn = null; // resolved once per turn, reused by every ask_website_datagpt call
             const convo = [{ role: "system", content: system }, ...rawWindow()];
-            // fmMode-scoped per Architecture decision 7 — the write stage now has to build BOTH the
-            // hidden ground-truth sheet and the final presentation sheets (once Phases 3-4 land),
-            // roughly double the formula-writing volume of an ordinary edit. Phase 1 placeholder;
-            // tune from real runs once there's something past Step 1B to actually exercise.
-            const MAX_TOOL_ITERS = fmMode ? 80 : 30;
+            // fmMode-scoped per Architecture decision 7 — the write stage builds BOTH the hidden
+            // ground-truth sheet and the final presentation sheets, roughly double the
+            // formula-writing volume of an ordinary edit. Raised again in Phase 5 (80 -> 110) for
+            // the SOTP block's own extra compute/build volume on BOTH passes (peer multiples,
+            // stake calibration, the bridge, the required DCF reconciliation, a second 5x5
+            // sensitivity grid) — still a placeholder; tune from a real multi-segment run.
+            const MAX_TOOL_ITERS = fmMode ? 110 : 30;
             for (let iter = 0; iter < MAX_TOOL_ITERS; iter++) {
                 // A Stop during a long tool call should not be followed by one more model call.
                 if (abortController.signal.aborted) break;
