@@ -6362,11 +6362,38 @@ function applyRibbonView() {
                             // selection, or one with no metric picked yet, keeps the full list.
                             const includeAnnual = !metricsInPlay.length || !metricsInPlay.every(dtFnV4IsQuarterlyOnlyMetric);
                             const includeQuarterly = !metricsInPlay.length || !metricsInPlay.every(dtFnV4IsAnnualOnlyMetric);
-                            const currentYear = new Date().getFullYear();
+                            // Live bug: this used to push BOTH the annual entry and all 4 quarters
+                            // for `currentYear + 1` unconditionally — on today's date (whatever that
+                            // is when this runs), that is next fiscal year's suggestions, including
+                            // ones that haven't even happened yet (e.g. in December, "Q4 FY<next>"
+                            // is still 3+ months in the future — the April-March fiscal year this
+                            // app uses means Q4 of the FY that STARTED this April doesn't even
+                            // BEGIN until next January; see QUARTER_MONTH_BY_NO's own comment on
+                            // that mapping). Offering a period that cannot possibly have data yet
+                            // reads as the list being wrong, not just incomplete — reported live as
+                            // "why is there a 2027 option" / "Q4 FY27 hasn't even arrived".
+                            // Fixed: every candidate is now checked against the SAME fiscal
+                            // quarter-end calendar this app already resolves a typed period
+                            // against (QUARTER_MONTH_BY_NO + the Q4-shares-the-FY's-own-year rule
+                            // literalPeriodValue uses) and dropped if that quarter/year hasn't
+                            // ended yet as of right now. An annual entry's own "ended" check is
+                            // just its Q4's — the fiscal year's last quarter IS the fiscal year's
+                            // own close.
+                            const now = new Date();
+                            const fiscalQuarterEndDate = (fiscalYear, quarterNo) => {
+                                const calendarYear = quarterNo === 4 ? fiscalYear : fiscalYear - 1;
+                                const monthIndex = { 1: 5, 2: 8, 3: 11, 4: 2 }[quarterNo]; // Jun/Sep/Dec/Mar, 0-based
+                                return new Date(calendarYear, monthIndex + 1, 0, 23, 59, 59, 999); // day 0 of next month = last day of this one
+                            };
+                            const currentYear = now.getFullYear();
                             for (let i = 0; i < 7; i++) {
                                 const y = currentYear + 1 - i;
-                                if (includeAnnual) out.push(String(y));
-                                if (includeQuarterly) for (let q = 4; q >= 1; q--) out.push(`Q${q} FY${y}`);
+                                if (includeAnnual && now >= fiscalQuarterEndDate(y, 4)) out.push(String(y));
+                                if (includeQuarterly) {
+                                    for (let q = 4; q >= 1; q--) {
+                                        if (now >= fiscalQuarterEndDate(y, q)) out.push(`Q${q} FY${y}`);
+                                    }
+                                }
                             }
                             return out;
                         }
@@ -8903,54 +8930,78 @@ function applyRibbonView() {
                     dtFnV4RenderGridEndCell();
                 });
                 dtV4GridInsertBtnEl.addEventListener("click", async () => {
-                    // Reported live: Apply said "5 of 156" and Insert wrote only the 5 shown — the
-                    // preview's own row cap (DT_V4_FILTER_ROWS_INTO_GRID) is a rendering limit on
-                    // the LIVE table, never a cap on what actually gets written. Swap the full
-                    // matched/ticked set in for JUST the spec/opts build below, then restore —
-                    // the on-screen preview itself must stay exactly as it was, untouched.
-                    const fullEntities = dtFnV4GridFullFilteredEntities();
-                    const restoreEntities = dtFnV4State.gridEntities;
-                    if (fullEntities) dtFnV4State.gridEntities = fullEntities.concat([""]);
-                    // F&O (json_shape.fields): dtFnV4GridOptsFor's own periodsAvailableForRow reads
-                    // dtFnV4ContractPeriodsResolved SYNCHRONOUSLY, which is only ever warmed as a
-                    // side effect of the periods dropdown actually having been opened for a given
-                    // contract (dtFnV4GetAxisCandidates's own "periods" branch). A contract added
-                    // without that dropdown ever being opened for it (e.g. the period was already
-                    // set before this contract was added) left the cache cold — a genuine period
-                    // mismatch then sailed straight through as "unknown, don't block" and wrote a
-                    // formula that failed at Excel-evaluation time instead of blanking the cell.
-                    // Confirmed live: "No match for that metric/period (traversal stopped at a
-                    // 'get' step)." Awaiting every picked contract's own period fetch here — right
-                    // before the spec/opts (and their periodsAvailableForRow closure) get built —
-                    // guarantees the cache is warm for every contract actually in play, so the
-                    // blank-cell safety net can never be silently skipped just because of timing.
-                    const activeEntry = dtFnEntityDefsByName.get(dtFnActiveEntityType);
-                    if (activeEntry && activeEntry.json_shape && Array.isArray(activeEntry.json_shape.fields)) {
-                        await Promise.all(dtFnV4GridFilledFor("entities").map((instrumentName) =>
-                            dtFnV4LoadContractPeriods(activeEntry, instrumentName).catch(() => {})));
-                    }
-                    const spec = dtFnV4GridSpec();
-                    const opts = spec ? dtFnV4GridOptsFor(spec) : null;
-                    if (fullEntities) dtFnV4State.gridEntities = restoreEntities;
-
-                    dtV4GridStatusEl.style.display = "none";
-                    if (!spec) {
-                        dtV4GridStatusEl.className = "fb-status err";
-                        dtV4GridStatusEl.textContent = "Add values for companies, metrics, and a period before inserting.";
-                        dtV4GridStatusEl.style.display = "block";
-                        return;
-                    }
+                    // Reported live: nothing told the user an insert was even in progress between
+                    // the click and the "✓ Wrote…" message showing up — on a big grid, or an F&O
+                    // table whose period warm-up below has real network fetches to make, that gap
+                    // can run several seconds with the button looking exactly as it had before the
+                    // click, reading as "nothing happened" rather than "still working". Swapped
+                    // for a spinner + label for the ENTIRE click-to-message window (not just the
+                    // dtFnV4Insert call itself — the period warm-up a few lines down is already
+                    // part of "inserting" from the user's own point of view), restored in the
+                    // finally below on every exit path — the early "Add values…" validation
+                    // return, a successful insert, OR a thrown error — so the button can never get
+                    // stuck mid-spin.
+                    const dtV4GridInsertBtnOriginalHtml = dtV4GridInsertBtnEl.innerHTML;
+                    dtV4GridInsertBtnEl.disabled = true;
+                    dtV4GridInsertBtnEl.classList.add("dt-v4-btn-busy");
+                    dtV4GridInsertBtnEl.innerHTML = `<span class="dt-v4-btn-spinner" aria-hidden="true"></span>Inserting…`;
                     try {
-                        const res = await dtFnV4Insert({
-                            kind: "grid",
-                            opts,
-                            startCell: dtV4GridStartCellInputEl.value.trim(),
-                        });
-                        dtV4GridStatusEl.className = `fb-status ${res.ok ? "ok" : "err"}`;
-                        dtV4GridStatusEl.textContent = res.message;
-                        dtV4GridStatusEl.style.display = "block";
-                    } catch (e) {
-                        dtV4GridStatusEl.className = "fb-status err"; dtV4GridStatusEl.textContent = e.message || "Insert failed."; dtV4GridStatusEl.style.display = "block";
+                        // Reported live: Apply said "5 of 156" and Insert wrote only the 5 shown —
+                        // the preview's own row cap (DT_V4_FILTER_ROWS_INTO_GRID) is a rendering
+                        // limit on the LIVE table, never a cap on what actually gets written. Swap
+                        // the full matched/ticked set in for JUST the spec/opts build below, then
+                        // restore — the on-screen preview itself must stay exactly as it was,
+                        // untouched.
+                        const fullEntities = dtFnV4GridFullFilteredEntities();
+                        const restoreEntities = dtFnV4State.gridEntities;
+                        if (fullEntities) dtFnV4State.gridEntities = fullEntities.concat([""]);
+                        // F&O (json_shape.fields): dtFnV4GridOptsFor's own periodsAvailableForRow
+                        // reads dtFnV4ContractPeriodsResolved SYNCHRONOUSLY, which is only ever
+                        // warmed as a side effect of the periods dropdown actually having been
+                        // opened for a given contract (dtFnV4GetAxisCandidates's own "periods"
+                        // branch). A contract added without that dropdown ever being opened for it
+                        // (e.g. the period was already set before this contract was added) left
+                        // the cache cold — a genuine period mismatch then sailed straight through
+                        // as "unknown, don't block" and wrote a formula that failed at
+                        // Excel-evaluation time instead of blanking the cell. Confirmed live: "No
+                        // match for that metric/period (traversal stopped at a 'get' step)."
+                        // Awaiting every picked contract's own period fetch here — right before
+                        // the spec/opts (and their periodsAvailableForRow closure) get built —
+                        // guarantees the cache is warm for every contract actually in play, so the
+                        // blank-cell safety net can never be silently skipped just because of
+                        // timing.
+                        const activeEntry = dtFnEntityDefsByName.get(dtFnActiveEntityType);
+                        if (activeEntry && activeEntry.json_shape && Array.isArray(activeEntry.json_shape.fields)) {
+                            await Promise.all(dtFnV4GridFilledFor("entities").map((instrumentName) =>
+                                dtFnV4LoadContractPeriods(activeEntry, instrumentName).catch(() => {})));
+                        }
+                        const spec = dtFnV4GridSpec();
+                        const opts = spec ? dtFnV4GridOptsFor(spec) : null;
+                        if (fullEntities) dtFnV4State.gridEntities = restoreEntities;
+
+                        dtV4GridStatusEl.style.display = "none";
+                        if (!spec) {
+                            dtV4GridStatusEl.className = "fb-status err";
+                            dtV4GridStatusEl.textContent = "Add values for companies, metrics, and a period before inserting.";
+                            dtV4GridStatusEl.style.display = "block";
+                            return;
+                        }
+                        try {
+                            const res = await dtFnV4Insert({
+                                kind: "grid",
+                                opts,
+                                startCell: dtV4GridStartCellInputEl.value.trim(),
+                            });
+                            dtV4GridStatusEl.className = `fb-status ${res.ok ? "ok" : "err"}`;
+                            dtV4GridStatusEl.textContent = res.message;
+                            dtV4GridStatusEl.style.display = "block";
+                        } catch (e) {
+                            dtV4GridStatusEl.className = "fb-status err"; dtV4GridStatusEl.textContent = e.message || "Insert failed."; dtV4GridStatusEl.style.display = "block";
+                        }
+                    } finally {
+                        dtV4GridInsertBtnEl.classList.remove("dt-v4-btn-busy");
+                        dtV4GridInsertBtnEl.innerHTML = dtV4GridInsertBtnOriginalHtml;
+                        dtV4GridInsertBtnEl.disabled = !dtFnV4GridSpec();
                     }
                 });
                 // Resets the sandbox back to its just-opened shape so the user can lay out a
@@ -9097,21 +9148,48 @@ function applyRibbonView() {
                         : dtFnV4RehydrateGridOpts(req.opts || {});
                     const typed = String(req.startCell || "").trim();
                     const parsedAddr = typed ? dtFnV4ParseCellAddress(typed) : null;
+                    // Needed up front for EITHER path now — a typed address gets the exact same
+                    // overlap check the "no address" path's getSelectedCellAnchor already did, so
+                    // this can no longer live only inside that branch (see the "parsedAddr" branch
+                    // below, which used to skip straight to dtFnV4ResolveWriteTarget with no blank
+                    // check at all — the actual overwrite bug this block exists to fix).
+                    const probe = buildLiveFormulaGrid(opts, { row: 1, col: 1 });
+                    const neededRows = (probe ? probe.rows.length : 1) + 1 + QD_TABLE_META_ROWS + (probe && probe.singleCompanyName ? 1 : 0);
+                    const neededCols = probe ? probe.columns.length : 1;
+
                     let writeTarget;
-                    if (parsedAddr) writeTarget = await dtFnV4ResolveWriteTarget(parsedAddr);
-                    else {
-                        const probe = buildLiveFormulaGrid(opts, { row: 1, col: 1 });
-                        const neededRows = (probe ? probe.rows.length : 1) + 1 + QD_TABLE_META_ROWS + (probe && probe.singleCompanyName ? 1 : 0);
-                        const neededCols = probe ? probe.columns.length : 1;
-                        writeTarget = (await getSelectedCellAnchor(neededRows, neededCols)) || (await findFirstBlankBlock(neededRows, neededCols));
+                    // Set only when the spot the user asked for (typed, or their current
+                    // selection) already had content and this had to pick somewhere else instead
+                    // — never for the ordinary "no address typed and nothing selected" case, where
+                    // landing in the first blank block is just the normal, unsurprising behavior
+                    // and doesn't deserve a "moved to avoid overwriting" notice.
+                    let movedToAvoidOverwrite = false;
+                    if (parsedAddr) {
+                        const typedTarget = await dtFnV4ResolveWriteTarget(parsedAddr);
+                        if (await dtFnV4BlockIsBlank(typedTarget.row, typedTarget.col, neededRows, neededCols)) {
+                            writeTarget = typedTarget;
+                        } else {
+                            writeTarget = await findFirstBlankBlock(neededRows, neededCols);
+                            movedToAvoidOverwrite = true;
+                        }
+                    } else {
+                        const { anchor, occupied } = await dtFnV4ReadSelectionOccupancy(neededRows, neededCols);
+                        if (anchor) {
+                            writeTarget = anchor;
+                        } else {
+                            writeTarget = await findFirstBlankBlock(neededRows, neededCols);
+                            movedToAvoidOverwrite = occupied;
+                        }
                     }
                     const grid = buildLiveFormulaGrid(opts, writeTarget);
                     if (!grid) return { ok: false, message: "Nothing to insert." };
                     const sheetName = await writeDownloadedTableToSheet(grid, writeTarget, grid.singleCompanyName ? { companyName: grid.singleCompanyName, label: grid.singleEntityLabel } : null, true);
-                    return {
-                        ok: true,
-                        message: `✓ Wrote ${grid.rows.length} row${grid.rows.length === 1 ? "" : "s"} to "${sheetName}" at ${blockAddress(writeTarget.row, writeTarget.col, grid.rows.length + 1, grid.columns.length)}.`,
-                    };
+                    let message = `✓ Wrote ${grid.rows.length} row${grid.rows.length === 1 ? "" : "s"} to "${sheetName}" at ${blockAddress(writeTarget.row, writeTarget.col, grid.rows.length + 1, grid.columns.length)}.`;
+                    if (movedToAvoidOverwrite) {
+                        const avoidedSpot = typed ? `the cell you typed (${typed})` : "your selected cell";
+                        message += ` Note: ${avoidedSpot} already had content there, so the table was placed here instead to avoid overwriting it.`;
+                    }
+                    return { ok: true, message };
                 };
 
                 // Every message both ways carries this tag, so the Google sign-in dialog's own
@@ -9538,8 +9616,18 @@ function applyRibbonView() {
             // generic warning) makes that visible in the console if it happens again. Returns null
             // if the selection can't be read OR isn't blank, so the caller can fall back to the
             // blank-space search instead.
-            const getSelectedCellAnchor = async (neededRows, neededCols) => {
-                let result = null;
+            //
+            // dtFnV4ReadSelectionOccupancy below is the SAME read, just reporting WHY it came back
+            // without an anchor — getSelectedCellAnchor collapses "unreadable selection" and
+            // "selection already has content" into the same null on purpose (every caller except
+            // the Table Builder's own dtFnV4PerformInsert just wants "give me somewhere safe to
+            // write, I don't care why this spot wasn't it"), but Table Builder's own overwrite
+            // notice (see its own comment) only makes sense for the second case — telling someone
+            // "you had nothing selected" was never worth a warning, only "your selection already
+            // had something in it, so this had to move elsewhere" is.
+            const dtFnV4ReadSelectionOccupancy = async (neededRows, neededCols) => {
+                let anchor = null;
+                let occupied = false;
                 try {
                     await Excel.run(async (context) => {
                         const range = context.workbook.getSelectedRange();
@@ -9552,15 +9640,35 @@ function applyRibbonView() {
                         checkRange.load("values");
                         await context.sync();
                         const isBlank = checkRange.values.every(row => row.every(v => v === "" || v === null || v === undefined));
-                        if (!isBlank) return; // leave result null — the selected spot already has content, fall back
+                        if (!isBlank) { occupied = true; return; } // leave anchor null — the selected spot already has content, fall back
 
-                        result = { sheetName: sheet.name, row: range.rowIndex + 1, col: range.columnIndex + 1 };
+                        anchor = { sheetName: sheet.name, row: range.rowIndex + 1, col: range.columnIndex + 1 };
                     });
                 } catch (e) {
                     console.warn(`[QueryData] couldn't read the current selection (${e.code || "?"}: ${e.message || e}), falling back to the blank-space search.`, e);
-                    result = null;
+                    anchor = null;
+                    occupied = false; // genuinely unknown, not "known occupied" — don't claim it was
                 }
-                return result;
+                return { anchor, occupied };
+            };
+            const getSelectedCellAnchor = async (neededRows, neededCols) => (await dtFnV4ReadSelectionOccupancy(neededRows, neededCols)).anchor;
+
+            // dtFnV4PerformInsert's own twin check for a TYPED start cell (the Range field, or a
+            // dialog request carrying req.startCell) — a specific address the user typed deserves
+            // the exact same "never silently overwrite" guarantee a selection-based anchor already
+            // gets above; before this existed, a typed address skipped straight to
+            // dtFnV4ResolveWriteTarget with no blank check at all, which is the actual overwrite
+            // bug this pair of checks exists to close.
+            const dtFnV4BlockIsBlank = async (row, col, neededRows, neededCols) => {
+                let blank = true;
+                await Excel.run(async (context) => {
+                    const sheet = context.workbook.worksheets.getActiveWorksheet();
+                    const checkRange = sheet.getRangeByIndexes(row - 1, col - 1, neededRows, neededCols);
+                    checkRange.load("values");
+                    await context.sync();
+                    blank = checkRange.values.every((r) => r.every((v) => v === "" || v === null || v === undefined));
+                });
+                return blank;
             };
 
             // ── Local trajectory trace (one file per question) ──

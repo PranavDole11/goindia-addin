@@ -2000,6 +2000,21 @@
                     .dt-v4-btn-ghost:hover { background: #e3e9f1; }
                     .dt-v4-btn-primary { background: linear-gradient(110deg, #0f2847, #1d4775); color: #fff; box-shadow: 0 5px 12px rgba(23,56,95,.16); }
                     .dt-v4-btn-primary:disabled { opacity: .55; cursor: default; box-shadow: none; }
+                    /* Insert table's own busy state (dtV4GridInsertBtnEl's click handler) — swapped
+                       in for the button's normal label for as long as the write is in flight, so a
+                       multi-second insert (a big grid, a slow period warm-up) doesn't read as the
+                       click having done nothing. Reuses the existing @keyframes spin (see
+                       #loginSpinner above) rather than a second copy of the same rotation. White
+                       border/top-border pair instead of #loginSpinner's grey/white one, since this
+                       sits on dt-v4-btn-primary's own dark gradient, not a light background. The
+                       disabled state's own opacity rule above still applies on top of this, which
+                       is deliberate — a dimmed, spinning button reads as "busy", not "broken". */
+                    .dt-v4-btn-primary.dt-v4-btn-busy { display: flex; align-items: center; justify-content: center; gap: 7px; opacity: .85; }
+                    .dt-v4-btn-spinner {
+                        width: 13px; height: 13px; border-radius: 50%;
+                        border: 2px solid rgba(255,255,255,.35); border-top-color: #fff;
+                        animation: spin .7s linear infinite; flex: none;
+                    }
                     /* .dt-v4-startcell-row/.dt-v4-grid-preview/.dt-v4-grid-more lived here — the
                        checklist's own preview table and single-formula box, removed along with
                        the checklist. The sandbox's own table uses .dt-v4-simtable instead. */
