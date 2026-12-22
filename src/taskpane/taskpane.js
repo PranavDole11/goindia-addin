@@ -22374,6 +22374,7 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         { type: "function", function: { name: "get_workbook_overview", description: "Get a structural overview of the workbook: sheet names, dimensions, header rows, named ranges, tables, and chart/pivot counts. Call this at the start of a task, or when you need to understand the workbook's structure before reading specific ranges. Pass sheet_name for a detailed view of one sheet (headers, tables, named ranges, a data preview).", parameters: { type: "object", properties: { sheet_name: { type: "string", description: "Optional — return detailed info for this one sheet instead of the whole-workbook summary." } } } } },
         { type: "function", function: { name: "read_range", description: "Read cell values, formulas, and number formats from a range in the user's open workbook (e.g. \"A1:D10\" or \"Sheet2!B3:B20\"). Always call this before writing a formula that references existing cells — never guess row/column positions.", parameters: { type: "object", properties: { range: { type: "string", description: "A1-notation range, optionally sheet-qualified, e.g. \"A1:D10\" or \"Sheet2!A1:B5\". If no sheet is given, uses the active sheet." } }, required: ["range"] } } },
         { type: "function", function: { name: "create_sheet", description: "Create a new, blank worksheet. write_cells/fill_formula only work on sheets that already exist — call this first if the sheet the user wants doesn't exist yet.", parameters: { type: "object", properties: { name: { type: "string", description: "Name for the new sheet (max 31 characters, can't contain \\ / ? * [ ] or :)." }, activate: { type: "boolean", description: "Switch the workbook view to the new sheet after creating it. Default true." } }, required: ["name"] } } },
+        { type: "function", function: { name: "scaffold_sheet", description: "Create a professionally formatted sheet with its first table in one call — a navy title band, an optional description line, an optional gray section-title band, and a navy/white table header row, all pre-colored and pre-formatted. Call this once per sheet, and again (same sheet_name) to add another table further down the SAME sheet once you've already scaffolded it — the title band is only written on the first call; later calls append below whatever's already there. This is a formatting primitive, not a fixed template: YOU still decide what sheets and tables a given company's model needs (a multi-segment company's Segment Build/SOTP, a bank's Net Interest Income/loan book/asset quality — whatever applies) — this tool just removes the hand-formatting work once you've decided. Leaves every data cell in the table blank for you to fill with write_cells/fill_formula afterward. Returns header_row and first_body_row so you know exactly which row to start writing at.", parameters: { type: "object", properties: { sheet_name: { type: "string", description: "Sheet to create, or add a table to if it already exists (max 31 characters, can't contain \\ / ? * [ ] or :)." }, tab_color: { type: "string", enum: ["navy", "tan", "lightblue", "red"], description: "Only applied when the sheet is being created fresh. navy = cover/summary-style sheet; tan = input/assumption-style sheet; lightblue = statement-style sheet; red = valuation/forward-looking sheet (this file's own convention: red also marks forecast-year column headers on every statement sheet)." }, title: { type: "string", description: "Title-band text, e.g. \"Reliance Industries Ltd — DCF\". Only written when the sheet is being created fresh." }, description: { type: "string", description: "One-line note under the title (e.g. units/coverage). Only written when the sheet is being created fresh." }, table_title: { type: "string", description: "Gray section-band label above THIS table, e.g. \"COST OF CAPITAL\". Omit to go straight to the header row." }, headers: { type: "array", items: { type: "string" }, description: "This table's column header labels, e.g. [\"Check\",\"Value\",\"PASS/FLAG\",\"Rule\"] or [\"Fiscal year\",\"FY22A\",\"FY23A\",...]." }, column_formats: { type: "array", items: { type: "string" }, description: "Optional — a number format per header column (same length as headers), pre-applied to 60 blank rows below the header so a value/formula you write later already displays correctly. Omit an entry (empty string) to leave that column General." } }, required: ["sheet_name", "headers"] } } },
         { type: "function", function: { name: "write_cells", description: "Write values and/or formulas (strings starting with \"=\") to a range of cells, starting at start_cell. Only touches the cells you specify — everything else on the sheet is left alone. Blocks by default if the target already has data; only pass allow_overwrite:true after the user has actually confirmed they want that data overwritten.", parameters: { type: "object", properties: { start_cell: { type: "string", description: "Top-left cell to write from, e.g. \"A1\" or \"Sheet2!B3\"." }, values: { type: "array", items: { type: "array" }, description: "2D array of values/formulas. Each inner array is a row." }, allow_overwrite: { type: "boolean", description: "Set true to overwrite existing data in the target range. Default false." } }, required: ["start_cell", "values"] } } },
         { type: "function", function: { name: "fill_formula", description: "Fill one formula across a range using Excel's own AutoFill — relative references adjust per cell automatically, the same as dragging the fill handle. Use this instead of building a large 2D formula array by hand.", parameters: { type: "object", properties: { range: { type: "string", description: "Target range to fill, e.g. \"B2:B20\" or \"Sheet1!C3:F20\". Single contiguous range only." }, formula: { type: "string", description: "Formula to fill, starting with \"=\", e.g. \"=SUM(B2:B10)\"." }, allow_overwrite: { type: "boolean", description: "Set true to overwrite existing data in the target range. Default false." } }, required: ["range", "formula"] } } },
         { type: "function", function: { name: "recalculate_and_check", description: "Force Excel to recalculate every formula, then scan for formula errors (#REF!, #DIV/0!, #VALUE!, etc.). Call this after write_cells/fill_formula to confirm an edit didn't break anything downstream, instead of just assuming it worked.", parameters: { type: "object", properties: { sheet_name: { type: "string", description: "Optional — scope the error scan to just this sheet. Omit to scan every visible sheet." } } } } },
@@ -22427,7 +22428,7 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
     // review_fm_assumptions included unconditionally here even though it's only ever OFFERED on an
     // fmMode turn (see phaseTools' own fmMode branch, further down) — this Set just says how to
     // handle the call IF it happens; a tool that's never offered simply never reaches it.
-    const EXCEL_SELF_MANAGED_UI_TOOLS = new Set(["create_sheet", "write_cells", "fill_formula", "undo_last_change", "modify_structure", "named_ranges", "confirm_companies", "review_fm_assumptions", "prefetch_financial_data"]);
+    const EXCEL_SELF_MANAGED_UI_TOOLS = new Set(["create_sheet", "write_cells", "fill_formula", "undo_last_change", "modify_structure", "named_ranges", "confirm_companies", "review_fm_assumptions", "prefetch_financial_data", "scaffold_sheet"]);
 
     // ── The two DataGPT-loop-specific tools (single-loop, two-stage architecture) ──
     // Neither is dispatched through callTool()/EXCEL_TOOL_NAMES — both are handled directly inside
@@ -22501,6 +22502,10 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `reconciling the model's own key outputs (balance sheet ties, cash ties, and any other\n` +
         `sanity check you judge worth including) with a clear PASS/FLAG per row.\n\n` +
         `PRESENTATION\n` +
+        `- Call scaffold_sheet for each sheet (and again for another table further down the same\n` +
+        `  sheet) before writing its numbers — it creates the formatted title band, section label,\n` +
+        `  and table header row in one call, so you only have to decide the numbers/formulas and\n` +
+        `  the cross-sheet links, not the colouring.\n` +
         `- Navy (#173760) title bands, white bold text, linking back to wherever the user lands\n` +
         `  first.\n` +
         `- Text colour: blue (#1155CC) for a hard-coded input, black for a same-sheet formula,\n` +
@@ -24088,6 +24093,142 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         }
     }
 
+    // Style constants confirmed by inspecting financial_model/Book_43_formatted.xlsx (a real,
+    // fully-built reference model) with openpyxl this session — not invented. tab_color is a
+    // small named enum rather than a hex string so the model doesn't need to remember/guess a
+    // code; the four values are the ONLY tab colors actually used anywhere in that file. Note
+    // "red" doubles as that file's own FORECAST-year column-header color on every statement
+    // sheet (vs. navy for actual years) — red consistently means "forward-looking," not just "a
+    // valuation sheet's own tab."
+    const SCAFFOLD_TAB_COLORS = { navy: "#173760", tan: "#FFF2B2", lightblue: "#DCE6F2", red: "#B80000" };
+    const SCAFFOLD_TITLE_FILL = "#173760";
+    const SCAFFOLD_SECTION_FILL = "#F2F2F2";
+    const SCAFFOLD_HEADER_FILL = "#173760";
+
+    // Tool handler for scaffold_sheet — a reusable formatting primitive, NOT a fixed sheet
+    // template (see the plan: a fixed multi-sheet template can't cover a bank/NBFC's completely
+    // different statement structure). One call creates a sheet (title band + description, first
+    // call only) with its first formatted table; a later call on the SAME sheet name appends
+    // another formatted table below whatever's already there, leaving the title band untouched.
+    // Self-managed (own confirm/running card) for the same reason toolCreateSheet is — creating a
+    // brand-new sheet is the one part of this tool that can surprise the user; appending a table
+    // to a sheet the model already scaffolded does not ask again, matching format_cells/autofit's
+    // own no-confirmation precedent for pure formatting.
+    async function toolScaffoldSheet(args) {
+        const sheetName = String((args && args.sheet_name) || "").trim().slice(0, 31);
+        if (!sheetName) return { error: "sheet_name is required" };
+        if (/[\\/?*[\]:]/.test(sheetName)) return { error: "Sheet names can't contain \\ / ? * [ ] or :" };
+        const headers = Array.isArray(args.headers) ? args.headers : [];
+        if (!headers.length) return { error: "headers must be a non-empty array" };
+        if (args.column_formats && args.column_formats.length !== headers.length) {
+            return { error: "column_formats must be the same length as headers" };
+        }
+        const tabColorHex = args.tab_color ? SCAFFOLD_TAB_COLORS[args.tab_color] : null;
+        if (args.tab_color && !tabColorHex) {
+            return { error: `tab_color must be one of: ${Object.keys(SCAFFOLD_TAB_COLORS).join(", ")}` };
+        }
+
+        let exists = false;
+        try {
+            await Excel.run(async (ctx) => {
+                ctx.workbook.worksheets.load("items/name");
+                await ctx.sync();
+                exists = ctx.workbook.worksheets.items.some((s) => s.name.toLowerCase() === sheetName.toLowerCase());
+            });
+        } catch (e) { return { error: String(e.message || e) }; }
+
+        if (!exists && !effectiveAutoApply()) {
+            const approved = await addConfirmCard(`DataGPT wants to create a new formatted sheet named "${sheetName}".`);
+            if (!approved) return { ok: false, rejected: true, sheet_name: sheetName };
+        }
+
+        const card = addCard(`Formatting sheet "${sheetName}"…`, "run", "scaffold_sheet");
+        try {
+            let tableTitleRow = null, headerRow, firstBodyRow;
+            const lastColLetter = chatColToLetter(headers.length - 1);
+            await Excel.run(async (ctx) => {
+                let sheet;
+                let row;
+                if (!exists) {
+                    sheet = ctx.workbook.worksheets.add(sheetName);
+                    if (tabColorHex) sheet.tabColor = tabColorHex;
+
+                    const titleRange = sheet.getRange(`A1:${lastColLetter}1`);
+                    sheet.getRange("A1").values = [[args.title || sheetName]];
+                    titleRange.format.fill.color = SCAFFOLD_TITLE_FILL;
+                    titleRange.format.font.color = "#FFFFFF";
+                    titleRange.format.font.bold = true;
+                    titleRange.format.font.size = 14;
+                    titleRange.format.font.name = "Arial";
+                    titleRange.format.rowHeight = 36;
+                    titleRange.format.borders.getItem("EdgeBottom").style = "Continuous";
+                    titleRange.format.borders.getItem("EdgeBottom").weight = "Medium";
+                    row = 2;
+
+                    if (args.description) {
+                        const descRange = sheet.getRange(`A2:${lastColLetter}2`);
+                        sheet.getRange("A2").values = [[args.description]];
+                        descRange.format.font.color = SCAFFOLD_TITLE_FILL;
+                        descRange.format.font.size = 9;
+                        descRange.format.font.name = "Arial";
+                        row = 3;
+                    }
+                    row += 1; // one blank gap row before the first table
+                } else {
+                    sheet = ctx.workbook.worksheets.getItem(sheetName);
+                    const used = sheet.getUsedRangeOrNullObject();
+                    used.load("rowIndex,rowCount,isNullObject");
+                    await ctx.sync();
+                    row = used.isNullObject ? 1 : used.rowIndex + used.rowCount + 2; // +1 gap row, +1 for 1-indexing
+                }
+
+                if (args.table_title) {
+                    const bandRange = sheet.getRange(`A${row}:${lastColLetter}${row}`);
+                    sheet.getRange(`A${row}`).values = [[args.table_title]];
+                    bandRange.format.fill.color = SCAFFOLD_SECTION_FILL;
+                    bandRange.format.font.color = SCAFFOLD_TITLE_FILL;
+                    bandRange.format.font.bold = true;
+                    bandRange.format.font.name = "Arial";
+                    bandRange.format.font.size = 10;
+                    tableTitleRow = row;
+                    row += 1;
+                }
+
+                headerRow = row;
+                const headerRange = sheet.getRange(`A${row}:${lastColLetter}${row}`);
+                headerRange.values = [headers];
+                headerRange.format.fill.color = SCAFFOLD_HEADER_FILL;
+                headerRange.format.font.color = "#FFFFFF";
+                headerRange.format.font.bold = true;
+                headerRange.format.font.name = "Arial";
+                headerRange.format.font.size = 10;
+                headerRange.format.horizontalAlignment = "Right";
+                sheet.getRange(`A${row}`).format.horizontalAlignment = "Left";
+                firstBodyRow = row + 1;
+
+                if (Array.isArray(args.column_formats)) {
+                    const BODY_ROWS = 60;
+                    args.column_formats.forEach((fmt, i) => {
+                        if (!fmt) return;
+                        const colLetter = chatColToLetter(i);
+                        const bodyRange = sheet.getRange(`${colLetter}${firstBodyRow}:${colLetter}${firstBodyRow + BODY_ROWS - 1}`);
+                        bodyRange.numberFormat = Array.from({ length: BODY_ROWS }, () => [fmt]);
+                    });
+                }
+
+                await ctx.sync();
+                sheet.getUsedRange().format.autofitColumns();
+                if (!exists) sheet.activate();
+                await ctx.sync();
+            });
+            await settleCard(card, "done", "✓");
+            return { ok: true, sheet_name: sheetName, table_title_row: tableTitleRow, header_row: headerRow, first_body_row: firstBodyRow };
+        } catch (e) {
+            await settleCard(card, "err", "✕");
+            return { error: String(e.message || e) };
+        }
+    }
+
     async function toolUndoLastChange() {
         const snap = undoStack.pop();
         if (!snap) return { ok: false, error: "Nothing to undo — no tracked change this session." };
@@ -25042,6 +25183,7 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
             case "get_workbook_overview": return toolWorkbookOverview({ sheet: args.sheet_name });
             case "read_range": return toolReadRange(args);
             case "create_sheet": return toolCreateSheet(args);
+            case "scaffold_sheet": return toolScaffoldSheet(args);
             case "write_cells": return toolWriteCells(args);
             case "fill_formula": return toolFillFormula(args);
             case "recalculate_and_check": return toolRecalculate({ sheet: args.sheet_name });
