@@ -20919,26 +20919,61 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         });
     }
 
-    // Financial-model mode toggle — NOT persisted across reloads (deliberately: a stale "on" from
-    // weeks ago silently applying the financial-model prompt/budget to an unrelated later message
-    // in the same old thread would be far more surprising than having to click it again). Starts
-    // OFF; FM_MODE_TRIGGER_RE firing on a message auto-flips it ON (see send()'s own fmMode
-    // computation) so the first "build me a financial model for X" still works with zero clicks —
-    // from then on it STAYS on for every later message in this session until the user turns it off
-    // themselves, which is the whole point: a multi-turn build's own follow-ups ("continue", a plain
-    // answer to a data gap) don't repeat trigger words and would otherwise silently fall back to the
-    // ordinary prompt/tool budget mid-build.
-    let fmModeOn = false;
-    const fmModeBtn = byId("chatFmModeBtn"), fmModeBtnLabel = byId("chatFmModeBtnLabel");
-    const renderFmMode = () => {
-        if (fmModeBtn) fmModeBtn.classList.toggle("active", fmModeOn);
-        if (fmModeBtnLabel) fmModeBtnLabel.textContent = fmModeOn ? "FM Mode: On" : "FM Mode: Off";
+    // The one skill this add-in currently offers — a registry rather than a single hardcoded
+    // name so the clarifier's own classification prompt, the dropdown below, and the active-skill
+    // tooltip all read from ONE place. Adding a second skill later means adding an entry here
+    // (plus that skill's own prompt/tool-gating wiring elsewhere, the same way fmMode's already
+    // is) — this registry does not invent a generic "skill effects" dispatch system for skills
+    // that don't exist yet.
+    const SKILLS = [
+        {
+            id: "financial_model",
+            label: "Financial Model",
+            description: "Build an institutional-grade three-statement model, DCF valuation, and SOTP valuation (where it applies) for a listed Indian company.",
+        },
+    ];
+
+    // Which skill (if any) is active for this session — NOT persisted across reloads
+    // (deliberately: a stale skill from weeks ago silently applying its prompt/budget to an
+    // unrelated later message in the same old thread would be far more surprising than having to
+    // re-pick it). Starts null (no skill); the clarifier (see send()'s own skill-resolution step)
+    // auto-selects a skill the first time a message is clearly about one, with zero clicks needed
+    // — from then on it STAYS selected for every later message in this session until the user
+    // changes it themselves (via this dropdown) or switches threads, which is the whole point: a
+    // multi-turn build's own follow-ups ("continue", a plain answer to a data gap) don't
+    // themselves sound like they need the skill and must not silently fall back mid-build.
+    let activeSkillId = null;
+    const skillsBtn = byId("chatSkillsBtn"), skillsMenu = byId("chatSkillsMenu");
+    const renderSkillsMenu = () => {
+        const activeSkill = SKILLS.find((s) => s.id === activeSkillId);
+        if (skillsBtn) {
+            skillsBtn.classList.toggle("active", !!activeSkill);
+            skillsBtn.title = activeSkill ? `Skills — "${activeSkill.label}" is active` : "Skills — none active. Click to choose.";
+        }
+        if (skillsMenu) {
+            skillsMenu.querySelectorAll(".chat-mode-tick").forEach((t) => {
+                t.classList.toggle("active", t.dataset.tick === (activeSkillId || "none"));
+            });
+        }
     };
-    if (fmModeBtn) {
-        renderFmMode();
-        fmModeBtn.addEventListener("click", () => {
-            fmModeOn = !fmModeOn;
-            renderFmMode();
+    if (skillsBtn && skillsMenu) {
+        renderSkillsMenu();
+        skillsBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            skillsMenu.classList.toggle("open");
+        });
+        skillsMenu.querySelectorAll(".chat-mode-item").forEach((item) => {
+            item.addEventListener("click", () => {
+                const picked = item.dataset.skill;
+                activeSkillId = picked === "none" ? null : picked;
+                renderSkillsMenu();
+                skillsMenu.classList.remove("open");
+            });
+        });
+        document.addEventListener("click", (e) => {
+            if (skillsMenu.classList.contains("open") && !skillsMenu.contains(e.target) && e.target !== skillsBtn) {
+                skillsMenu.classList.remove("open");
+            }
         });
     }
 
@@ -21300,11 +21335,11 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         history = thread.history;
         nextTurn = thread.nextTurn;
         memStore = thread.memory;
-        // Financial-model mode is a per-SESSION toggle, not a per-thread setting (see its own
+        // The active skill is a per-SESSION choice, not a per-thread setting (see its own
         // declaration above) — reset it on every thread switch so an unrelated thread never
-        // silently inherits "FM mode is on" from whatever thread was active before it.
-        fmModeOn = false;
-        renderFmMode();
+        // silently inherits a skill from whatever thread was active before it.
+        activeSkillId = null;
+        renderSkillsMenu();
     }
     activateThread(getActiveThread());
     // Call after anything that mutates history/nextTurn/memStore in place (which is everywhere
@@ -22496,15 +22531,10 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
     // decide how to gather and structure the data itself; only presentation/formatting/formula-
     // linkage conventions are prescribed, and even those stay terse. No checkpoint, no pause —
     // gather and build straight through in one continuous run. Scoped to ONE turn at a time via
-    // the local `fmMode` flag computed in send(): ordinary chat turns never see any of this.
-    // Nothing persists across turns and nothing here touches handleBuildModel, Table Builder, or
-    // Data Wizard.
-    //
-    // Trigger wording lifted straight from financial_model/SKILL_two_step.md's own frontmatter
-    // description ("Use when the user asks for a financial model, DCF, SOTP, valuation, fair
-    // value, target price or the data behind one") plus "three-statement model" from the
-    // implementation plan's own trigger list.
-    const FM_MODE_TRIGGER_RE = /\b(financial model|three[- ]statement model|dcf|sotp|sum[- ]of[- ]the[- ]parts|valuation|fair value|intrinsic value|target price)\b/i;
+    // the local `fmMode` flag computed in send() (`activeSkillId === "financial_model"`, set by
+    // the clarifier's own skill-classification step, see SKILLS/runClarifier above): ordinary
+    // chat turns never see any of this. Nothing persists across turns and nothing here touches
+    // handleBuildModel, Table Builder, or Data Wizard.
 
     // Appended to the END of the ordinary system prompt for an fmMode turn — an ADDITION, not a
     // replacement; everything the base prompt already establishes (company resolution, selection
@@ -25318,16 +25348,6 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         const abortController = new AbortController();
         currentAbort = abortController; // must follow the declaration — const is not hoisted
 
-        // Financial-model mode. Auto-detected per message via FM_MODE_TRIGGER_RE, same as before —
-        // but once it fires, fmModeOn (the toggle above) latches ON for the rest of the SESSION,
-        // not just this one send() call, so a later follow-up that doesn't itself repeat a trigger
-        // word ("continue", a plain answer to a data gap) doesn't silently drop back to the
-        // ordinary prompt/tool budget mid-build. The user can still turn it off explicitly once a
-        // build is actually finished. An ordinary question that never mentions any trigger word,
-        // in a session where the toggle was never turned on, is completely unaffected either way.
-        if (!fmModeOn && FM_MODE_TRIGGER_RE.test(q)) { fmModeOn = true; renderFmMode(); }
-        const fmMode = fmModeOn;
-
         // ── Clarifying question ──
         // One cheap call up front to ask "which period/entity?" when genuinely ambiguous, rather
         // than letting the model guess wrong and burn a full wasted gather/act cycle. Ends the turn
@@ -25360,18 +25380,24 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 const selBlock = sel
                     ? `\n\n=== CURRENT SELECTION — what the user has selected in the sheet RIGHT NOW ===\n${sel.address} (${sel.rows} row(s) x ${sel.cols} column(s))${sel.text ? `:\n${sel.text.slice(0, CLARIFIER_SELECTION_CHARS)}` : ""}\n=== END SELECTION ===`
                     : "";
-                // fmMode-only addition — piggybacks on this SAME call (already fired every turn)
-                // rather than a separate extraction call, and resolves fresh every turn rather
-                // than caching/pinning a company across turns (see the removed primaryCo/
+                // Skill classification — piggybacks on this SAME call (already fired every turn)
+                // rather than a separate one, and resolves fresh every turn rather than
+                // caching/pinning a skill/company across turns (see the removed primaryCo/
                 // autoPinCompany note elsewhere in this file for why a stale pin is the wrong
-                // shape here). send()'s own auto-prefetch step below uses this field.
-                const fmCompanyInstruction = fmMode
-                    ? `\n\nAlso resolve which COMPANY this financial-model request is for, from\n` +
-                      `the message and the conversation history below — in the form the user would\n` +
-                      `recognise it (e.g. "Reliance Industries"), not a ticker or fincode. Include\n` +
-                      `it as "company" in your JSON reply. Use null if you genuinely cannot tell.`
-                    : "";
-                const fmCompanySchema = fmMode ? `, "company": "..."` : "";
+                // shape here). send()'s own skill-resolution step and auto-prefetch step below
+                // use these fields. Always included now (not gated behind an already-known
+                // fmMode) — deciding WHICH skill applies, if any, is this call's own job each
+                // turn; there is nothing to gate it behind any more.
+                const skillInstruction =
+                    `\n\nAlso check whether one of these SKILLS applies to this request:\n` +
+                    SKILLS.map((s) => `- "${s.id}": ${s.description}`).join("\n") +
+                    `\nInclude the best match as "skill" in your JSON reply (its id exactly as\n` +
+                    `given), or "none" if none apply. If a skill applies, also resolve which\n` +
+                    `COMPANY it's for, from the message and the conversation history below — in\n` +
+                    `the form the user would recognise it (e.g. "Reliance Industries"), not a\n` +
+                    `ticker or fincode. Include it as "company" in your JSON reply; use null if\n` +
+                    `you genuinely cannot tell.`;
+                const skillSchema = `, "skill": "...", "company": "..."`;
                 const clarMessages = [
                     {
                         role: "system",
@@ -25394,8 +25420,8 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                             `data series/column/unit to use, not a metric's exact definition. Pick\n` +
                             `the most reasonable interpretation yourself and proceed. Never ask just\n` +
                             `to be safe.` +
-                            fmCompanyInstruction + `\n\n` +
-                            `Reply with only this JSON: {"ask": true/false, "question": "...", "options": ["...", "..."]${fmCompanySchema}}` +
+                            skillInstruction + `\n\n` +
+                            `Reply with only this JSON: {"ask": true/false, "question": "...", "options": ["...", "..."]${skillSchema}}` +
                             wbBlock + selBlock,
                     },
                     ...history.slice(-4).map(m => ({ role: m.role, content: String(m.content ?? "").slice(0, 500) })),
@@ -25439,7 +25465,11 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                     console.log(`[Chat] 🖱 clarifier asked a workbook-location question with a live selection (${sel.address}) — overriding to proceed: "${parsed.question}"`);
                     shouldAsk = false;
                 }
-                return { ask: shouldAsk, question: parsed.question, options: parsed.options, cost: clarCost, company: fmMode ? (parsed.company || null) : null };
+                // Never trust an unrecognised string straight into activeSkillId — a misbehaving
+                // model returning a garbage/hallucinated id is treated as "none", same as an
+                // explicit "none" would be.
+                const resolvedSkill = SKILLS.some((s) => s.id === parsed.skill) ? parsed.skill : null;
+                return { ask: shouldAsk, question: parsed.question, options: parsed.options, cost: clarCost, skill: resolvedSkill, company: parsed.company || null };
             } catch (e) {
                 return null;
             }
@@ -25481,12 +25511,24 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 setBusy(false); currentAbort = null;
                 return;
             }
-            if (clarifierResult && clarifierResult.company) {
+            // Auto-detection only ever turns a skill ON, never off — a "none" (or unrecognised,
+            // already normalised to null above) result leaves activeSkillId untouched, same
+            // "sticky until the user manually changes it" principle the old fmModeOn toggle
+            // already established. The user can still change it explicitly via the dropdown.
+            if (clarifierResult && clarifierResult.skill && clarifierResult.skill !== activeSkillId) {
+                activeSkillId = clarifierResult.skill;
+                renderSkillsMenu();
+            }
+            if (activeSkillId === "financial_model" && clarifierResult && clarifierResult.company) {
                 console.log(`[Chat] 📦 auto-prefetch fired for "${clarifierResult.company}" (prefetch_financial_data, no model tool call)`);
                 fmPrefetchPromise = fetchFmDataPack(clarifierResult.company);
             }
         }
         skipClarifierOnce = false;
+        // Financial-model mode — derived from the skill the clarifier above just resolved (or
+        // left as whatever the user last picked, if it didn't change this turn). See SKILLS'
+        // own comment for why this isn't a dedicated toggle any more.
+        const fmMode = activeSkillId === "financial_model";
         // Summed across every OpenRouter call this question takes — the clarifier above included,
         // plus every tool-calling round trip, plus the forced-final-answer fallback if it fires —
         // deducted from the wallet and logged once the full answer is in, see deductChatCost near

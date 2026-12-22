@@ -3632,10 +3632,17 @@
                     .chat-mode-caret { font-size: 9px; opacity: .6; margin-left: 1px; }
                     /* Off state reuses .chat-mode-btn's own plain styling untouched; .active is the
                        only override needed — a filled navy pill, same navy the financial-model
-                       prompt's own title bands use, so the button itself reads as "this conversation
-                       is in that mode" at a glance, not just via its text label. */
-                    .chat-fm-toggle.active { background: #173760; border-color: #173760; color: #fff; }
-                    .chat-fm-toggle.active:hover { background: #0f2545; }
+                       prompt's own title bands use, so the button itself reads as "a skill is
+                       active" at a glance (which one, via its own title tooltip), not via a text
+                       label change — the button's own text always just reads "Skills". */
+                    .chat-skills-toggle.active { background: #173760; border-color: #173760; color: #fff; }
+                    .chat-skills-toggle.active:hover { background: #0f2545; }
+                    /* Its own position:relative container so #chatSkillsMenu (reusing
+                       .chat-mode-menu's own left:0 anchor) opens under THIS button, not under
+                       .chat-mode-wrap's left edge (where the write-mode button's own menu already
+                       anchors) — .chat-mode-wrap itself is a flex row, not a stacking context for
+                       more than one anchored dropdown. */
+                    .chat-skills-wrap { position: relative; display: inline-flex; align-items: center; }
                     .chat-mode-menu { display: none; position: absolute; bottom: calc(100% + 4px); left: 0; min-width: 240px; background: #fff; border: 1px solid #d6e5f5; border-radius: 10px; box-shadow: 0 10px 28px rgba(0,0,0,0.18); overflow: hidden; z-index: 1300; }
                     .chat-mode-menu.open { display: block; }
                     .chat-mode-item { display: flex; align-items: center; gap: 8px; padding: 8px 10px; cursor: pointer; }
@@ -3880,17 +3887,35 @@
                                     <span id="chatModeBtnLabel">Manual</span>
                                     <span class="chat-mode-caret">▾</span>
                                 </button>
-                                <!-- Financial-model mode is normally auto-detected per message (see
-                                     FM_MODE_TRIGGER_RE in taskpane.js) and, once it fires, stays ON
-                                     for the rest of the conversation automatically — this button is
-                                     only for the cases that needs manual control: turning it on
-                                     ahead of a message that won't itself match the trigger words, or
-                                     turning it off once a build is actually finished so an unrelated
-                                     follow-up doesn't keep paying the financial-model prompt/budget. -->
-                                <button type="button" class="chat-mode-btn chat-fm-toggle" id="chatFmModeBtn" title="Financial Model Mode — once on, every message in this conversation uses the financial-model prompt and tools, not just ones that mention it by name">
-                                    <span id="chatFmModeIcon">📊</span>
-                                    <span id="chatFmModeBtnLabel">FM Mode: Off</span>
-                                </button>
+                                <!-- A skill (e.g. Financial Model) is normally auto-detected per
+                                     message by the clarifier's own LLM call (see SKILLS/
+                                     runClarifier in taskpane.js) and, once it picks one, stays
+                                     selected for the rest of the conversation automatically — this
+                                     dropdown is only for manual control: picking one ahead of a
+                                     message that won't itself read as needing it, or picking "None"
+                                     once a build is actually finished so an unrelated follow-up
+                                     doesn't keep paying that skill's own prompt/budget. Wrapped in
+                                     its own position:relative container (.chat-skills-wrap) so its
+                                     menu anchors to THIS button, not to .chat-mode-wrap's own
+                                     left edge (where the write-mode button above already anchors
+                                     its own menu). -->
+                                <div class="chat-skills-wrap">
+                                    <button type="button" class="chat-mode-btn chat-skills-toggle" id="chatSkillsBtn" title="Skills — none active. Click to choose.">
+                                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 5.4L19 10l-5.2 1.6L12 17l-1.8-5.4L5 10l5.2-1.6L12 3z"></path></svg>
+                                        <span>Skills</span>
+                                        <span class="chat-mode-caret">▾</span>
+                                    </button>
+                                    <div class="chat-mode-menu" id="chatSkillsMenu">
+                                        <div class="chat-mode-item" data-skill="financial_model">
+                                            <span class="chat-mode-item-text"><b>Financial Model</b><small>Three-statement model, DCF, and SOTP valuation for a listed Indian company</small></span>
+                                            <span class="chat-mode-tick" data-tick="financial_model">✓</span>
+                                        </div>
+                                        <div class="chat-mode-item" data-skill="none">
+                                            <span class="chat-mode-item-text"><b>None</b><small>No skill active — ordinary chat</small></span>
+                                            <span class="chat-mode-tick" data-tick="none">✓</span>
+                                        </div>
+                                    </div>
+                                </div>
                                 <!-- .chat-selection-indicator's own flex:1 is how it absorbs whatever
                                      width the mode button doesn't need. Still the exact same element
                                      checkChatSelectionOnce/openPanel/closePanel in taskpane.js
