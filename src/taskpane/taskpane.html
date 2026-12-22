@@ -3630,6 +3630,12 @@
                     .chat-mode-btn { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; white-space: nowrap; background: #f5f7fa; border: 1px solid #e6eaf0; border-radius: 7px; padding: 4px 8px; margin: 0; font-size: 11px; font-weight: 600; color: #2c3744; cursor: pointer; font-family: inherit; }
                     .chat-mode-btn:hover { background: #eef1f5; }
                     .chat-mode-caret { font-size: 9px; opacity: .6; margin-left: 1px; }
+                    /* Off state reuses .chat-mode-btn's own plain styling untouched; .active is the
+                       only override needed — a filled navy pill, same navy the financial-model
+                       prompt's own title bands use, so the button itself reads as "this conversation
+                       is in that mode" at a glance, not just via its text label. */
+                    .chat-fm-toggle.active { background: #173760; border-color: #173760; color: #fff; }
+                    .chat-fm-toggle.active:hover { background: #0f2545; }
                     .chat-mode-menu { display: none; position: absolute; bottom: calc(100% + 4px); left: 0; min-width: 240px; background: #fff; border: 1px solid #d6e5f5; border-radius: 10px; box-shadow: 0 10px 28px rgba(0,0,0,0.18); overflow: hidden; z-index: 1300; }
                     .chat-mode-menu.open { display: block; }
                     .chat-mode-item { display: flex; align-items: center; gap: 8px; padding: 8px 10px; cursor: pointer; }
@@ -3873,6 +3879,17 @@
                                     <span id="chatModeIcon">✋</span>
                                     <span id="chatModeBtnLabel">Manual</span>
                                     <span class="chat-mode-caret">▾</span>
+                                </button>
+                                <!-- Financial-model mode is normally auto-detected per message (see
+                                     FM_MODE_TRIGGER_RE in taskpane.js) and, once it fires, stays ON
+                                     for the rest of the conversation automatically — this button is
+                                     only for the cases that needs manual control: turning it on
+                                     ahead of a message that won't itself match the trigger words, or
+                                     turning it off once a build is actually finished so an unrelated
+                                     follow-up doesn't keep paying the financial-model prompt/budget. -->
+                                <button type="button" class="chat-mode-btn chat-fm-toggle" id="chatFmModeBtn" title="Financial Model Mode — once on, every message in this conversation uses the financial-model prompt and tools, not just ones that mention it by name">
+                                    <span id="chatFmModeIcon">📊</span>
+                                    <span id="chatFmModeBtnLabel">FM Mode: Off</span>
                                 </button>
                                 <!-- .chat-selection-indicator's own flex:1 is how it absorbs whatever
                                      width the mode button doesn't need. Still the exact same element

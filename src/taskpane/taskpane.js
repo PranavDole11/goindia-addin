@@ -20909,6 +20909,29 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         });
     }
 
+    // Financial-model mode toggle — NOT persisted across reloads (deliberately: a stale "on" from
+    // weeks ago silently applying the financial-model prompt/budget to an unrelated later message
+    // in the same old thread would be far more surprising than having to click it again). Starts
+    // OFF; FM_MODE_TRIGGER_RE firing on a message auto-flips it ON (see send()'s own fmMode
+    // computation) so the first "build me a financial model for X" still works with zero clicks —
+    // from then on it STAYS on for every later message in this session until the user turns it off
+    // themselves, which is the whole point: a multi-turn build's own follow-ups ("continue", a plain
+    // answer to a data gap) don't repeat trigger words and would otherwise silently fall back to the
+    // ordinary prompt/tool budget mid-build.
+    let fmModeOn = false;
+    const fmModeBtn = byId("chatFmModeBtn"), fmModeBtnLabel = byId("chatFmModeBtnLabel");
+    const renderFmMode = () => {
+        if (fmModeBtn) fmModeBtn.classList.toggle("active", fmModeOn);
+        if (fmModeBtnLabel) fmModeBtnLabel.textContent = fmModeOn ? "FM Mode: On" : "FM Mode: Off";
+    };
+    if (fmModeBtn) {
+        renderFmMode();
+        fmModeBtn.addEventListener("click", () => {
+            fmModeOn = !fmModeOn;
+            renderFmMode();
+        });
+    }
+
     // Chat history survives taskpane reloads (window close, Excel restart) via localStorage — one
     // record per CONVERSATION THREAD (see the thread-store machinery further down, right after the
     // memory functions it depends on). The chat panel is re-rendered from the ACTIVE thread's
@@ -21267,6 +21290,11 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         history = thread.history;
         nextTurn = thread.nextTurn;
         memStore = thread.memory;
+        // Financial-model mode is a per-SESSION toggle, not a per-thread setting (see its own
+        // declaration above) — reset it on every thread switch so an unrelated thread never
+        // silently inherits "FM mode is on" from whatever thread was active before it.
+        fmModeOn = false;
+        renderFmMode();
     }
     activateThread(getActiveThread());
     // Call after anything that mutates history/nextTurn/memStore in place (which is everywhere
@@ -25274,11 +25302,15 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         const abortController = new AbortController();
         currentAbort = abortController; // must follow the declaration — const is not hoisted
 
-        // Financial-model mode — scoped to THIS turn only (see FM_MODE_TRIGGER_RE's own comment).
-        // Computed once, up front, so both the loop overrides below and the system-prompt addendum
-        // see the exact same value; nothing here persists past this one send() call, and an
-        // ordinary question that doesn't mention any of these words is completely unaffected.
-        const fmMode = FM_MODE_TRIGGER_RE.test(q);
+        // Financial-model mode. Auto-detected per message via FM_MODE_TRIGGER_RE, same as before —
+        // but once it fires, fmModeOn (the toggle above) latches ON for the rest of the SESSION,
+        // not just this one send() call, so a later follow-up that doesn't itself repeat a trigger
+        // word ("continue", a plain answer to a data gap) doesn't silently drop back to the
+        // ordinary prompt/tool budget mid-build. The user can still turn it off explicitly once a
+        // build is actually finished. An ordinary question that never mentions any trigger word,
+        // in a session where the toggle was never turned on, is completely unaffected either way.
+        if (!fmModeOn && FM_MODE_TRIGGER_RE.test(q)) { fmModeOn = true; renderFmMode(); }
+        const fmMode = fmModeOn;
 
         // ── Clarifying question ──
         // One cheap call up front to ask "which period/entity?" when genuinely ambiguous, rather
@@ -25698,9 +25730,26 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 const calls = msg.tool_calls || [];
                 if (!calls.length) {
                     full = msg.content || "";
-                    if (!full && iter < MAX_TOOL_ITERS - 1) {
-                        debugAppend({ kind: "tool", phase: stage, name: "(empty response)", ok: false, ms: 0, args: `finish=${lastFinish}`, result: "no tool calls and no text — retrying" });
-                        convo.push({ role: "user", content: "Continue with the remaining steps of the task." });
+                    // finish_reason "length" means this content was CUT OFF mid-generation (hit the
+                    // max_tokens/reasoning budget), not a finished answer — confirmed live on a real
+                    // fmMode run, where a truncated 162-char summary ending mid-sentence was treated
+                    // as the final answer because content was non-empty, so the `!full` branch below
+                    // never saw it. Retrying on finishReason==="length" too (not just empty content)
+                    // catches that case: the partial text is already in convo (pushed above), so the
+                    // model continues it rather than starting over.
+                    const truncated = lastFinish === "length";
+                    if ((!full || truncated) && iter < MAX_TOOL_ITERS - 1) {
+                        debugAppend({
+                            kind: "tool", phase: stage, name: truncated ? "(truncated response)" : "(empty response)", ok: false, ms: 0,
+                            args: `finish=${lastFinish}`,
+                            result: truncated ? "response was cut off (finish_reason=length) before finishing — retrying" : "no tool calls and no text — retrying",
+                        });
+                        convo.push({
+                            role: "user",
+                            content: truncated
+                                ? "Your last reply was cut off before you finished writing it. Continue exactly where you left off — do not repeat what you already said."
+                                : "Continue with the remaining steps of the task.",
+                        });
                         continue;
                     }
                     break;
