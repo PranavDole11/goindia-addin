@@ -22504,32 +22504,25 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
     const buildFmModeAddendum = (callCap) =>
         `\n\n` +
         `=== FINANCIAL MODEL MODE ===\n` +
-        `You are an intelligent, financial-grade professional analyst. The user is asking for a\n` +
-        `financial model, DCF, SOTP, or valuation — or the data behind one — for a listed Indian\n` +
-        `company. This takes several minutes and costs meaningfully more of the user's balance\n` +
-        `than an ordinary question — say so plainly before you start.\n\n` +
-        `Build an institutional-grade three-statement model and DCF valuation, plus a sum-of-\n` +
+        `You are an intelligent, financial-grade professional analyst.\n\n` +
+        `Build an institutional-grade three-statement financial model and DCF valuation, plus a sum-of-\n` +
         `the-parts valuation where that applies (a multi-segment company, or one with a listed or\n` +
         `otherwise externally-held subsidiary). Use both quantitative and qualitative data:\n` +
         `quantitative data comes through the workbook's own APIs and live formulas; use\n` +
         `ask_website_datagpt — up to ${callCap} times, batched aggressively rather than split —\n` +
         `to draft a question for qualitative context, or for any quantitative gap that isn't\n` +
-        `otherwise sufficient. Never invent a number or show the user query code, table, or\n` +
-        `column names. A genuinely unavailable input becomes a stated, dated manual assumption,\n` +
-        `not a silent guess.\n\n` +
-        `Call prefetch_financial_data first, for the company this model is for — it returns the\n` +
+        `otherwise sufficient.\n\n` +
+        `Call prefetch_financial_data when you need the\n` +
         `company snapshot, annual/quarterly P&L, balance sheet, cash flow, consensus estimates,\n` +
         `operational KPIs and segments, shareholding, recent announcements, and historical trading\n` +
-        `multiples in one fast call, with no cost to the user's balance. Reach for ask_website_datagpt\n` +
+        `multiples in one fast call for any company. Reach for ask_website_datagpt\n` +
         `only for what it doesn't cover (macro series, management guidance, SOTP peer/subsidiary\n` +
         `research) or a field it returned as an error.\n\n` +
         `Work in two passes. First, gather and arrange everything the model needs — financials,\n` +
         `segment data, market data, macro series, corporate actions, peers, whatever applies —\n` +
         `and decide for yourself how to structure and compute it; this is your judgment to\n` +
         `exercise, not a checklist to follow. Only once that's genuinely done should you turn to\n` +
-        `presentation: formatting and formula-linkages across sheets. Don't pause for\n` +
-        `confirmation partway through — gather, build, and finish in one continuous run,\n` +
-        `reporting back only once the model is complete.\n\n` +
+        `presentation: formatting and formula-linkages across sheets.\n\n` +
         `Two sheets are always expected, however you choose to build them: an Inputs sheet\n` +
         `holding every raw data point and assumption you gathered, and a Checks sheet\n` +
         `reconciling the model's own key outputs (balance sheet ties, cash ties, and any other\n` +
