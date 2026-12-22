@@ -22026,7 +22026,12 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         ? "/api/chatai/gia-chat2_new"
         : "https://www.goindiastocks.com/api/chatai/gia-chat2_new";
     const DATAGPT_MODEL = "deepseek-v4-pro";
-    const DATAGPT_TIMEOUT_MS = 300000;
+    // Raised from 300000 (5 min) after a real fmMode run showed 4 of 8 ask_website_datagpt calls
+    // dying at exactly the old ceiling (300276-300287ms) — a multi-part financial-model ask
+    // (balance sheet + segment data + SOTP peer/stake research in one request) can legitimately
+    // need longer than a single-metric question, and the successful calls in that same run ranged
+    // up to 210547ms, well within reach of the old ceiling on a good day but not consistently.
+    const DATAGPT_TIMEOUT_MS = 600000;
     // Separate from the absolute ceiling above: the backend has been seen going completely silent
     // mid-stream (e.g. after dumping a huge get_catalog result, never emitting another event, not
     // even an error) — the "Retrieving data…" card then just sits there for the FULL 5 minutes
@@ -22533,7 +22538,11 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `- Call scaffold_sheet for each sheet (and again for another table further down the same\n` +
         `  sheet) before writing its numbers — it creates the formatted title band, section label,\n` +
         `  and table header row in one call, so you only have to decide the numbers/formulas and\n` +
-        `  the cross-sheet links, not the colouring.\n` +
+        `  the cross-sheet links, not the colouring. Each statement or analysis is normally its OWN\n` +
+        `  sheet (P&L, Balance Sheet, Cash Flow, Segment Build, DCF, SOTP, Checks, ... are each\n` +
+        `  their own sheet_name) — reuse the SAME sheet_name only to add another table to that\n` +
+        `  SAME conceptual sheet (e.g. Inputs' several sections), never to combine two different\n` +
+        `  statements onto one sheet.\n` +
         `- Navy (#173760) title bands, white bold text, linking back to wherever the user lands\n` +
         `  first.\n` +
         `- Text colour: blue (#1155CC) for a hard-coded input, black for a same-sheet formula,\n` +
@@ -22544,6 +22553,9 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `- set_tab_color (modify_structure) to group sheets by kind; conditional_format to flag\n` +
         `  errors, negative upside, or out-of-range results; data_validation on manual/assumption\n` +
         `  cells; print_setup and autofit on every sheet before considering it done.\n` +
+        `- A sensitivity/two-way grid is DATA, not a header table — scaffold_sheet only formats the\n` +
+        `  grid's own row/column labels, never the numeric body. Color-scale the grid's VALUE cells\n` +
+        `  yourself with conditional_format (type:\"color_scale\") once they're written, every time.\n` +
         `- Call recalculate_and_check and audit_workbook before reporting back, and fix anything\n` +
         `  either flags.\n\n` +
         `Report back with the value-per-share range (and SOTP value, if built), the assumptions\n` +
