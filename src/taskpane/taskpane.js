@@ -22552,6 +22552,16 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `ask_website_datagpt — up to ${callCap} times, batched aggressively rather than split —\n` +
         `to draft a question for qualitative context, or for any quantitative gap that isn't\n` +
         `otherwise sufficient.\n\n` +
+        `HARD RULES\n` +
+        `- Every assumption you make must be stated directly in the sheet, with the reasoning\n` +
+        `  behind it visible right next to it (e.g. a Basis/Rationale column or an adjacent note)\n` +
+        `  — never leave an assumption value sitting there with no explanation of where it came\n` +
+        `  from or why that figure was chosen.\n` +
+        `- Balance sheet line items must be detailed and broken down (e.g. inventories,\n` +
+        `  receivables, payables, investments, borrowings each their own line) — never collapsed\n` +
+        `  into one or two catch-all lines.\n` +
+        `- Every decimal value: exactly 2 decimal places, never more.\n` +
+        `- Use the Indian numbering system (lakh/crore grouping) wherever it applies.\n\n` +
         `Call prefetch_financial_data when you need the\n` +
         `company snapshot, annual/quarterly P&L, balance sheet, cash flow, consensus estimates,\n` +
         `operational KPIs and segments, shareholding, recent announcements, and historical trading\n` +
