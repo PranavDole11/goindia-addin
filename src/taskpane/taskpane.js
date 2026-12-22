@@ -772,35 +772,44 @@ async function fetchStatementPreferred(fincode, sectorType, baseSheet) {
     return { error: `No ${baseSheet} data found in any presentation (IndAS/Detailed × Consolidated/Standalone)` };
 }
 
-// annual_profitloss's own "column" is [{header:"Parameter",...}, <most-recent period>, <next>, ...]
-// — already ordered most-recent-first server-side (confirmed live: Mar2026, Mar2025, ... for
-// annual; Sep2026, Jun2026, ... for quarterly) — so keeping the first maxPeriods AFTER the
-// Parameter column is keeping the MOST RECENT periods, not an arbitrary slice. Recurses into each
-// row's own "child" rows (the tree build_tree produces server-side). A failed/errored statement
-// (see fetchStatementPreferred) is returned unchanged — nothing to trim.
-function capStatementPeriods(stmtResult, maxPeriods) {
+// annual_profitloss's raw response is a tree built for handleRefresh to write cell-by-cell into
+// Excel (build_tree's own output — Parameter/parent_id/Codec/Info/child, nested arbitrarily deep)
+// — full of display-only noise with no data value, and (per a real run) plausibly harder for the
+// model to trust/parse than a flat structure. financial_model/RIL_step1_datapack.json — a real,
+// proven data pack from the original two-step skill methodology — uses a flat {label, values:
+// {period: value}} shape per line item instead; this reproduces that shape from the raw tree.
+// Walks every row at ANY depth (parent AND child — a child row, e.g. "Income from
+// Operations_Gross" under "Revenue", is just as real a line item as its parent) into ONE flat
+// list, dropping Codec/Info/parent_id/child entirely. annual_profitloss's own "column" is
+// [{header:"Parameter",...}, <most-recent period>, <next>, ...] — already ordered most-recent-
+// first server-side (confirmed live: Mar2026, Mar2025, ... for annual; Sep2026, Jun2026, ... for
+// quarterly) — so keeping the first maxPeriods AFTER the Parameter column, per item, is keeping
+// the MOST RECENT periods, not an arbitrary slice. A failed/errored statement (see
+// fetchStatementPreferred) is returned unchanged — nothing to flatten.
+function flattenStatementTree(stmtResult, maxPeriods) {
     if (!stmtResult || stmtResult.error || !stmtResult.data || !Array.isArray(stmtResult.data.column)) return stmtResult;
-    const keptColumns = [stmtResult.data.column[0], ...stmtResult.data.column.slice(1, 1 + maxPeriods)];
-    const keptKeys = new Set(keptColumns.map((c) => c.accessorKey));
-    const trimRow = (row) => {
-        const out = {};
-        for (const k of Object.keys(row)) {
-            if (k === "child") continue;
-            if (["Parameter", "parent_id", "Codec", "Info"].includes(k) || keptKeys.has(k)) out[k] = row[k];
-        }
-        out.child = Array.isArray(row.child) ? row.child.map(trimRow) : [];
-        return out;
+    const periods = stmtResult.data.column.slice(1, 1 + maxPeriods).map((c) => c.accessorKey);
+    const periodSet = new Set(periods);
+    const items = [];
+    const walk = (row) => {
+        if (!row || typeof row !== "object") return;
+        const values = {};
+        for (const period of periodSet) if (period in row) values[period] = row[period];
+        items.push({ parameter: row.Parameter, values });
+        if (Array.isArray(row.child)) row.child.forEach(walk);
     };
-    return {
-        presentation: stmtResult.presentation,
-        data: { column: keptColumns, value: Array.isArray(stmtResult.data.value) ? stmtResult.data.value.map(trimRow) : stmtResult.data.value },
-    };
+    if (Array.isArray(stmtResult.data.value)) stmtResult.data.value.forEach(walk);
+    return { presentation: stmtResult.presentation, periods, items };
 }
 
-// Headroom under the shared 70000-char tool-result cap (see send()'s own
-// convo.push(... .slice(0, 70000))) — comfortably below it so the pack's own JSON never gets cut
-// by that generic, non-JSON-aware slice.
-const FM_DATA_PACK_BUDGET_CHARS = 60000;
+// Headroom for the whole prefetch pack. This is system-PROMPT content (injected directly into
+// the model's own system message, not a tool_call result) — so the shared 70000-char
+// convo.push(...).slice(0, 70000) tool-result cap genuinely does NOT apply to it; the real
+// constraint is the model's own context window, which is far larger. 60000 was carried over from
+// before that redesign and was simply the wrong number afterward, not just a tight one — it was
+// shrinking balance_sheet/cash_flow/operational_kpis_and_segments to useless previews on a real
+// run even though the actual (flattened) data comfortably fits well under this new figure.
+const FM_DATA_PACK_BUDGET_CHARS = 150000;
 
 // Safety net for the whole pack's total size, independent of the per-category trims above — a
 // company whose data is just genuinely larger than usual (more segments, more shareholder rows,
@@ -936,14 +945,15 @@ async function fetchFmDataPack(companyName) {
         result[k] = s.status === "fulfilled" ? s.value : { error: String((s.reason && s.reason.message) || s.reason || "fetch failed") };
     });
 
-    // Period caps match the skill's own stated needs (5+ years annual, last 6 quarters) rather
-    // than whatever the raw endpoint happens to return (up to 13 quarters) — smaller AND more on-
-    // target for the model's actual use. recent_announcements similarly caps to the most recent
-    // window a gather stage would plausibly need, not every row the endpoint allows.
-    result.annual_profit_loss = capStatementPeriods(result.annual_profit_loss, 6);
-    result.quarterly_profit_loss = capStatementPeriods(result.quarterly_profit_loss, 6);
-    result.balance_sheet = capStatementPeriods(result.balance_sheet, 6);
-    result.cash_flow = capStatementPeriods(result.cash_flow, 6);
+    // Flattened into a clean {parameter, values} list (see flattenStatementTree's own comment) AND
+    // period-capped to the skill's own stated needs (5+ years annual, last 6 quarters) rather than
+    // whatever the raw endpoint happens to return (up to 13 quarters) — smaller AND more on-target
+    // for the model's actual use. recent_announcements similarly caps to the most recent window a
+    // gather stage would plausibly need, not every row the endpoint allows.
+    result.annual_profit_loss = flattenStatementTree(result.annual_profit_loss, 6);
+    result.quarterly_profit_loss = flattenStatementTree(result.quarterly_profit_loss, 6);
+    result.balance_sheet = flattenStatementTree(result.balance_sheet, 6);
+    result.cash_flow = flattenStatementTree(result.cash_flow, 6);
     if (Array.isArray(result.recent_announcements)) result.recent_announcements = result.recent_announcements.slice(0, 15);
 
     return shrinkFmDataPackToBudget(result, FM_DATA_PACK_BUDGET_CHARS);
@@ -22517,7 +22527,8 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `operational KPIs and segments, shareholding, recent announcements, and historical trading\n` +
         `multiples in one fast call for any company. Reach for ask_website_datagpt\n` +
         `only for what it doesn't cover (macro series, management guidance, SOTP peer/subsidiary\n` +
-        `research) or a field it returned as an error.\n\n` +
+        `research), a field it returned as an error, or a period showing "-"/blank — that means\n` +
+        `genuinely unavailable there too, not a formatting gap.\n\n` +
         `Work in two passes. First, gather and arrange everything the model needs — financials,\n` +
         `segment data, market data, macro series, corporate actions, peers, whatever applies —\n` +
         `and decide for yourself how to structure and compute it; this is your judgment to\n` +
