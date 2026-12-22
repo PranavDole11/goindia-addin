@@ -708,6 +708,247 @@ async function fetchValuationChart(fincode) {
     }
 }
 
+// ── Financial-model mode direct pre-fetch (DataGPT chat, setupAskClaudeChat's prefetch_financial_data
+// tool further down) ──
+// Resolves a free-text company name (as the model names it, not a UI dropdown selection) to a
+// fincode + sector_type — same two-call pattern fetchFinancialData already uses (company_search
+// for the fincode via pickBestCompanyMatch, then companies_excel for sector_type, which
+// company_search's own response doesn't carry). Kept as its own function rather than factored out
+// of fetchFinancialData — that function is part of the separate, already-shipped "Build Model"
+// dropdown feature; duplicating these ~15 lines here is lower-risk than reaching into it.
+// Returns { fincode, sectorType, canonicalName } or null if the company can't be resolved.
+async function resolveFincodeForFmPrefetch(companyName) {
+    try {
+        const searchRes = await fetch("https://api.goindiastocks.com/goindiastock/company_search", {
+            method: "POST",
+            headers: gapiHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ searchtxt: companyName }),
+        });
+        const searchData = await searchRes.json();
+        const best = pickBestCompanyMatch(searchData && searchData.data, companyName, (d) => d.label);
+        if (!best || !best.value) return null;
+
+        const compRes = await fetch("https://api.goindiastocks.com/operational/companies_excel", { headers: gapiHeaders() });
+        const companies = await compRes.json();
+        const matched = Array.isArray(companies) ? companies.find(c => c.fincode.toString() === String(best.value)) : null;
+        if (!matched) return null;
+
+        return { fincode: matched.fincode, sectorType: matched.sector_type, canonicalName: best.label || companyName };
+    } catch (e) {
+        return null; // network failure or unexpected response shape
+    }
+}
+
+// Tries a single annual_profitloss statement across the SAME presentation-preference order
+// already established for feeding an LLM (see handleBuildModel's own STATEMENT_BASES/rankOf
+// comment: IndAS Consolidated, then Detailed Consolidated, then IndAS Standalone, then Detailed
+// Standalone) — stops at the first presentation that isn't empty (isConsolidatedEmpty), rather
+// than fetching all four unconditionally. baseSheet is one of "ProfitLoss"/"QProfitLoss"/
+// "BalanceSheet"/"CashFlow" (the exact sheet-name convention annual_profitloss itself expects —
+// see handleRefresh's own fetch block for the ${suffix} convention: "IND" = IndAS, "" = Detailed).
+// Returns { presentation, data } for the first non-empty result, or { error } if every
+// presentation came back empty/failed.
+async function fetchStatementPreferred(fincode, sectorType, baseSheet) {
+    const attempts = [
+        { label: "IndAS Consolidated", suffix: "IND", mode: "C" },
+        { label: "Detailed Consolidated", suffix: "", mode: "C" },
+        { label: "IndAS Standalone", suffix: "IND", mode: "S" },
+        { label: "Detailed Standalone", suffix: "", mode: "S" },
+    ];
+    for (const { label, suffix, mode } of attempts) {
+        try {
+            const res = await fetch("https://api.goindiastocks.com/goindiastock/annual_profitloss", {
+                method: "POST",
+                headers: gapiHeaders({ "Content-Type": "application/json" }),
+                body: JSON.stringify({ fincode, mode, sector: sectorType, sheet: `${baseSheet}${suffix}` }),
+            });
+            if (!res.ok) continue;
+            const data = await res.json();
+            if (!isConsolidatedEmpty(data)) return { presentation: label, data };
+        } catch (e) {
+            // try the next presentation
+        }
+    }
+    return { error: `No ${baseSheet} data found in any presentation (IndAS/Detailed × Consolidated/Standalone)` };
+}
+
+// annual_profitloss's own "column" is [{header:"Parameter",...}, <most-recent period>, <next>, ...]
+// — already ordered most-recent-first server-side (confirmed live: Mar2026, Mar2025, ... for
+// annual; Sep2026, Jun2026, ... for quarterly) — so keeping the first maxPeriods AFTER the
+// Parameter column is keeping the MOST RECENT periods, not an arbitrary slice. Recurses into each
+// row's own "child" rows (the tree build_tree produces server-side). A failed/errored statement
+// (see fetchStatementPreferred) is returned unchanged — nothing to trim.
+function capStatementPeriods(stmtResult, maxPeriods) {
+    if (!stmtResult || stmtResult.error || !stmtResult.data || !Array.isArray(stmtResult.data.column)) return stmtResult;
+    const keptColumns = [stmtResult.data.column[0], ...stmtResult.data.column.slice(1, 1 + maxPeriods)];
+    const keptKeys = new Set(keptColumns.map((c) => c.accessorKey));
+    const trimRow = (row) => {
+        const out = {};
+        for (const k of Object.keys(row)) {
+            if (k === "child") continue;
+            if (["Parameter", "parent_id", "Codec", "Info"].includes(k) || keptKeys.has(k)) out[k] = row[k];
+        }
+        out.child = Array.isArray(row.child) ? row.child.map(trimRow) : [];
+        return out;
+    };
+    return {
+        presentation: stmtResult.presentation,
+        data: { column: keptColumns, value: Array.isArray(stmtResult.data.value) ? stmtResult.data.value.map(trimRow) : stmtResult.data.value },
+    };
+}
+
+// Headroom under the shared 70000-char tool-result cap (see send()'s own
+// convo.push(... .slice(0, 70000))) — comfortably below it so the pack's own JSON never gets cut
+// by that generic, non-JSON-aware slice.
+const FM_DATA_PACK_BUDGET_CHARS = 60000;
+
+// Safety net for the whole pack's total size, independent of the per-category trims above — a
+// company whose data is just genuinely larger than usual (more segments, more shareholder rows,
+// ...) must still fit the SAME 70000-char cap every other tool result in this file is subject to
+// (see send()'s own convo.push(... .slice(0, 70000))), and that cap truncates the raw JSON STRING,
+// which would hand the model a syntactically broken object if the pack itself is too large. Shrinks
+// the single largest remaining category at a time (skipping one already shrunk) down to a short,
+// still-valid-JSON preview, until the whole pack's own JSON.stringify length is back under budget.
+function shrinkFmDataPackToBudget(result, budget) {
+    const SKIP_KEYS = new Set(["company_name", "fincode", "sector_type"]);
+    for (let guard = 0; guard < 20; guard++) {
+        if (JSON.stringify(result).length <= budget) break;
+        let biggestKey = null, biggestLen = -1;
+        for (const k of Object.keys(result)) {
+            if (SKIP_KEYS.has(k)) continue;
+            const v = result[k];
+            if (v && v.__trimmed_for_size) continue; // don't re-shrink an already-shrunk field
+            const len = JSON.stringify(v).length;
+            if (len > biggestLen) { biggestLen = len; biggestKey = k; }
+        }
+        if (!biggestKey || biggestLen <= 0) break; // nothing left to shrink
+        result[biggestKey] = {
+            __trimmed_for_size: true,
+            note: "Full data omitted to stay within this tool's size limit — this is a partial preview, not the complete dataset. Use ask_website_datagpt for the rest if genuinely needed.",
+            preview: JSON.stringify(result[biggestKey]).slice(0, 2000),
+        };
+    }
+    return result;
+}
+
+// Consolidates a single company's structured financial-model inputs into one JSON pack, via
+// direct REST calls to api.goindiastocks.com (the SAME backend ask_website_datagpt itself asks on
+// the user's behalf, just without that natural-language round trip) — fired in parallel via
+// allSettled so one failing category never sinks the rest; each category comes back either its
+// own data or { error }, same shape a failed tool call already returns elsewhere in this file.
+// Deliberately scoped to what's CONFIRMED to work: macro series (10Y G-Sec/repo/CPI/GDP),
+// management guidance, credit rating, and SOTP peer/subsidiary-prospectus research have no
+// confirmed public endpoint on this host (credit rating's mcp.py route returned 404 here, unlike
+// goindiastock.py's own routes) — those stay on ask_website_datagpt, named as such in the
+// financial-model prompt addendum.
+async function fetchFmDataPack(companyName) {
+    const resolved = await resolveFincodeForFmPrefetch(companyName);
+    if (!resolved) return { error: `Could not resolve "${companyName}" to a company via company_search.` };
+    const { fincode, sectorType, canonicalName } = resolved;
+
+    const basicInfo = async () => {
+        const res = await fetch("https://api.goindiastocks.com/goindiastock/new_basicinfo", {
+            method: "POST",
+            headers: gapiHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ fincode, mode: "", exchange: "" }),
+        });
+        const json = await res.json();
+        const d = json && json.data;
+        if (!d) throw new Error("empty basic info response");
+        const val = (field) => d[field] && d[field].value;
+        return {
+            price: val("live_price") ?? val("Close_Price"), _52weekHigh: val("_52weekHigh"), _52weekLow: val("_52weekLow"),
+            dilutedShares: val("dilutedNOS"), faceValue: val("facevalue"), marketCap: val("MCAP"),
+            analystCount: val("analyst_count"), suggestionPercent: val("suggestion_per"),
+            priceTargetLow: val("pt_low"), priceTargetAvg: val("pt_avg"), priceTargetHigh: val("pt_high"),
+            promoterPercent: val("promoterPerc"), institutionalPercent: val("institutionalPerc"),
+            sector: val("Sector"), industry: val("Industry"),
+        };
+    };
+    const statement = (baseSheet) => fetchStatementPreferred(fincode, sectorType, baseSheet);
+    const keyFinancials = async () => {
+        const data = await fetchKeyFinancials(fincode, sectorType);
+        if (!data) throw new Error("empty key financials response");
+        return data;
+    };
+    const operationalDashboard = async () => {
+        // Same URL as OPERATIONAL_DASHBOARD_URL (handleOperationalRefresh's own const) —
+        // inlined here since that const isn't in module scope and this function needs to stay a
+        // plain top-level helper.
+        const res = await fetch("https://api.goindiastocks.com/pms/get_dashboard_v2", {
+            method: "POST",
+            headers: gapiHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ fincode: parseInt(fincode) }),
+        });
+        const data = await res.json();
+        if (!data || !data.table_data) throw new Error("empty operational dashboard response");
+        return data.table_data;
+    };
+    const shareholding = async () => {
+        const res = await fetch("https://api.goindiastocks.com/goindiastock/share_holding_pattern", {
+            method: "POST",
+            headers: gapiHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ fincode: String(fincode) }),
+        });
+        const data = await res.json();
+        if (!data || !data.value || !data.value.length) throw new Error("empty shareholding response");
+        return data;
+    };
+    const topShareholders = async () => {
+        const res = await fetch("https://api.goindiastocks.com/goindiastock/top_shareholders", {
+            method: "POST",
+            headers: gapiHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ fincode: String(fincode) }),
+        });
+        const data = await res.json();
+        if (!data || !data.value || !data.value.length) throw new Error("empty top shareholders response");
+        return data;
+    };
+    const announcements = async () => {
+        const res = await fetch("https://api.goindiastocks.com/goindiastock/anouncement", {
+            method: "POST",
+            headers: gapiHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ fincode: String(fincode), type: "" }),
+        });
+        const data = await res.json();
+        if (!data || !Array.isArray(data.annoucement)) throw new Error("empty announcements response");
+        return data.annoucement.slice(0, 40); // most recent 40 — already ordered by date desc server-side
+    };
+    const valuationMultiples = async () => {
+        const data = await fetchValuationChart(fincode);
+        if (!data) throw new Error("empty valuation chart response");
+        return data;
+    };
+
+    const jobs = {
+        company_snapshot: basicInfo, annual_profit_loss: () => statement("ProfitLoss"),
+        quarterly_profit_loss: () => statement("QProfitLoss"), balance_sheet: () => statement("BalanceSheet"),
+        cash_flow: () => statement("CashFlow"), consensus_estimates: keyFinancials,
+        operational_kpis_and_segments: operationalDashboard, shareholding_pattern: shareholding,
+        top_shareholders: topShareholders, recent_announcements: announcements,
+        historical_valuation_multiples: valuationMultiples,
+    };
+    const keys = Object.keys(jobs);
+    const settled = await Promise.allSettled(keys.map((k) => jobs[k]()));
+    const result = { company_name: canonicalName, fincode, sector_type: sectorType };
+    keys.forEach((k, i) => {
+        const s = settled[i];
+        result[k] = s.status === "fulfilled" ? s.value : { error: String((s.reason && s.reason.message) || s.reason || "fetch failed") };
+    });
+
+    // Period caps match the skill's own stated needs (5+ years annual, last 6 quarters) rather
+    // than whatever the raw endpoint happens to return (up to 13 quarters) — smaller AND more on-
+    // target for the model's actual use. recent_announcements similarly caps to the most recent
+    // window a gather stage would plausibly need, not every row the endpoint allows.
+    result.annual_profit_loss = capStatementPeriods(result.annual_profit_loss, 6);
+    result.quarterly_profit_loss = capStatementPeriods(result.quarterly_profit_loss, 6);
+    result.balance_sheet = capStatementPeriods(result.balance_sheet, 6);
+    result.cash_flow = capStatementPeriods(result.cash_flow, 6);
+    if (Array.isArray(result.recent_announcements)) result.recent_announcements = result.recent_announcements.slice(0, 15);
+
+    return shrinkFmDataPackToBudget(result, FM_DATA_PACK_BUDGET_CHARS);
+}
+
 // ── Live current_price refresh (Valuation & DCF sheet) ──
 // Keeps the "Current price" cell on an existing AI Financial Model reasonably fresh WITHOUT a
 // full rebuild — reuses the SAME fincode/company ownership check refreshBtn's stale-model guard
@@ -21458,7 +21699,7 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
 
     const STEP_KINDS = {
         query: ["run_query"],
-        lookup: ["search_company", "get_companies_by_sector_or_index"],
+        lookup: ["search_company", "get_companies_by_sector_or_index", "prefetch_financial_data"],
         schema: ["get_catalog", "get_schema", "get_skill_by_name"],
         read: ["get_workbook_overview", "read_range", "search_workbook", "trace_dependencies", "audit_workbook"],
     };
@@ -22186,7 +22427,7 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
     // review_fm_assumptions included unconditionally here even though it's only ever OFFERED on an
     // fmMode turn (see phaseTools' own fmMode branch, further down) — this Set just says how to
     // handle the call IF it happens; a tool that's never offered simply never reaches it.
-    const EXCEL_SELF_MANAGED_UI_TOOLS = new Set(["create_sheet", "write_cells", "fill_formula", "undo_last_change", "modify_structure", "named_ranges", "confirm_companies", "review_fm_assumptions"]);
+    const EXCEL_SELF_MANAGED_UI_TOOLS = new Set(["create_sheet", "write_cells", "fill_formula", "undo_last_change", "modify_structure", "named_ranges", "confirm_companies", "review_fm_assumptions", "prefetch_financial_data"]);
 
     // ── The two DataGPT-loop-specific tools (single-loop, two-stage architecture) ──
     // Neither is dispatched through callTool()/EXCEL_TOOL_NAMES — both are handled directly inside
@@ -22242,6 +22483,12 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `otherwise sufficient. Never invent a number or show the user query code, table, or\n` +
         `column names. A genuinely unavailable input becomes a stated, dated manual assumption,\n` +
         `not a silent guess.\n\n` +
+        `Call prefetch_financial_data first, for the company this model is for — it returns the\n` +
+        `company snapshot, annual/quarterly P&L, balance sheet, cash flow, consensus estimates,\n` +
+        `operational KPIs and segments, shareholding, recent announcements, and historical trading\n` +
+        `multiples in one fast call, with no cost to the user's balance. Reach for ask_website_datagpt\n` +
+        `only for what it doesn't cover (macro series, management guidance, SOTP peer/subsidiary\n` +
+        `research) or a field it returned as an error.\n\n` +
         `Work in two passes. First, gather and arrange everything the model needs — financials,\n` +
         `segment data, market data, macro series, corporate actions, peers, whatever applies —\n` +
         `and decide for yourself how to structure and compute it; this is your judgment to\n` +
@@ -22269,6 +22516,29 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `Report back with the value-per-share range (and SOTP value, if built), the assumptions\n` +
         `that move value most, and anything unresolved or worth the user's attention.\n` +
         `=== END FINANCIAL MODEL MODE ===`;
+
+    // Direct-fetch pre-fetch tool — gather-stage-only, offered ONLY on an fmMode turn (see
+    // phaseTools' own fmMode branch below), never on an ordinary question. Calls
+    // fetchFmDataPack() (a plain top-level helper, defined near fetchBasicInfo/fetchKeyFinancials
+    // further up the file) against the SAME api.goindiastocks.com backend ask_website_datagpt
+    // itself asks on the user's behalf — just without that natural-language round trip, so it's
+    // fast and isn't billed to the user's wallet the way ask_website_datagpt's own data-retrieval
+    // cost is. One company per call; the model is free to call it again for a peer/segment
+    // comparison company.
+    const PREFETCH_FM_DATA_TOOL = {
+        type: "function",
+        function: {
+            name: "prefetch_financial_data",
+            description: "Fetch a listed Indian company's structured financial-model inputs directly — company snapshot, annual/quarterly P&L, balance sheet, cash flow, consensus estimates, operational KPIs and segments, shareholding, recent exchange announcements, and historical trading multiples — in one fast call, at no cost to the user's balance. Call this FIRST for the company the model is for, before reaching for ask_website_datagpt. Each field comes back either as data or as {error: ...} if that specific category couldn't be fetched — fall back to ask_website_datagpt only for a field that errored, or for something this tool doesn't cover at all (macro series, management guidance, SOTP peer/subsidiary-prospectus research).",
+            parameters: {
+                type: "object",
+                properties: {
+                    company_name: { type: "string", description: "The company name, as the user would recognise it — resolved to a fincode internally via the same company-search the rest of this add-in uses." },
+                },
+                required: ["company_name"],
+            },
+        },
+    };
 
     // The checkpoint tool itself — gather-stage-only, offered ONLY on an fmMode turn (see
     // phaseTools' own fmMode branch below), never on an ordinary question. Carries the FULL driver
@@ -22480,6 +22750,26 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
             modal.style.display = "flex";
             bodyEl.scrollTop = 0;
         });
+    }
+
+    // Tool handler for prefetch_financial_data — added to EXCEL_SELF_MANAGED_UI_TOOLS below (same
+    // mechanism review_fm_assumptions uses to be reachable despite never being part of
+    // EXCEL_TOOLS/EXCEL_TOOL_NAMES) even though it has no custom modal — it just needs its own
+    // "Running…" card instead of the generic one send()'s EXCEL_TOOL_NAMES branch would otherwise
+    // render, since this tool was never added to EXCEL_TOOLS itself (adding it there would offer
+    // it on every ordinary chat turn's write stage too, not just fmMode's gather stage).
+    async function toolPrefetchFinancialData(args) {
+        const companyName = String(args.company_name || "").trim();
+        if (!companyName) return { error: "company_name is required" };
+        const card = addCard(`Fetching financial data for "${companyName}"…`, "run", "prefetch_financial_data");
+        try {
+            const pack = await fetchFmDataPack(companyName);
+            await settleCard(card, pack && pack.error ? "err" : "done", pack && pack.error ? "✕" : "✓");
+            return pack;
+        } catch (e) {
+            await settleCard(card, "err", "✕");
+            return { error: String(e.message || e) };
+        }
     }
 
     // Tool handler for review_fm_assumptions — added to EXCEL_SELF_MANAGED_UI_TOOLS below (same
@@ -24748,6 +25038,7 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 return { confirmed, removed: list.filter(x => !confirmed.includes(x)) };
             }
             case "review_fm_assumptions": return toolReviewFmAssumptions(args);
+            case "prefetch_financial_data": return toolPrefetchFinancialData(args);
             case "get_workbook_overview": return toolWorkbookOverview({ sheet: args.sheet_name });
             case "read_range": return toolReadRange(args);
             case "create_sheet": return toolCreateSheet(args);
@@ -25215,10 +25506,11 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 // for any later iteration's wait, even while it was still genuinely working.
                 showThinking();
                 // review_fm_assumptions is never offered — fmMode no longer pauses for a
-                // checkpoint, so the gather stage's own tool set is identical whether this is an
-                // fmMode turn or not.
+                // checkpoint. prefetch_financial_data IS offered on an fmMode gather turn (see its
+                // own tool description) — structurally absent otherwise, same guarantee the write
+                // tools and the old checkpoint tool already have.
                 const phaseTools = (stage === "gather" && !excelOnlyNextTurn)
-                    ? GATHER_TOOLS
+                    ? (fmMode ? GATHER_TOOLS.concat([PREFETCH_FM_DATA_TOOL]) : GATHER_TOOLS)
                     : EXCEL_TOOLS;
                 if (stage !== lastLoggedStage) {
                     // gather and write summarise as separate collapsibles, same as the old
