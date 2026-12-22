@@ -22206,354 +22206,68 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
     // gather, not merely withheld by prompt instruction, so the model cannot even attempt one.
     const GATHER_TOOLS = EXCEL_TOOLS.filter(t => ["get_workbook_overview", "read_range", "search_index", "search_workbook", "confirm_companies"].includes(t.function.name)).concat([ASK_WEBSITE_DATAGPT_TOOL, FINDINGS_READY_TOOL]);
 
-    // ═══════════════ Financial-model mode (Phase 1-2: trigger, loop overrides, prompt, and the
-    //                  review_fm_assumptions checkpoint) ═══════════════════════════════════════
-    // Implements the financial-model skill plan's Phases 1-2 — see the plan doc (DataGPT
-    // financial-model skill — implementation plan, v2 two-step). Everything here is additive and
-    // scoped to ONE turn at a time via the local `fmMode` flag computed in send(): ordinary chat
-    // turns never see any of this (same regex test, same false result every time for a question
-    // that doesn't mention these words). Nothing persists across turns and nothing here touches
-    // handleBuildModel, Table Builder, or Data Wizard.
+    // ═══════════════ Financial-model mode (persona-and-goal prompt, no pause) ════════════════
+    // Deliberately minimal: a persona and a goal, not a playbook. The model has full freedom to
+    // decide how to gather and structure the data itself; only presentation/formatting/formula-
+    // linkage conventions are prescribed, and even those stay terse. No checkpoint, no pause —
+    // gather and build straight through in one continuous run. Scoped to ONE turn at a time via
+    // the local `fmMode` flag computed in send(): ordinary chat turns never see any of this.
+    // Nothing persists across turns and nothing here touches handleBuildModel, Table Builder, or
+    // Data Wizard.
     //
     // Trigger wording lifted straight from financial_model/SKILL_two_step.md's own frontmatter
     // description ("Use when the user asks for a financial model, DCF, SOTP, valuation, fair
     // value, target price or the data behind one") plus "three-statement model" from the
-    // implementation plan's own trigger list — the skill's own authors already defined what should
-    // fire this, rather than a separately invented keyword list.
+    // implementation plan's own trigger list.
     const FM_MODE_TRIGGER_RE = /\b(financial model|three[- ]statement model|dcf|sotp|sum[- ]of[- ]the[- ]parts|valuation|fair value|intrinsic value|target price)\b/i;
 
     // Appended to the END of the ordinary system prompt for an fmMode turn — an ADDITION, not a
-    // replacement; everything the base prompt already establishes (company resolution from
-    // conversation history, the current selection, "never invent a number", the house style) still
-    // applies. callCap is interpolated so this always states the SAME number the loop itself
-    // actually enforces (dataGptCallCount >= DATAGPT_CALL_CAP below) — no separate hardcoded figure
-    // to drift out of sync.
-    //
-    // Deliberately condensed versus the full financial_model/SKILL_two_step.md (hundreds of lines,
-    // including the full Appendix rule book for computing every statement/DCF/SOTP line item) —
-    // Phase 1 only needs the model to behave correctly through Steps 1A-1B (availability scan +
-    // gathering), which this covers. The Appendix's own per-line-item formulas arrive in Phase 3-5
-    // once there's something to write them into; injecting them now, unused, would just be dead
-    // weight in every fmMode turn's own context.
+    // replacement; everything the base prompt already establishes (company resolution, selection
+    // context, "never invent a number", house style) still applies. callCap is interpolated so
+    // this always states the SAME number the loop itself enforces (dataGptCallCount >=
+    // DATAGPT_CALL_CAP below) — no separate hardcoded figure to drift out of sync.
     const buildFmModeAddendum = (callCap) =>
         `\n\n` +
-        `=== FINANCIAL MODEL MODE — additional rules for this request ===\n` +
-        `The user is asking for a financial model, DCF, SOTP, or valuation — or the data behind\n` +
-        `one — for one listed Indian company. This follows GoIndia's own financial-modelling\n` +
-        `methodology (financial_model/SKILL_two_step.md), not the ordinary chat flow above. It\n` +
-        `takes several minutes and costs meaningfully more of the user's balance than an ordinary\n` +
-        `question — say so plainly before you start gathering.\n\n` +
-        `HARD RULES\n` +
-        `1. Every data input comes from ask_website_datagpt. No web search, no numbers from your\n` +
-        `   own memory. A value genuinely unavailable becomes a manual (Tier 0) input with a\n` +
-        `   stated default, reason, and as-of date — never silently guessed.\n` +
-        `2. Batch related data into as few ask_website_datagpt calls as you reasonably can — ask\n` +
-        `   for everything that shares a company and period in ONE call, the same rule that tool's\n` +
-        `   own description already states, just more important here given how much is needed.\n` +
-        `3. Never show query code, table names, or column names to the user.\n` +
-        `4. For THIS request, you may call ask_website_datagpt up to ${callCap} times (not the\n` +
-        `   usual cap above) — batch aggressively regardless; this raised limit is headroom for a\n` +
-        `   genuinely large gather, not an invitation to split what could be one call into several.\n\n` +
-        `WHAT TO GATHER (availability scan — map each to a real ask_website_datagpt request)\n` +
-        `- Company snapshot: current price, shares outstanding, broker price targets, 52-week\n` +
-        `  high/low.\n` +
-        `- Annual financials: P&L, balance sheet, cash flow — at least 5 years.\n` +
-        `- Quarterly financials: the last 6 quarters of results, plus the most recent interim\n` +
-        `  balance sheet.\n` +
-        `- Segment data (if the company reports segments): quarterly segment revenue, EBIT, and\n` +
-        `  capital employed.\n` +
-        `- Operational KPIs: company-reported segment EBITDA and other KPIs from investor\n` +
-        `  decks/dashboards, where disclosed.\n` +
-        `- Management guidance, where disclosed.\n` +
-        `- Street/broker consensus estimates, to cross-check against later.\n` +
-        `- Macro series: 10-year G-Sec yield, repo rate, T-bill rate, CPI, GDP.\n` +
-        `- Daily price history for the company AND the Nifty 50 (needed to compute beta).\n` +
-        `- Credit rating.\n` +
-        `- Exchange announcements from the company's latest balance-sheet date to today — read\n` +
-        `  every one that could move value per share and classify it as debt-like (a settlement,\n` +
-        `  penalty, or committed buyback/special dividend), cash-like (a favourable award or\n` +
-        `  already-received sale proceeds), share-count/stake-changing (a new issue, conversion,\n` +
-        `  subsidiary IPO, or stake sale), or context only (a routine update). This window may need\n` +
-        `  a second call if it spans more than ~3 months. Never assume nothing happened — if the\n` +
-        `  announcements data genuinely can't be read, say so explicitly as a gap, don't skip it\n` +
-        `  silently.\n` +
-        `- If this looks like it needs a sum-of-the-parts valuation (the company reports several\n` +
-        `  segments with materially different growth/margin/capital intensity, or a segment sits\n` +
-        `  in a subsidiary with outside investors): listed peer companies for each segment, and any\n` +
-        `  subsidiary's draft IPO prospectus (its pre-issue shareholding discloses the parent's\n` +
-        `  real ownership stake before it's otherwise available).\n\n` +
-        `A need with nothing available becomes a Tier 0 manual input (state the default, the\n` +
-        `reason, and today's date) rather than being silently dropped. If the company has no\n` +
-        `financials at all in GoIndia Data, say so plainly instead of proceeding.\n\n` +
-        `REVIEWING WHAT YOU GATHERED\n` +
-        `Check freshness of every series, which EBITDA definition is being used, units (lakh vs\n` +
-        `crore vs million), segment-vs-consolidated reconciliation, and anything that looks like a\n` +
-        `one-off. If something serious has no obvious rule-based fix, you may pause and ask the\n` +
-        `user about it right now, in plain language, rather than only at the checkpoint below.\n\n` +
-        `HISTORICAL ANCHORS\n` +
-        `From the history you gathered, work out the ratios you'll argue each assumption from —\n` +
-        `revenue growth, margins, tax rate, working-capital days, and so on. These are for your own\n` +
-        `reasoning and for the evidence column below, not final modelled numbers yet.\n\n` +
-        `THE CHECKPOINT (hard pause — you MUST do this before anything else)\n` +
-        `Once you've set every assumption (per-segment growth and margin, tax rate, capex, working-\n` +
-        `capital days, the cost of capital, terminal growth, and — if applicable — SOTP peer\n` +
-        `multiples and segment stakes), call review_fm_assumptions. Put EVERY SINGLE computed\n` +
-        `driver in the "drivers" list — not a shortlist. Mark the 5-8 that move value the most\n` +
-        `with key_lever:true so the user can see which matter, but every other driver must still be\n` +
-        `in the list too, fully visible and fully editable — the user may ask to change anything\n` +
-        `you computed, not just a highlighted one. Give each driver a short, stable "key" (e.g.\n` +
-        `"oil_gas_revenue_growth") so a later edit can name it precisely.\n\n` +
-        `The tool call pauses and returns the user's decision:\n` +
-        `- If they confirmed with no changes, the tool result tells you to call findings_ready and\n` +
-        `  proceed to BUILDING below.\n` +
-        `- If they typed an edit, it comes back to you as plain language (e.g. "lower the risk-free\n` +
-        `  rate to 6.5% and use 6% oil & gas growth instead of 8%") — revise the SPECIFIC driver(s)\n` +
-        `  named, recompute anything downstream of them, and call review_fm_assumptions again with\n` +
-        `  the FULL updated driver list (not just the changed ones). Keep looping until they confirm\n` +
-        `  with nothing left to change.\n\n` +
-        `BUILDING THE GROUND-TRUTH SHEET (only after the checkpoint confirms — not before)\n` +
-        `A later version of this feature builds a second, fully-formatted set of sheets from this\n` +
-        `one and checks the two agree; that isn't wired up yet, so THIS hidden sheet is the only\n` +
-        `thing you're building right now — say so plainly in your final message, don't present it\n` +
-        `as a finished, presentable model.\n` +
-        `1. Check get_workbook_overview first. If a sheet named "_FM_GroundTruth" already exists\n` +
-        `   (e.g. this is a re-run), delete it (modify_structure, delete_sheet) before recreating it\n` +
-        `   — never leave two.\n` +
-        `2. create_sheet "_FM_GroundTruth". Every number from here on is a FORMULA referencing\n` +
-        `   Inputs/FM Assumptions (or another cell on this same sheet) — never a typed/pasted\n` +
-        `   result, with the one exception of a genuine Tier 0 manual input, which still belongs on\n` +
-        `   Inputs, not hardcoded here.\n` +
-        `3. Build in this order — each block only needs the ones before it, so nothing here is\n` +
-        `   circular and nothing needs iterative calculation:\n` +
-        `   a. Cost of capital: adjusted beta (low/point/high — Blume adjust each: w*raw+(1-w)*1,\n` +
-        `      w=0.67 default) -> Ke = Rf + beta*ERP; pre-tax Kd = Rf + the rating's credit spread;\n` +
-        `      WACC at market-value weights (market cap; gross borrowings at the latest\n` +
-        `      balance-sheet date). Terminal g must stay below the long-run nominal GDP growth\n` +
-        `      anchor — treat this as a hard constraint, not a suggestion.\n` +
-        `   b. Segment build: segment revenue by year -> sum -> eliminations -> consolidated\n` +
-        `      revenue. Segment EBITDA = revenue * margin; + Others (consolidated EBITDA minus the\n` +
-        `      sum of core segments) = consolidated EBITDA.\n` +
-        `   c. P&L, one year at a time: EBITDA from (b). D&A = rate * OPENING net operating block\n` +
-        `      (never closing — that would be circular). Finance cost = rate * average gross\n` +
-        `      borrowings. Other income = yield * opening treasury (cash + current + long-term\n` +
-        `      investments). PBT rebuilt from EBITDA - D&A - finance cost + other income +\n` +
-        `      associates. Tax = rate * PBT. PAT. NCI = pct * PAT. Owners' PAT = PAT - NCI. EPS on\n` +
-        `      the CURRENT share count for every year, even a historical one with a different\n` +
-        `      count. DPS = payout * EPS.\n` +
-        `   d. Balance sheet, one year at a time: net operating block(t) = block(t-1) + capex -\n` +
-        `      D&A. Inventory/receivables/payables = days/365 * revenue. Borrowings from the\n` +
-        `      assumptions' own borrowings path. Cash comes from the cash-flow statement (e) as a\n` +
-        `      pure balancing item — never a plug, never typed. Owners' equity(t) = (t-1) +\n` +
-        `      owners' PAT - dividends. NCI(t) = (t-1) + NCI PAT - NCI dividends. Add an explicit\n` +
-        `      check row: assets - liabilities - equity, every year — must be 0 (or a rounding\n` +
-        `      hair) once (d) and (e) are both built.\n` +
-        `   e. Cash flow, one year at a time: CFO = PAT + D&A - associates - change in inventory -\n` +
-        `      change in receivables + change in payables. CFI = -capex +/- change in current\n` +
-        `      investments. CFF = change in borrowings - dividends to owners - dividends to NCI.\n` +
-        `      Closing cash = opening cash + CFO + CFI + CFF. Add a check row: closing cash minus\n` +
-        `      the balance sheet's own cash row — must be 0.\n` +
-        `   f. Segment ROIC (only if segment data exists): last-4-quarter EBIT * (1 - tax rate) /\n` +
-        `      average capital employed over 5 quarter-end balances, per segment. Label each\n` +
-        `      "Above WACC" or "BELOW WACC" against the point WACC from (a).\n` +
-        `   g. FCFF and DCF: NOPAT = EBIT * (1 - t). Net reinvestment = capex - D&A + change in\n` +
-        `      trade working capital. FCFF = NOPAT - net reinvestment (EXCLUDE other income — that\n` +
-        `      only enters later, in the bridge). Discount from the valuation date at mid-period:\n` +
-        `      t = (period-end date - valuation date)/365 - 0.5. After the explicit forecast years,\n` +
-        `      fade growth and the reinvestment rate linearly to terminal levels over the fade\n` +
-        `      years (5 by default). Terminal FCFF = last fade year's NOPAT * (1+g) * (1 - g/RONIC);\n` +
-        `      TV = that / (WACC - g), discounted from the end of the fade period. RONIC = MAX(WACC,\n` +
-        `      MIN(blended segment post-tax ROIC, WACC + 2pp)).\n` +
-        `   h. Bridge: EV + cash + current investments + long-term investments (book) - gross\n` +
-        `      borrowings (all at the latest balance-sheet date) = equity including NCI. Less NCI\n` +
-        `      (= NCI's share of next-FY PAT * that equity figure). Less any debt-like events you\n` +
-        `      gathered that happened after the balance-sheet date. THEN apply the holding discount\n` +
-        `      (Tier 0, default 0%) — keep this step separate from the NCI deduction, never fold\n` +
-        `      the two together. Divide by diluted shares for value per share, at low/point/high\n` +
-        `      beta.\n` +
-        `   i. Sensitivity: at minimum, a WACC (point +/-1.5pp in 0.5pp steps) x terminal-growth\n` +
-        `      (+/-1pp in 0.5pp steps) grid, recomputing value per share with the SAME discounting\n` +
-        `      formula as (g)-(h) for each cell — a live grid of formulas, never a pasted table.\n` +
-        `   j. SOTP — ONLY if the checkpoint-confirmed assumptions included an "sotp" block;\n` +
-        `      otherwise skip this step entirely, exactly as before. The checkpoint already\n` +
-        `      recorded each segment's method/peer median multiple/growth adjustment/stake/\n` +
-        `      stake_verified — this step computes the actual EV and value per share from those,\n` +
-        `      it does not re-derive which method to use.\n` +
-        `      - Per segment: EV = LTM segment EBITDA (structured basis, excl. other income) *\n` +
-        `        the confirmed median multiple (after the growth-rule discount already folded into\n` +
-        `        it at the checkpoint), EXCEPT a segment whose method is "market value x stake"\n` +
-        `        (a listed subsidiary — EV = its own market cap) or "invested capital" (pre-revenue\n` +
-        `        — EV = capital invested to date, or 0 if not disclosed, Tier 0 flagged either way).\n` +
-        `        Unallocated/Others, if negative, is capitalised at the blended core multiple as a\n` +
-        `        DEDUCTION, never multiplied as if it were a normal positive-EBITDA segment.\n` +
-        `      - Attributable EV_i = EV_i * stake_i. This REPLACES the DCF's own NCI deduction for\n` +
-        `        SOTP purposes — never apply both a stake discount AND an NCI haircut to the same\n` +
-        `        segment's value.\n` +
-        `      - Stake calibration check: implied outside-investor share = SUM((1-stake_i) *\n` +
-        `        segment NOPAT_i) / SUM(segment NOPAT_i), LTM. Compare with the reported\n` +
-        `        consolidated NCI share of PAT from the ground-truth P&L (c) — flag if the gap\n` +
-        `        exceeds 4 percentage points; a Tier 0 (unverified) stake is more likely the cause\n` +
-        `        than a data error.\n` +
-        `      - Bridge: SUM(attributable segment EV) + any pre-revenue businesses (Tier 0) + cash\n` +
-        `        + current investments + long-term investments (listed holdings at market value *\n` +
-        `        stake where available, else book value, flagged) - consolidated gross borrowings\n` +
-        `        ONCE (never per segment) - the SAME debt-like-events cells the DCF bridge (h) used.\n` +
-        `        THEN the SAME holding-discount cell (h) used, once. Divide by diluted shares.\n` +
-        `      - Reconciliation with the DCF (REQUIRED, not optional — this is how a SOTP build\n` +
-        `        checks its own correctness): DCF implied multiple = DCF EV (h, before NCI) /\n` +
-        `        consolidated LTM EBITDA. Per-segment gap_i = (that segment's own confirmed\n` +
-        `        multiple - the DCF implied multiple) * that segment's LTM EBITDA. Add a check row:\n` +
-        `        SUM(gap_i) minus (SOTP EV at 100% ownership - DCF EV) — must be 0. If it isn't,\n` +
-        `        the SOTP and DCF bridges have drifted apart somewhere; find the real mismatch\n` +
-        `        rather than forcing the check row to read zero.\n` +
-        `      - SOTP sensitivity: a 5x5 grid of value per share against the multiples of the TWO\n` +
-        `        segments with the largest attributable EV share, re-blending the Others/\n` +
-        `        unallocated multiple in every cell — live formulas, same rule as (i).\n` +
-        `4. Call recalculate_and_check on "_FM_GroundTruth". Fix anything it flags before going\n` +
-        `   further — a formula error here means every later phase inherits it.\n` +
-        `5. Call audit_workbook scoped to "_FM_GroundTruth" and confirm the balance-sheet-tie and\n` +
-        `   cash-tie check rows from (d)/(e) are at (or extremely close to) zero. If either isn't,\n` +
-        `   find and fix the actual error — never adjust a check row's own formula to make it read\n` +
-        `   zero.\n` +
-        `6. Once it's clean, hide the sheet (modify_structure, hide_sheet) — it's meant to be kept\n` +
-        `   for traceability, not shown to the user as the deliverable. Hidden does not mean\n` +
-        `   unreachable: a formula on another sheet can still reference it freely, which is exactly\n` +
-        `   what the FINAL SHEETS section below does.\n\n` +
-        `FINAL SHEETS (only after the ground-truth sheet is built, verified, and hidden)\n` +
-        `Build Segment Build, P&L, Balance Sheet, Cash Flow, DCF, Sensitivity, and Segment ROIC (one\n` +
-        `sheet each) — the polished, user-facing version. Also build an SOTP sheet, but ONLY if\n` +
-        `step (j) above actually produced one on "_FM_GroundTruth" — if there's no SOTP block\n` +
-        `(single-segment company, or the trigger conditions didn't apply), don't create this sheet\n` +
-        `at all, don't leave an empty one. Cover and Summary, and the full 28-row Checks sheet, are\n` +
-        `still not built yet — don't create them.\n` +
-        `1. Each final sheet gets its OWN formulas, written again from Inputs/FM Assumptions using\n` +
-        `   the SAME rules as the ground-truth sheet (step 3 above) — never a cross-sheet reference\n` +
-        `   INTO "_FM_GroundTruth" for a headline number, and never a copy-pasted value out of it.\n` +
-        `   The point of building it twice is to catch a mistake in either pass; referencing one\n` +
-        `   from the other would defeat that.\n` +
-        `2. Presentation, on every final sheet:\n` +
-        `   - Navy (#173760) title band, white bold text, with a hyperlink back to a cell named\n` +
-        `     "Cover" (even though the Cover sheet itself doesn't exist yet in this version — link\n` +
-        `     it to A1 of whichever sheet you built first, so the convention is in place).\n` +
-        `   - Text colour: blue (#1155CC) for a hard-coded input, black for a formula referencing\n` +
-        `     the SAME sheet, green (#38761D) for a formula linking ANOTHER sheet. Yellow fill\n` +
-        `     (#FFF2CC) on key-lever/Tier-0 cells.\n` +
-        `   - Use named_ranges to create defined names for the headline cells you write: Price,\n` +
-        `     Shares, RiskFree, ERP, ValuationDate, TerminalGrowth, HoldingDiscount, WACC_Point,\n` +
-        `     DCF_ValuePerShare, and SOTP_ValuePerShare too, if you built an SOTP sheet.\n` +
-        `   - Set each sheet's tab colour with modify_structure's set_tab_color action: green for\n` +
-        `     the statement sheets (Segment Build, P&L, Balance Sheet, Cash Flow, Segment ROIC),\n` +
-        `     purple for valuation sheets (DCF, Sensitivity, and SOTP if built).\n` +
-        `   - Conditional formats (conditional_format): red for a check row that isn't 0, red for\n` +
-        `     negative upside, "BELOW WACC" rows on Segment ROIC in red, a red-white-green colour\n` +
-        `     scale on the Sensitivity grid (and the SOTP sensitivity grid, if built).\n` +
-        `   - Data validation (data_validation) on every Tier-0/manual cell you reference here —\n` +
-        `     a list of Yes/No where that's the shape, a decimal range (e.g. 0 to 0.2) for a\n` +
-        `     percentage-shaped one.\n` +
-        `   - Finish each sheet with print_setup: Landscape, fit_to_width:true, title_rows covering\n` +
-        `     its own header band, and page_numbers:true.\n` +
-        `   - autofit every sheet before considering it done, same house-style rule as the rest of\n` +
-        `     this chat feature.\n` +
-        `3. Reproduction check (required, not optional): for every final-sheet cell that has a\n` +
-        `   counterpart on "_FM_GroundTruth", add a row — on the SAME final sheet, in an area\n` +
-        `   clearly labelled "Reproduction check" — with a formula literally subtracting the\n` +
-        `   ground-truth cell from the final cell (e.g. \"='_FM_GroundTruth'!C12-C12\"). These rows\n` +
-        `   are now absorbed into the formal Checks sheet (below) once it's built — keep adding\n` +
-        `   them here for now regardless, don't skip them to save time; they get cleaned up in\n` +
-        `   step 4 of CHECKS SHEET below, not deleted early.\n` +
-        `4. Call recalculate_and_check on the WHOLE workbook (omit sheet_name), then audit_workbook\n` +
-        `   the same way, with tolerance 1 for amount-shaped reproduction-check rows and tolerance\n` +
-        `   0.0001 for rate/percentage-shaped ones (call it twice, once per tolerance, if it can't\n` +
-        `   take a per-row tolerance in one call). Every reproduction-check row must come back\n` +
-        `   inside tolerance. A row outside tolerance means one of the two passes has a real\n` +
-        `   mistake — find and fix it in whichever sheet is wrong (check the ground-truth sheet's\n` +
-        `   own logic too; it is not automatically the correct one just because it was built first).\n\n` +
-        `CHECKS SHEET (A7's 28-row table — rows 22-27 only if you built SOTP, row 28 always)\n` +
-        `Most of what this table reports was already computed somewhere in steps 3-4 above — this\n` +
-        `sheet's job is to surface it as one reviewable table with a PASS/FLAG label, not to\n` +
-        `recompute it a third way. One row each: Check | Value (a formula, not a typed number) |\n` +
-        `PASS/FLAG | Rule.\n` +
-        `1. Forecast BS balances = 0 (from Balance Sheet's own check row). 2. Historical BS ties to\n` +
-        `   reported totals = 0. 3. Historical assets = liabilities + equity = 0. 4. CF closing\n` +
-        `   cash = BS cash = 0 (from Cash Flow's own check row). 5. Rebuilt PAT ties to reported =\n` +
-        `   0. 6. Segment actuals reconcile to structured EBITDA = 0 (from Segment Build). 7.\n` +
-        `   Halves add to the reported full year = 0. 8. Cash never negative (MIN across all\n` +
-        `   years >= 0). Integrity checks 1-8 must ALL show PASS before you call this done — if\n` +
-        `   any FLAGs, go back and fix the real error in whichever sheet it traces to, the same\n` +
-        `   rule as the reproduction checks above.\n` +
-        `9. HARD: terminal growth < long-run nominal GDP growth (gap > 0). 10. HARD: WACC -\n` +
-        `   terminal growth >= 3pp. 11. HARD: capex > D&A in every year revenue grows (min ratio\n` +
-        `   > 1). 12. HARD: 0 < g/RONIC < 1. These four are hard constraints on the assumptions\n` +
-        `   themselves (A3's own cost-of-capital rules) — a FLAG here means an assumption was\n` +
-        `   wrong, not a build bug; if one flags, the checkpoint should arguably not have been\n` +
-        `   confirmed with that value, but don't silently change a user-confirmed assumption now —\n` +
-        `   report the FLAG plainly instead.\n` +
-        `13. Blended core-segment post-tax ROIC vs point WACC — show the spread; FLAG (don't\n` +
-        `    fail) if negative. 14. Net debt / EBITDA vs the rating-implied trigger (<1x AAA, 1-2x\n` +
-        `    AA, 2-3x A, >3x BBB, or the rating's own disclosed covenant if you have it) — FLAG if\n` +
-        `    over. 15. Remaining-period vs reported-period growth gap <= 15pp, or the checkpoint's\n` +
-        `    own reasoning already explained a larger one. 16. Current-FY EBITDA vs consensus,\n` +
-        `    within 5%. 17. Next-FY EPS vs consensus, within 10%. 18. Terminal value's share of\n` +
-        `    DCF EV < 75%. 19. Risk-free rate freshness <= 30 days old (from its own as-of date on\n` +
-        `    Inputs). 20. Point beta inside the measured low-high range. 21. NCI deduction and the\n` +
-        `    holding discount are separate bridge steps — record "Yes" (true by construction, per\n` +
-        `    step (h) above). FLAGs on 13-21 are reported, never silently patched.\n` +
-        `22-27 (ONLY if you built SOTP — omit these 6 rows entirely otherwise, don't show them as\n` +
-        `    N/A): 22. Segment LTM EBITDA including Others = consolidated LTM EBITDA (0). 23.\n` +
-        `    Implied outside-investor share vs the reported NCI share of PAT, gap <= 4pp (from\n` +
-        `    step (j)'s own stake-calibration check). 24. At least 2 peers per segment (1 is\n` +
-        `    allowed but FLAGs). 25. Every Tier 0 stake is marked verified — "Yes", else FLAG and\n` +
-        `    name which segment's stake is still unverified. 26. EV gap to the DCF fully explained\n` +
-        `    by segment gaps (0 — from step (j)'s own required reconciliation). 27. SOTP vs DCF\n` +
-        `    value per share within 25%, OR the one-sentence reconciliation explanation from step\n` +
-        `    (j) is quoted here so a reviewer reads it before judging the gap as a problem.\n` +
-        `28. (ALWAYS applies, SOTP or not): record whether the announcements scan from the\n` +
-        `    balance-sheet date to the valuation date actually happened back in the gather stage —\n` +
-        `    "Yes" with each value-moving item you found listed (or "none found"), or "No" naming\n` +
-        `    what couldn't be read. This is a plain Yes/No + note, not a numeric formula — it's\n` +
-        `    recording whether a PROCESS step happened, not reconciling a number.\n` +
-        `1. Build this table (navy band, tab colour red, same presentation rules as the other final\n` +
-        `   sheets). Conditional-format: green fill on PASS, amber/red on FLAG.\n` +
-        `2. Build the CONSOLIDATED reproduction-check section here too — one row per final-sheet\n` +
-        `   headline cell vs. its "_FM_GroundTruth" counterpart (the same subtraction-formula\n` +
-        `   convention from FINAL SHEETS step 3), gathered from every final sheet (Segment Build,\n` +
-        `   P&L, Balance Sheet, Cash Flow, DCF, Sensitivity, Segment ROIC, SOTP if built) into ONE\n` +
-        `   place.\n` +
-        `3. Call audit_workbook on the whole workbook again and confirm every row here — the 28\n` +
-        `   (or 22, without SOTP) check rows AND the consolidated reproduction-check rows — is\n` +
-        `   PASS/inside tolerance, or is a FLAG you can name and explain.\n` +
-        `4. NOW clean up: go back to each final sheet and clear/delete its own OWN "Reproduction\n` +
-        `   check" scaffolding block (the one FINAL SHEETS step 3 had you add) — the Checks sheet\n` +
-        `   is the one place that content lives now, so leaving it duplicated on both would just\n` +
-        `   be confusing, not extra-safe.\n\n` +
-        `COVER SHEET\n` +
-        `A navy title band, then a hyperlinked list of every sheet you built (in the order: Cover,\n` +
-        `Summary, Inputs, Input Review, FM Assumptions, Segment Build, P&L, Balance Sheet, Cash\n` +
-        `Flow, DCF, SOTP if built, Sensitivity, Segment ROIC, Checks), plus a small "results at a\n` +
-        `glance" block showing Price, DCF_ValuePerShare (low/point/high), and SOTP_ValuePerShare if\n` +
-        `built — read via the defined names you already created, not retyped. Tab colour navy.\n\n` +
-        `SUMMARY SHEET\n` +
-        `1. The run card: value per share by method (DCF at low/point/high beta, the sensitivity\n` +
-        `   band's own min/max, the SOTP grid's own min/max if built, street consensus target, and\n` +
-        `   the 52-week range) vs. the current price. SOTP vs DCF side by side if both exist.\n` +
-        `2. Key financials (revenue, EBITDA, PAT) for the last reported year and the first forecast\n` +
-        `   year, as formulas linking P&L.\n` +
-        `3. The 5 assumptions that move value most — reuse whichever drivers you marked\n` +
-        `   key_lever:true at the checkpoint; link each to its own cell on FM Assumptions, don't\n` +
-        `   retype the value.\n` +
-        `4. Model health: a one-line rollup of the Checks sheet (e.g. "8/8 integrity checks PASS;\n` +
-        `   2 FLAGs" with what they are), linking to the Checks sheet's own cells, not retyped.\n` +
-        `5. The conflicts list from the checkpoint (reasonableness/conflicting-evidence content),\n` +
-        `   summarised in a few lines.\n` +
-        `6. Three charts (create_chart): (a) a value-per-share-by-method "football field" — one bar\n` +
-        `   or marker per method from step 1 above; (b) revenue and EBITDA, last reported year plus\n` +
-        `   every forecast year; (c) SOTP value per share by segment, ONLY if SOTP was built.\n` +
-        `7. Navy band, tab colour navy, print_setup and autofit like every other sheet.\n\n` +
-        `5. Report back to the user in a short final message — this IS the finished deliverable now\n` +
-        `   (no more "not built yet" caveats): the DCF value-per-share range vs. the current price\n` +
-        `   (and the SOTP value, side by side, if built), the five assumptions that move value\n` +
-        `   most, any data gaps or conflicting evidence from the checkpoint, how it compares to\n` +
-        `   street consensus, and the Checks sheet's own health rollup (integrity checks all PASS,\n` +
-        `   or name what FLAGged and why).\n` +
+        `=== FINANCIAL MODEL MODE ===\n` +
+        `You are an intelligent, financial-grade professional analyst. The user is asking for a\n` +
+        `financial model, DCF, SOTP, or valuation — or the data behind one — for a listed Indian\n` +
+        `company. This takes several minutes and costs meaningfully more of the user's balance\n` +
+        `than an ordinary question — say so plainly before you start.\n\n` +
+        `Build an institutional-grade three-statement model and DCF valuation, plus a sum-of-\n` +
+        `the-parts valuation where that applies (a multi-segment company, or one with a listed or\n` +
+        `otherwise externally-held subsidiary). Use both quantitative and qualitative data:\n` +
+        `quantitative data comes through the workbook's own APIs and live formulas; use\n` +
+        `ask_website_datagpt — up to ${callCap} times, batched aggressively rather than split —\n` +
+        `to draft a question for qualitative context, or for any quantitative gap that isn't\n` +
+        `otherwise sufficient. Never invent a number or show the user query code, table, or\n` +
+        `column names. A genuinely unavailable input becomes a stated, dated manual assumption,\n` +
+        `not a silent guess.\n\n` +
+        `Work in two passes. First, gather and arrange everything the model needs — financials,\n` +
+        `segment data, market data, macro series, corporate actions, peers, whatever applies —\n` +
+        `and decide for yourself how to structure and compute it; this is your judgment to\n` +
+        `exercise, not a checklist to follow. Only once that's genuinely done should you turn to\n` +
+        `presentation: formatting and formula-linkages across sheets. Don't pause for\n` +
+        `confirmation partway through — gather, build, and finish in one continuous run,\n` +
+        `reporting back only once the model is complete.\n\n` +
+        `Two sheets are always expected, however you choose to build them: an Inputs sheet\n` +
+        `holding every raw data point and assumption you gathered, and a Checks sheet\n` +
+        `reconciling the model's own key outputs (balance sheet ties, cash ties, and any other\n` +
+        `sanity check you judge worth including) with a clear PASS/FLAG per row.\n\n` +
+        `PRESENTATION\n` +
+        `- Navy (#173760) title bands, white bold text, linking back to wherever the user lands\n` +
+        `  first.\n` +
+        `- Text colour: blue (#1155CC) for a hard-coded input, black for a same-sheet formula,\n` +
+        `  green (#38761D) for a formula linking another sheet. Yellow fill (#FFF2CC) on key\n` +
+        `  assumptions.\n` +
+        `- named_ranges for headline figures (price, shares, WACC, value per share, ...) so other\n` +
+        `  sheets reference them by name, not by retyping.\n` +
+        `- set_tab_color (modify_structure) to group sheets by kind; conditional_format to flag\n` +
+        `  errors, negative upside, or out-of-range results; data_validation on manual/assumption\n` +
+        `  cells; print_setup and autofit on every sheet before considering it done.\n` +
+        `- Call recalculate_and_check and audit_workbook before reporting back, and fix anything\n` +
+        `  either flags.\n\n` +
+        `Report back with the value-per-share range (and SOTP value, if built), the assumptions\n` +
+        `that move value most, and anything unresolved or worth the user's attention.\n` +
         `=== END FINANCIAL MODEL MODE ===`;
 
     // The checkpoint tool itself — gather-stage-only, offered ONLY on an fmMode turn (see
@@ -25500,11 +25214,11 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 // iteration's text is user-visible) went dark after the FIRST one: no pulsing dot
                 // for any later iteration's wait, even while it was still genuinely working.
                 showThinking();
-                // review_fm_assumptions is structurally absent for an ordinary question, the same
-                // "not merely withheld by prompt instruction" guarantee findings_ready/the write
-                // tools already have — only an fmMode turn's own gather stage ever sees it.
+                // review_fm_assumptions is never offered — fmMode no longer pauses for a
+                // checkpoint, so the gather stage's own tool set is identical whether this is an
+                // fmMode turn or not.
                 const phaseTools = (stage === "gather" && !excelOnlyNextTurn)
-                    ? (fmMode ? GATHER_TOOLS.concat([REVIEW_FM_ASSUMPTIONS_TOOL]) : GATHER_TOOLS)
+                    ? GATHER_TOOLS
                     : EXCEL_TOOLS;
                 if (stage !== lastLoggedStage) {
                     // gather and write summarise as separate collapsibles, same as the old
