@@ -22474,7 +22474,7 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         // model flow gets the same capability for free.
         { type: "function", function: { name: "data_validation", description: "Add or clear a data-validation rule on a range — a dropdown list (e.g. Yes/No) or a numeric range restriction (e.g. a stake must be 0-100%). Use this on Tier 0 / manual-input cells so an invalid value is caught immediately instead of silently breaking a downstream formula.", parameters: { type: "object", properties: { action: { type: "string", enum: ["add", "clear"] }, range: { type: "string", description: "Target range, e.g. \"B5\" or \"Sheet2!B5:B10\"." }, type: { type: "string", enum: ["list", "decimal", "whole_number"], description: "Required for action=\"add\"." }, list_values: { type: "array", items: { type: "string" }, description: "For type=\"list\" — the allowed values, e.g. [\"Yes\", \"No\"]." }, min: { type: "number", description: "For type=\"decimal\"/\"whole_number\" — minimum allowed value, e.g. 0 for a 0-20% holding discount STORED AS A FRACTION (0 to 0.2), not 0-20." }, max: { type: "number", description: "For type=\"decimal\"/\"whole_number\" — maximum allowed value, matching the SAME fraction-vs-whole-number convention as the cell's own number format." }, error_message: { type: "string", description: "Message shown if the user enters an invalid value." } }, required: ["action", "range"] } } },
         { type: "function", function: { name: "print_setup", description: "Set print layout for a sheet — orientation, fit-to-page-width scaling, repeating title rows, and a page-number footer. Use this once a sheet is finished, so a multi-page model prints legibly instead of Excel's cramped portrait default.", parameters: { type: "object", properties: { sheet: { type: "string", description: "Sheet name. Omit to use the active sheet." }, orientation: { type: "string", enum: ["Portrait", "Landscape"] }, fit_to_width: { type: "boolean", description: "Scale the sheet to fit on one page WIDE — it can still print tall across several pages, just never wide." }, title_rows: { type: "string", description: "Rows to repeat on every printed page, in Excel's own absolute range syntax, e.g. \"$1:$2\" for the first two rows." }, page_numbers: { type: "boolean", description: "Add a \"Page X of Y\" footer." } } } } },
-        { type: "function", function: { name: "named_ranges", description: "Manage named ranges — lets you (and the AI) refer to \"WACC\" instead of a guessed cell address. Deleting a name asks for confirmation first since any formula referencing it by name would break.", parameters: { type: "object", properties: { action: { type: "string", enum: ["add", "update", "delete", "list"] }, name: { type: "string", description: "The named range's name. Required for add/update/delete." }, reference: { type: "string", description: "Cell/range reference for add/update, e.g. \"Sheet1!$B$8\" or \"='Assumptions'!$B$8\"." }, scope: { type: "string", description: "Optional sheet name to scope the name to that sheet instead of the whole workbook." } }, required: ["action"] } } },
+        { type: "function", function: { name: "named_ranges", description: "Manage named ranges — lets you (and the AI) refer to \"WACC\" instead of a guessed cell address. Deleting a name asks for confirmation first since any formula referencing it by name would break. Defining several names at once (the common case — a model's headline inputs) — pass them all in ONE call via items, not one call per name.", parameters: { type: "object", properties: { action: { type: "string", enum: ["add", "update", "delete", "list"], description: "Single-item form only — the action for this one named range. Omit this (and name/reference/scope) when using items instead." }, name: { type: "string", description: "The named range's name. Required for add/update/delete (single-item form)." }, reference: { type: "string", description: "Cell/range reference for add/update, e.g. \"Sheet1!$B$8\" or \"='Assumptions'!$B$8\" (single-item form)." }, scope: { type: "string", description: "Optional sheet name to scope the name to that sheet instead of the whole workbook (single-item form)." }, items: { type: "array", description: "Define, update, or delete several named ranges in ONE call — each entry is the same shape as the single-item form (action/name/reference/scope). Always prefer this over separate calls when there's more than one named range to set up.", items: { type: "object", properties: { action: { type: "string", enum: ["add", "update", "delete", "list"] }, name: { type: "string" }, reference: { type: "string" }, scope: { type: "string" } }, required: ["action"] } } }, required: [] } } },
         { type: "function", function: { name: "autofit", description: "Auto-fit column widths and/or row heights to their ACTUAL content — the reliable way to size columns, since Excel computes the width itself instead of you guessing a column_width number in format_cells (a common, easy mistake: that property's unit is POINTS, not the 'characters' unit Excel's own column-width dialog shows, so a guessed number is often far too small and truncates the numbers). Call this after writing a new sheet or table, and prefer it over format_cells' column_width/row_height unless you deliberately need several columns at one IDENTICAL width.", parameters: { type: "object", properties: { range: { type: "string", description: "Range/sheet to auto-fit, e.g. \"A1:F1\" or \"Sheet2!A:F\". Omit to auto-fit the active sheet's whole used range." }, columns: { type: "boolean", description: "Auto-fit column widths. Default true." }, rows: { type: "boolean", description: "Auto-fit row heights. Default true." } } } } },
         { type: "function", function: { name: "tables", description: "Convert a range into a proper Excel Table (sortable/filterable, with structured references) — use when the user asks to make a range \"a proper table,\" or wants to sort a range that already is one. \"delete\" only removes the Table wrapper (filters/styling) — the underlying data is left exactly as-is, same as Excel's own \"Convert to Range.\"", parameters: { type: "object", properties: { action: { type: "string", enum: ["create", "sort", "rename", "delete"] }, range: { type: "string", description: "Source range for action=\"create\", e.g. \"A1:E20\" or \"Sheet1!A1:E20\"." }, has_headers: { type: "boolean", description: "Whether the first row is a header row. Default true." }, name: { type: "string", description: "Table name — assigned name for create, or the target table's current name for sort/rename/delete." }, new_name: { type: "string", description: "New name, for action=\"rename\"." }, sort_column: { type: "number", description: "0-indexed column within the table to sort by, for action=\"sort\". Default 0." }, sort_ascending: { type: "boolean", description: "Sort ascending. Default true." } }, required: ["action"] } } },
         { type: "function", function: { name: "comments", description: "Add, reply to, resolve/reopen, delete, or list cell comments — good for leaving a note explaining WHY a change was made, pairing with undo_last_change's audit trail.", parameters: { type: "object", properties: { action: { type: "string", enum: ["add", "reply", "resolve", "reopen", "delete", "list"] }, cell: { type: "string", description: "Single cell the comment is attached to, e.g. \"B2\" or \"Sheet1!B2\". Required for add/reply/resolve/reopen/delete." }, content: { type: "string", description: "Comment/reply text. Required for add/reply." }, sheet: { type: "string", description: "Sheet to list comments from, for action=\"list\". Omit to use the active sheet." } }, required: ["action"] } } },
@@ -22562,7 +22562,11 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `  receivables, payables, investments, borrowings each their own line) — never collapsed\n` +
         `  into one or two catch-all lines.\n` +
         `- Every decimal value: exactly 2 decimal places, never more.\n` +
-        `- Use the Indian numbering system (lakh/crore grouping) wherever it applies.\n\n` +
+        `- Use the Indian numbering system (lakh/crore grouping) wherever it applies.\n` +
+        `- Any sheet name containing "&" or a space must be single-quoted in a cross-sheet\n` +
+        `  formula — ='P&L'!B5, never =P&L!B5 (Excel parses & as string concatenation and the\n` +
+        `  unquoted form silently breaks). P&L is this model's standard income-statement sheet\n` +
+        `  name, so this applies on every build, not just an edge case.\n\n` +
         `Call prefetch_financial_data when you need the\n` +
         `company snapshot, annual/quarterly P&L, balance sheet, cash flow, consensus estimates,\n` +
         `operational KPIs and segments, shareholding, recent announcements, and historical trading\n` +
@@ -22588,13 +22592,18 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `  their own sheet_name) — reuse the SAME sheet_name only to add another table to that\n` +
         `  SAME conceptual sheet (e.g. Inputs' several sections), never to combine two different\n` +
         `  statements onto one sheet.\n` +
+        `- Before writing a formula that references another sheet's rows by number, confirm you\n` +
+        `  actually know that sheet's row layout — read its label column (e.g. read_range\n` +
+        `  "Balance Sheet!A1:A40") first if you haven't already scaffolded or read it within this\n` +
+        `  build. A wrong guessed row costs far more to fix afterward than one cheap read upfront.\n` +
         `- Navy (#173760) title bands, white bold text, linking back to wherever the user lands\n` +
         `  first.\n` +
         `- Text colour: blue (#1155CC) for a hard-coded input, black for a same-sheet formula,\n` +
         `  green (#38761D) for a formula linking another sheet. Yellow fill (#FFF2CC) on key\n` +
         `  assumptions.\n` +
         `- named_ranges for headline figures (price, shares, WACC, value per share, ...) so other\n` +
-        `  sheets reference them by name, not by retyping.\n` +
+        `  sheets reference them by name, not by retyping. Define them all in ONE call via its\n` +
+        `  items array, not one call per name.\n` +
         `- set_tab_color (modify_structure) to group sheets by kind; conditional_format to flag\n` +
         `  errors, negative upside, or out-of-range results; data_validation on manual/assumption\n` +
         `  cells; print_setup and autofit on every sheet before considering it done.\n` +
@@ -25023,52 +25032,68 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         }
     }
 
+    // Accepts either the single-item shape (action/name/reference/scope at the top level) or a
+    // batch via items: [{action, name, reference, scope}, ...] — a financial model typically
+    // defines 5-10 named ranges in one go (WACC, SharePrice, ...), and forcing one tool call per
+    // name turned that into 5-10 extra model round trips for no benefit; this lets them all land
+    // in a single call (and a single Excel.run/ctx.sync batch) while the single-item shape stays
+    // valid for a one-off add/update/delete/list.
     async function toolNamedRanges(p) {
-        if (!p || !p.action) return { error: "action is required" };
-        if (p.action === "delete" && !effectiveAutoApply()) {
-            const approved = await addConfirmCard(`DataGPT wants to delete the named range "${p.name}". Any formula referencing it by name will break.`);
-            if (!approved) return { ok: false, rejected: true };
+        if (!p) return { error: "action is required" };
+        const items = Array.isArray(p.items) && p.items.length
+            ? p.items
+            : [{ action: p.action, name: p.name, reference: p.reference, scope: p.scope }];
+        for (const it of items) {
+            if (!it || !it.action) return { error: "action is required for every item" };
         }
-        const selfManaged = p.action === "delete";
-        const card = selfManaged ? addCard(`Deleting named range "${p.name}"…`, "run") : null;
+        for (const it of items) {
+            if (it.action === "delete" && !effectiveAutoApply()) {
+                const approved = await addConfirmCard(`DataGPT wants to delete the named range "${it.name}". Any formula referencing it by name will break.`);
+                if (!approved) return { ok: false, rejected: true, name: it.name };
+            }
+        }
+        const anyDelete = items.some((it) => it.action === "delete");
+        const card = anyDelete
+            ? addCard(items.length > 1 ? `Updating ${items.length} named ranges…` : `Deleting named range "${items[0].name}"…`, "run")
+            : null;
         try {
-            let result;
+            const results = [];
             await Excel.run(async (ctx) => {
-                const names = p.scope ? ctx.workbook.worksheets.getItem(p.scope).names : ctx.workbook.names;
-                switch (p.action) {
-                    case "list": {
-                        names.load("items/name,items/value,items/type,items/visible");
-                        await ctx.sync();
-                        result = { names: names.items.filter(n => n.visible).map(n => ({ name: n.name, value: n.value, type: n.type })) };
-                        break;
+                for (const it of items) {
+                    const names = it.scope ? ctx.workbook.worksheets.getItem(it.scope).names : ctx.workbook.names;
+                    switch (it.action) {
+                        case "list": {
+                            names.load("items/name,items/value,items/type,items/visible");
+                            await ctx.sync();
+                            results.push({ names: names.items.filter(n => n.visible).map(n => ({ name: n.name, value: n.value, type: n.type })) });
+                            break;
+                        }
+                        case "add": {
+                            if (!it.name || !it.reference) throw new Error("name and reference are required for add");
+                            names.add(it.name, it.reference.startsWith("=") ? it.reference : `=${it.reference}`);
+                            results.push({ message: `Created named range "${it.name}" = ${it.reference}` });
+                            break;
+                        }
+                        case "update": {
+                            if (!it.name || !it.reference) throw new Error("name and reference are required for update");
+                            const item = names.getItem(it.name);
+                            item.formula = it.reference.startsWith("=") ? it.reference : `=${it.reference}`;
+                            results.push({ message: `Updated named range "${it.name}" to ${it.reference}` });
+                            break;
+                        }
+                        case "delete": {
+                            if (!it.name) throw new Error("name is required for delete");
+                            names.getItem(it.name).delete();
+                            results.push({ message: `Deleted named range "${it.name}"` });
+                            break;
+                        }
+                        default: throw new Error(`Unknown action "${it.action}"`);
                     }
-                    case "add": {
-                        if (!p.name || !p.reference) throw new Error("name and reference are required for add");
-                        names.add(p.name, p.reference.startsWith("=") ? p.reference : `=${p.reference}`);
-                        await ctx.sync();
-                        result = { message: `Created named range "${p.name}" = ${p.reference}` };
-                        break;
-                    }
-                    case "update": {
-                        if (!p.name || !p.reference) throw new Error("name and reference are required for update");
-                        const item = names.getItem(p.name);
-                        item.formula = p.reference.startsWith("=") ? p.reference : `=${p.reference}`;
-                        await ctx.sync();
-                        result = { message: `Updated named range "${p.name}" to ${p.reference}` };
-                        break;
-                    }
-                    case "delete": {
-                        if (!p.name) throw new Error("name is required for delete");
-                        names.getItem(p.name).delete();
-                        await ctx.sync();
-                        result = { message: `Deleted named range "${p.name}"` };
-                        break;
-                    }
-                    default: throw new Error(`Unknown action "${p.action}"`);
                 }
+                await ctx.sync();
             });
             await settleCard(card, "done", "✓");
-            return { ok: true, ...result };
+            return items.length > 1 ? { ok: true, results } : { ok: true, ...results[0] };
         } catch (e) {
             await settleCard(card, "err", "✕");
             return { error: String(e.message || e) };
