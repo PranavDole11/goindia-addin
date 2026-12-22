@@ -25349,6 +25349,18 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 const selBlock = sel
                     ? `\n\n=== CURRENT SELECTION — what the user has selected in the sheet RIGHT NOW ===\n${sel.address} (${sel.rows} row(s) x ${sel.cols} column(s))${sel.text ? `:\n${sel.text.slice(0, CLARIFIER_SELECTION_CHARS)}` : ""}\n=== END SELECTION ===`
                     : "";
+                // fmMode-only addition — piggybacks on this SAME call (already fired every turn)
+                // rather than a separate extraction call, and resolves fresh every turn rather
+                // than caching/pinning a company across turns (see the removed primaryCo/
+                // autoPinCompany note elsewhere in this file for why a stale pin is the wrong
+                // shape here). send()'s own auto-prefetch step below uses this field.
+                const fmCompanyInstruction = fmMode
+                    ? `\n\nAlso resolve which COMPANY this financial-model request is for, from\n` +
+                      `the message and the conversation history below — in the form the user would\n` +
+                      `recognise it (e.g. "Reliance Industries"), not a ticker or fincode. Include\n` +
+                      `it as "company" in your JSON reply. Use null if you genuinely cannot tell.`
+                    : "";
+                const fmCompanySchema = fmMode ? `, "company": "..."` : "";
                 const clarMessages = [
                     {
                         role: "system",
@@ -25370,8 +25382,9 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                             `Never ask about anything else — not a missing time period, not which\n` +
                             `data series/column/unit to use, not a metric's exact definition. Pick\n` +
                             `the most reasonable interpretation yourself and proceed. Never ask just\n` +
-                            `to be safe.\n\n` +
-                            `Reply with only this JSON: {"ask": true/false, "question": "...", "options": ["...", "..."]}` +
+                            `to be safe.` +
+                            fmCompanyInstruction + `\n\n` +
+                            `Reply with only this JSON: {"ask": true/false, "question": "...", "options": ["...", "..."]${fmCompanySchema}}` +
                             wbBlock + selBlock,
                     },
                     ...history.slice(-4).map(m => ({ role: m.role, content: String(m.content ?? "").slice(0, 500) })),
@@ -25415,7 +25428,7 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                     console.log(`[Chat] 🖱 clarifier asked a workbook-location question with a live selection (${sel.address}) — overriding to proceed: "${parsed.question}"`);
                     shouldAsk = false;
                 }
-                return { ask: shouldAsk, question: parsed.question, options: parsed.options, cost: clarCost };
+                return { ask: shouldAsk, question: parsed.question, options: parsed.options, cost: clarCost, company: fmMode ? (parsed.company || null) : null };
             } catch (e) {
                 return null;
             }
@@ -25435,6 +25448,11 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         const selectionPromise = getCurrentSelectionContextSafe();
         const clarifierPromise = skipClarifierOnce ? null : runClarifier(wbPromise, selectionPromise);
 
+        // Set below, once the clarifier resolves without asking — fires fetchFmDataPack right
+        // away (don't await it here) so it runs alongside the rest of this turn's own setup work,
+        // only actually awaited where prefetchedDataBlock is built further down. Resolved FRESH
+        // every turn, never cached/pinned across turns — see runClarifier's own comment on why.
+        let fmPrefetchPromise = null;
         if (clarifierPromise) {
             const clarifierResult = await clarifierPromise;
             if (clarifierResult && clarifierResult.ask && clarifierResult.question) {
@@ -25451,6 +25469,9 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 if (debugAutoSave) saveTurnLog(turn);
                 setBusy(false); currentAbort = null;
                 return;
+            }
+            if (clarifierResult && clarifierResult.company) {
+                fmPrefetchPromise = fetchFmDataPack(clarifierResult.company);
             }
         }
         skipClarifierOnce = false;
@@ -25524,6 +25545,26 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                     : `\n\n=== CURRENT SELECTION — ${selection.address}, ${selection.rows} row(s) x ${selection.cols} column(s) selected right now, too large to include its values here directly. If the question doesn't name a specific cell/range itself, assume it's about this selection — call read_range on it for the actual values. ===`)
                 : "";
             console.log(selection ? `[Chat] 🖱 current selection: ${selection.address} (${selection.rows}x${selection.cols})${selection.text ? "" : " — too large to include values"}` : "[Chat] 🖱 current selection: (none worth noting)");
+
+            // Auto-run, not prompt-instructed — see the plan this implements: fmMode's own prompt
+            // used to just TELL the model to call prefetch_financial_data; relying on that alone
+            // meant a real run sometimes re-asked ask_website_datagpt for data already fetched.
+            // The clarifier above already resolved a company name (fmMode-only field) BEFORE this
+            // point; fmPrefetchPromise was fired right after, so by now it's likely done or close.
+            // Resolved fresh THIS turn only — never cached across turns, same reasoning as the
+            // removed primaryCo/autoPinCompany pattern elsewhere in this file.
+            let prefetchedDataBlock = "";
+            if (fmPrefetchPromise) {
+                const pack = await fmPrefetchPromise;
+                prefetchedDataBlock = pack && pack.error
+                    ? `\n\n=== PREFETCHED FINANCIAL DATA — FAILED (${pack.error}) — gather this company's\n` +
+                      `own data yourself (prefetch_financial_data or ask_website_datagpt). ===`
+                    : `\n\n=== PREFETCHED FINANCIAL DATA — already fetched for ${pack.company_name || "this company"},\n` +
+                      `no cost to the user's balance. Do NOT call prefetch_financial_data again for this SAME\n` +
+                      `company — call it only for a DIFFERENT company (e.g. an SOTP peer). Any field below\n` +
+                      `showing {"error": ...} genuinely failed — gather just that one via ask_website_datagpt. ===\n` +
+                      `${JSON.stringify(pack)}\n=== END PREFETCHED FINANCIAL DATA ===`;
+            }
 
             // Hoisted above `system` (rather than declared down by the loop, where it used to live)
             // purely so the base prompt's own "You can ask up to N times" line below can state the
@@ -25646,7 +25687,7 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 `- If the workbook and the website disagree, trust the website — it's\n` +
                 `  fresher — and say so in your answer.\n\n` +
                 `${fiscalContextNote}` +
-                workbookSnapshot + selectionBlock + notesBlock +
+                workbookSnapshot + selectionBlock + notesBlock + prefetchedDataBlock +
                 (fmMode ? buildFmModeAddendum(DATAGPT_CALL_CAP) : "");
 
             // ── The single gather -> act loop ──
