@@ -25471,6 +25471,7 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 return;
             }
             if (clarifierResult && clarifierResult.company) {
+                console.log(`[Chat] 📦 auto-prefetch fired for "${clarifierResult.company}" (prefetch_financial_data, no model tool call)`);
                 fmPrefetchPromise = fetchFmDataPack(clarifierResult.company);
             }
         }
@@ -25556,6 +25557,9 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
             let prefetchedDataBlock = "";
             if (fmPrefetchPromise) {
                 const pack = await fmPrefetchPromise;
+                console.log(pack && pack.error
+                    ? `[Chat] 📦 auto-prefetch FAILED: ${pack.error}`
+                    : `[Chat] 📦 auto-prefetch OK for "${pack.company_name}" (fincode ${pack.fincode}) — ${JSON.stringify(pack).length} chars`);
                 prefetchedDataBlock = pack && pack.error
                     ? `\n\n=== PREFETCHED FINANCIAL DATA — FAILED (${pack.error}) — gather this company's\n` +
                       `own data yourself (prefetch_financial_data or ask_website_datagpt). ===`
