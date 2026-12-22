@@ -4130,7 +4130,7 @@
                 const email = payload.email;
 
                 // Send extracted fullname and email to backend
-                let userRes = await fetch("https://transcriptanalyser.com/payment/getGoogleuser", {
+                let userRes = await fetch("https://api.goindiastocks.com/payment/getGoogleuser", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ fullname, email })
@@ -4139,7 +4139,7 @@
                 let user = await userRes.json();
 
                 // Check membership
-                let membershipRes = await fetch("https://transcriptanalyser.com/payment/check_membership", {
+                let membershipRes = await fetch("https://api.goindiastocks.com/payment/check_membership", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ user_id: user.UserId })
@@ -4182,7 +4182,7 @@
         let companies = [];
 
         async function fetchCompanies() {
-            const response = await fetch("https://transcriptanalyser.com/operational/companies_excel");
+            const response = await fetch("https://api.goindiastocks.com/operational/companies_excel");
             const data = await response.json();
             return data;
         }
@@ -4341,7 +4341,7 @@
 
         async function initSectorDropdown() {
             try {
-                const res = await fetch("https://transcriptanalyser.com/sector_metrics/sectors");
+                const res = await fetch("https://api.goindiastocks.com/sector_metrics/sectors");
                 const sectors = await res.json();
                 const select = document.getElementById("sectorSelect");
                 sectors.sort((a, b) => a.sector_name.localeCompare(b.sector_name));
