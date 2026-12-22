@@ -22553,10 +22553,11 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `to draft a question for qualitative context, or for any quantitative gap that isn't\n` +
         `otherwise sufficient.\n\n` +
         `HARD RULES\n` +
-        `- Every assumption you make must be stated directly in the sheet, with the reasoning\n` +
-        `  behind it visible right next to it (e.g. a Basis/Rationale column or an adjacent note)\n` +
-        `  — never leave an assumption value sitting there with no explanation of where it came\n` +
-        `  from or why that figure was chosen.\n` +
+        `- Every assumption you make must be stated directly in the sheet, with detailed\n` +
+        `  reasoning behind it visible right next to it (e.g. a Basis/Rationale column or an\n` +
+        `  adjacent note) — a one-line keyword is not enough, write out the actual logic. Never\n` +
+        `  leave an assumption value sitting there with no explanation of where it came from or\n` +
+        `  why that figure was chosen.\n` +
         `- Balance sheet line items must be detailed and broken down (e.g. inventories,\n` +
         `  receivables, payables, investments, borrowings each their own line) — never collapsed\n` +
         `  into one or two catch-all lines.\n` +
