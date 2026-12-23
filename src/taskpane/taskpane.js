@@ -982,6 +982,27 @@ async function fetchFmDataPack(companyName) {
         if (!text) throw new Error("empty credit rating response");
         return text;
     };
+    // Subsidiaries/associates/JVs straight from the company's own Form AOC-1 schedule (the
+    // Companies Act-mandated "salient features of financial statements of Subsidiaries/Associate
+    // Companies/Joint Ventures"), via annual_report_analysis's own "subsidiaries_aoc1" topic.
+    // Gives every investee's name, % stake, and classification (Subsidiary vs Associate/JV) — full
+    // standalone turnover/profit only comes through for a "Subsidiary" classification (full
+    // consolidation); an Associate/JV only ever gives net worth and the PARENT's own share of
+    // profit, never the investee's standalone turnover, regardless of stake size — confirmed by
+    // testing across several parent/investee pairs (DLF/DCCDL, Grasim/UltraTech vs Grasim/Aditya
+    // Birla Sun Life AMC, Bajaj Holdings/Bajaj Finserv, ...). Named in the prompt addendum so the
+    // model knows that nuance rather than assuming a stake % implies full financials are present.
+    const subsidiariesAoc1 = async () => {
+        const res = await fetch(`${GOINDIAINVEST_MCP_BASE_URL}/ar-analysis`, {
+            method: "POST",
+            headers: gapiHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ fincode: Number(fincode), topic_keys: ["subsidiaries_aoc1"] }),
+        });
+        if (!res.ok) throw new Error(`ar-analysis HTTP ${res.status}`);
+        const text = await res.text();
+        if (!text) throw new Error("empty subsidiaries/AOC-1 response");
+        return text;
+    };
 
     const basicInfoPromise = basicInfo();
     const jobs = {
@@ -992,6 +1013,7 @@ async function fetchFmDataPack(companyName) {
         top_shareholders: topShareholders, recent_announcements: announcements,
         historical_valuation_multiples: valuationMultiples, comparable_peers: comparablePeers,
         management_guidance_sentiment: managementGuidanceSentiment, credit_rating: creditRating,
+        subsidiaries_aoc1: subsidiariesAoc1,
     };
     const keys = Object.keys(jobs);
     const settled = await Promise.allSettled(keys.map((k) => jobs[k]()));
@@ -22646,12 +22668,17 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `operational KPIs and segments, shareholding, recent announcements, historical trading\n` +
         `multiples, a same-industry comparable-peer multiples table (EV/EBITDA, P/B, P/E, Mcap —\n` +
         `auto-selected, not something you need to name peers for), management-guidance/earnings-\n` +
-        `call sentiment (8 topics incl. guidance, with citations), and a credit-rating summary, in\n` +
-        `one fast call for any company. Reach for ask_website_datagpt only for what it doesn't\n` +
-        `cover (macro series, a SOTP subsidiary/investee's own stake % and standalone valuation —\n` +
-        `peer comparables for a DIFFERENT sector than the primary company's own need their own\n` +
-        `prefetch_financial_data call, not ask_website_datagpt), a field it returned as an error,\n` +
-        `or a period showing "-"/blank — that means genuinely unavailable there too, not a\n` +
+        `call sentiment (8 topics incl. guidance, with citations), a credit-rating summary, and\n` +
+        `every subsidiary/associate/JV with its % stake (Form AOC-1), in one fast call for any\n` +
+        `company. The AOC-1 data gives full standalone turnover/profit for an investee classified\n` +
+        `"Subsidiary" only — an "Associate"/"JV" (however large the stake) gives only net worth and\n` +
+        `the PARENT's own share of profit, never the investee's standalone figures; for that, or\n` +
+        `for an independently-listed investee's own market cap/multiples, call\n` +
+        `prefetch_financial_data again by THAT entity's own name. Reach for ask_website_datagpt\n` +
+        `only for what nothing above covers (macro series — GDP/CPI/repo rate/G-sec yield/USD-INR/\n` +
+        `risk premia/beta are company-agnostic, so ask once per build and reuse the answer, not\n` +
+        `once per company), a field it returned as an error, or a period showing "-"/blank — that\n` +
+        `means genuinely unavailable there too, not a\n` +
         `formatting gap.\n\n` +
         `Work in two passes. First, gather and arrange everything the model needs — financials,\n` +
         `segment data, market data, macro series, corporate actions, peers, whatever applies —\n` +
