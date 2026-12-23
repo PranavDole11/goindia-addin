@@ -22435,6 +22435,24 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         if (/[+\-*/^&,]$/.test(body.trim())) return "Formula ends with an operator";
         return null;
     };
+    // A prompt-only "quote any sheet name with & or a space" rule still lets the mistake through
+    // sometimes (confirmed live: the model wrote =P&L!B5 again on a later build despite the HARD
+    // RULE, then caught and fixed it itself at the cost of a rewrite cycle). This closes the gap
+    // deterministically: any sheet name that actually exists in the workbook and needs quoting gets
+    // auto-quoted in the formula text before it's ever written, so the mistake can't reach Excel at
+    // all — no reliance on the model getting it right, and no rewrite cycle if it doesn't. Longest
+    // names first so a short name's pattern can't partially match inside a longer one that shares a
+    // prefix.
+    const chatAutoQuoteSheetRefs = (formula, sheetNames) => {
+        if (typeof formula !== "string" || !formula.startsWith("=")) return formula;
+        let fixed = formula;
+        const special = sheetNames.filter((n) => /[&\s]/.test(n)).sort((a, b) => b.length - a.length);
+        for (const name of special) {
+            const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            fixed = fixed.replace(new RegExp(escaped + "!", "g"), `'${name}'!`);
+        }
+        return fixed;
+    };
     const formatMiniTable = (rows) => {
         if (!rows || !rows.length) return "(empty)";
         return rows.map(row => "| " + row.map(v => (v === null || v === undefined || v === "") ? "" : String(v)).join(" | ") + " |").join("\n");
@@ -23939,6 +23957,22 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         try { startParsed = chatParseCell(startCellRef); } catch (e) { return { error: String(e.message || e) }; }
         const { padded, rows, cols } = chatPadValues(values);
 
+        let sheetNames = [];
+        try {
+            await Excel.run(async (ctx) => {
+                ctx.workbook.worksheets.load("items/name");
+                await ctx.sync();
+                sheetNames = ctx.workbook.worksheets.items.map((s) => s.name);
+            });
+        } catch (e) { /* non-fatal — auto-quoting just won't apply this call */ }
+        for (let r = 0; r < padded.length; r++) {
+            for (let c = 0; c < padded[r].length; c++) {
+                if (typeof padded[r][c] === "string" && padded[r][c].startsWith("=")) {
+                    padded[r][c] = chatAutoQuoteSheetRefs(padded[r][c], sheetNames);
+                }
+            }
+        }
+
         for (let r = 0; r < padded.length; r++) {
             for (let c = 0; c < padded[r].length; c++) {
                 const v = padded[r][c];
@@ -24004,11 +24038,9 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         }
     }
 
-    async function toolFillFormula({ range: rangeRef, formula, allow_overwrite }) {
-        if (!rangeRef || !formula) return { error: "range and formula are required" };
-        if (!formula.startsWith("=")) return { error: "formula must start with \"=\"" };
-        const bad = chatValidateFormula(formula);
-        if (bad) return { error: `Invalid formula (${bad})` };
+    async function toolFillFormula({ range: rangeRef, formula: rawFormula, allow_overwrite }) {
+        if (!rangeRef || !rawFormula) return { error: "range and formula are required" };
+        if (!rawFormula.startsWith("=")) return { error: "formula must start with \"=\"" };
         if (/[;,]/.test(rangeRef)) return { error: "fill_formula only supports a single contiguous range" };
 
         let check;
@@ -24017,10 +24049,15 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 const { sheet, range } = chatGetRangeAndSheet(ctx, rangeRef);
                 sheet.load("name");
                 range.load("address,rowCount,columnCount,values,formulas");
+                ctx.workbook.worksheets.load("items/name");
                 await ctx.sync();
-                check = { sheetName: sheet.name, address: range.address, rowCount: range.rowCount, columnCount: range.columnCount, beforeValues: range.values, beforeFormulas: range.formulas };
+                check = { sheetName: sheet.name, address: range.address, rowCount: range.rowCount, columnCount: range.columnCount, beforeValues: range.values, beforeFormulas: range.formulas, sheetNames: ctx.workbook.worksheets.items.map((s) => s.name) };
             });
         } catch (e) { return { error: String(e.message || e) }; }
+
+        const formula = chatAutoQuoteSheetRefs(rawFormula, check.sheetNames);
+        const bad = chatValidateFormula(formula);
+        if (bad) return { error: `Invalid formula (${bad})` };
 
         const occupied = chatCountOccupied(check.beforeValues, check.beforeFormulas);
         const fullAddr = chatQualifiedAddress(check.sheetName, check.address);
