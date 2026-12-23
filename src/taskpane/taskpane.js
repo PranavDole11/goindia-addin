@@ -842,14 +842,15 @@ function shrinkFmDataPackToBudget(result, budget) {
 
 // Consolidates a single company's structured financial-model inputs into one JSON pack, via
 // direct REST calls to api.goindiastocks.com (the SAME backend ask_website_datagpt itself asks on
-// the user's behalf, just without that natural-language round trip) — fired in parallel via
-// allSettled so one failing category never sinks the rest; each category comes back either its
-// own data or { error }, same shape a failed tool call already returns elsewhere in this file.
-// Deliberately scoped to what's CONFIRMED to work: macro series (10Y G-Sec/repo/CPI/GDP),
-// management guidance, credit rating, and SOTP peer/subsidiary-prospectus research have no
-// confirmed public endpoint on this host (credit rating's mcp.py route returned 404 here, unlike
-// goindiastock.py's own routes) — those stay on ask_website_datagpt, named as such in the
-// financial-model prompt addendum.
+// the user's behalf, just without that natural-language round trip) plus goindiainvest.in's own
+// /mcp/* routes (a separate host, confirmed live by curl — see managementGuidanceSentiment/
+// creditRating below) — fired in parallel via allSettled so one failing category never sinks the
+// rest; each category comes back either its own data or { error }, same shape a failed tool call
+// already returns elsewhere in this file. Still deliberately scoped to what's CONFIRMED to work:
+// macro series (10Y G-Sec/repo/CPI/GDP) and SOTP subsidiary/investee-specific research (a stake %
+// or standalone valuation for ONE named subsidiary, as opposed to same-industry peer comparables,
+// which comparable_peers below already covers) have no confirmed structured endpoint anywhere —
+// those stay on ask_website_datagpt, named as such in the financial-model prompt addendum.
 async function fetchFmDataPack(companyName) {
     const resolved = await resolveFincodeForFmPrefetch(companyName);
     if (!resolved) return { error: `Could not resolve "${companyName}" to a company via company_search.` };
@@ -953,6 +954,34 @@ async function fetchFmDataPack(companyName) {
             return true;
         });
     };
+    // goindiainvest.in — a SEPARATE host from api.goindiastocks.com, confirmed live by curl before
+    // wiring in (same Bearer token). Both return plain YAML text (response_class=PlainTextResponse
+    // server-side), not JSON, and a "no data for this company" case comes back as ordinary
+    // (HTTP 200) text ("No credit reports found...", "error: No record found") rather than a
+    // thrown error — passed straight through, since that's genuinely informative, not a failure.
+    const GOINDIAINVEST_MCP_BASE_URL = "https://goindiainvest.in/mcp";
+    const managementGuidanceSentiment = async () => {
+        const res = await fetch(`${GOINDIAINVEST_MCP_BASE_URL}/earningcall_topic_single_comp`, {
+            method: "POST",
+            headers: gapiHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ fincode: Number(fincode) }),
+        });
+        if (!res.ok) throw new Error(`earningcall_topic_single_comp HTTP ${res.status}`);
+        const text = await res.text();
+        if (!text) throw new Error("empty management guidance/sentiment response");
+        return text;
+    };
+    const creditRating = async () => {
+        const res = await fetch(`${GOINDIAINVEST_MCP_BASE_URL}/cr-single-comp`, {
+            method: "POST",
+            headers: gapiHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ fincode: Number(fincode) }),
+        });
+        if (!res.ok) throw new Error(`cr-single-comp HTTP ${res.status}`);
+        const text = await res.text();
+        if (!text) throw new Error("empty credit rating response");
+        return text;
+    };
 
     const basicInfoPromise = basicInfo();
     const jobs = {
@@ -962,6 +991,7 @@ async function fetchFmDataPack(companyName) {
         operational_kpis_and_segments: operationalDashboard, shareholding_pattern: shareholding,
         top_shareholders: topShareholders, recent_announcements: announcements,
         historical_valuation_multiples: valuationMultiples, comparable_peers: comparablePeers,
+        management_guidance_sentiment: managementGuidanceSentiment, credit_rating: creditRating,
     };
     const keys = Object.keys(jobs);
     const settled = await Promise.allSettled(keys.map((k) => jobs[k]()));
@@ -22614,10 +22644,11 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `Call prefetch_financial_data when you need the\n` +
         `company snapshot, annual/quarterly P&L, balance sheet, cash flow, consensus estimates,\n` +
         `operational KPIs and segments, shareholding, recent announcements, historical trading\n` +
-        `multiples, AND a same-industry comparable-peer multiples table (EV/EBITDA, P/B, P/E,\n` +
-        `Mcap — auto-selected, not something you need to name peers for) in one fast call for any\n` +
-        `company. Reach for ask_website_datagpt only for what it doesn't cover (macro series,\n` +
-        `management guidance, a SOTP subsidiary/investee's own stake % and standalone valuation —\n` +
+        `multiples, a same-industry comparable-peer multiples table (EV/EBITDA, P/B, P/E, Mcap —\n` +
+        `auto-selected, not something you need to name peers for), management-guidance/earnings-\n` +
+        `call sentiment (8 topics incl. guidance, with citations), and a credit-rating summary, in\n` +
+        `one fast call for any company. Reach for ask_website_datagpt only for what it doesn't\n` +
+        `cover (macro series, a SOTP subsidiary/investee's own stake % and standalone valuation —\n` +
         `peer comparables for a DIFFERENT sector than the primary company's own need their own\n` +
         `prefetch_financial_data call, not ask_website_datagpt), a field it returned as an error,\n` +
         `or a period showing "-"/blank — that means genuinely unavailable there too, not a\n` +
