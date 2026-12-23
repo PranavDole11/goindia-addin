@@ -928,14 +928,40 @@ async function fetchFmDataPack(companyName) {
         if (!data) throw new Error("empty valuation chart response");
         return data;
     };
+    // Same-industry comparables (EV/EBITDA, P/B, P/E, Mcap) auto-selected by the backend from the
+    // company's own Industry field — covers the "comparable peer multiples" half of a SOTP/peer
+    // valuation ask_website_datagpt was otherwise doing per company. Needs basicInfo's own
+    // resolved Industry string, so it awaits the SAME in-flight basicInfo() call company_snapshot
+    // already starts below, rather than firing a second new_basicinfo request just for this field.
+    const comparablePeers = async () => {
+        const info = await basicInfoPromise;
+        if (!info.industry) throw new Error("no Industry on company_snapshot — can't resolve peers");
+        const res = await fetch("https://api.goindiastocks.com/goindiastock/peer_comparison", {
+            method: "POST",
+            headers: gapiHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ userid: "0", industry: info.industry, fincode: String(fincode), mode: "C", year: "ttm", count: 8 }),
+        });
+        const data = await res.json();
+        if (!data || !Array.isArray(data.value) || !data.value.length) throw new Error("empty peer comparison response");
+        // The endpoint includes the target company's own row twice (once via the ranked top-N
+        // list, once via its own explicit UNION clause) — de-duplicated by fincode here rather
+        // than asking the model to notice and ignore the repeat.
+        const seen = new Set();
+        return data.value.filter((row) => {
+            if (seen.has(row.fincode)) return false;
+            seen.add(row.fincode);
+            return true;
+        });
+    };
 
+    const basicInfoPromise = basicInfo();
     const jobs = {
-        company_snapshot: basicInfo, annual_profit_loss: () => statement("ProfitLoss"),
+        company_snapshot: () => basicInfoPromise, annual_profit_loss: () => statement("ProfitLoss"),
         quarterly_profit_loss: () => statement("QProfitLoss"), balance_sheet: () => statement("BalanceSheet"),
         cash_flow: () => statement("CashFlow"), consensus_estimates: keyFinancials,
         operational_kpis_and_segments: operationalDashboard, shareholding_pattern: shareholding,
         top_shareholders: topShareholders, recent_announcements: announcements,
-        historical_valuation_multiples: valuationMultiples,
+        historical_valuation_multiples: valuationMultiples, comparable_peers: comparablePeers,
     };
     const keys = Object.keys(jobs);
     const settled = await Promise.allSettled(keys.map((k) => jobs[k]()));
@@ -22587,11 +22613,15 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         `  name, so this applies on every build, not just an edge case.\n\n` +
         `Call prefetch_financial_data when you need the\n` +
         `company snapshot, annual/quarterly P&L, balance sheet, cash flow, consensus estimates,\n` +
-        `operational KPIs and segments, shareholding, recent announcements, and historical trading\n` +
-        `multiples in one fast call for any company. Reach for ask_website_datagpt\n` +
-        `only for what it doesn't cover (macro series, management guidance, SOTP peer/subsidiary\n` +
-        `research), a field it returned as an error, or a period showing "-"/blank — that means\n` +
-        `genuinely unavailable there too, not a formatting gap.\n\n` +
+        `operational KPIs and segments, shareholding, recent announcements, historical trading\n` +
+        `multiples, AND a same-industry comparable-peer multiples table (EV/EBITDA, P/B, P/E,\n` +
+        `Mcap — auto-selected, not something you need to name peers for) in one fast call for any\n` +
+        `company. Reach for ask_website_datagpt only for what it doesn't cover (macro series,\n` +
+        `management guidance, a SOTP subsidiary/investee's own stake % and standalone valuation —\n` +
+        `peer comparables for a DIFFERENT sector than the primary company's own need their own\n` +
+        `prefetch_financial_data call, not ask_website_datagpt), a field it returned as an error,\n` +
+        `or a period showing "-"/blank — that means genuinely unavailable there too, not a\n` +
+        `formatting gap.\n\n` +
         `Work in two passes. First, gather and arrange everything the model needs — financials,\n` +
         `segment data, market data, macro series, corporate actions, peers, whatever applies —\n` +
         `and decide for yourself how to structure and compute it; this is your judgment to\n` +
