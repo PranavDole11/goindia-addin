@@ -9,6 +9,8 @@
 // tools/build-metric-registry.py — see the metric-standardisation block further down for what it's
 // for and why its column names are treated as candidates rather than as gospel.
 import METRIC_REGISTRY from "./metric-registry.json";
+import { setupAsReported } from "./as-reported";
+import { planCleanup, deleteSheets } from "./download-cleanup";
 
 /*Office.onReady((info) => {
   if (info.host === Office.HostType.Excel) {
@@ -802,55 +804,21 @@ function flattenStatementTree(stmtResult, maxPeriods) {
     return { presentation: stmtResult.presentation, periods, items };
 }
 
-// Headroom for the whole prefetch pack. This is system-PROMPT content (injected directly into
-// the model's own system message, not a tool_call result) — so the shared 70000-char
-// convo.push(...).slice(0, 70000) tool-result cap genuinely does NOT apply to it; the real
-// constraint is the model's own context window, which is far larger. 60000 was carried over from
-// before that redesign and was simply the wrong number afterward, not just a tight one — it was
-// shrinking balance_sheet/cash_flow/operational_kpis_and_segments to useless previews on a real
-// run even though the actual (flattened) data comfortably fits well under this new figure.
-const FM_DATA_PACK_BUDGET_CHARS = 150000;
-
-// Safety net for the whole pack's total size, independent of the per-category trims above — a
-// company whose data is just genuinely larger than usual (more segments, more shareholder rows,
-// ...) must still fit the SAME 70000-char cap every other tool result in this file is subject to
-// (see send()'s own convo.push(... .slice(0, 70000))), and that cap truncates the raw JSON STRING,
-// which would hand the model a syntactically broken object if the pack itself is too large. Shrinks
-// the single largest remaining category at a time (skipping one already shrunk) down to a short,
-// still-valid-JSON preview, until the whole pack's own JSON.stringify length is back under budget.
-function shrinkFmDataPackToBudget(result, budget) {
-    const SKIP_KEYS = new Set(["company_name", "fincode", "sector_type"]);
-    for (let guard = 0; guard < 20; guard++) {
-        if (JSON.stringify(result).length <= budget) break;
-        let biggestKey = null, biggestLen = -1;
-        for (const k of Object.keys(result)) {
-            if (SKIP_KEYS.has(k)) continue;
-            const v = result[k];
-            if (v && v.__trimmed_for_size) continue; // don't re-shrink an already-shrunk field
-            const len = JSON.stringify(v).length;
-            if (len > biggestLen) { biggestLen = len; biggestKey = k; }
-        }
-        if (!biggestKey || biggestLen <= 0) break; // nothing left to shrink
-        result[biggestKey] = {
-            __trimmed_for_size: true,
-            note: "Full data omitted to stay within this tool's size limit — this is a partial preview, not the complete dataset. Use ask_website_datagpt for the rest if genuinely needed.",
-            preview: JSON.stringify(result[biggestKey]).slice(0, 2000),
-        };
-    }
-    return result;
-}
-
 // Consolidates a single company's structured financial-model inputs into one JSON pack, via
 // direct REST calls to api.goindiastocks.com (the SAME backend ask_website_datagpt itself asks on
-// the user's behalf, just without that natural-language round trip) plus goindiainvest.in's own
-// /mcp/* routes (a separate host, confirmed live by curl — see managementGuidanceSentiment/
-// creditRating below) — fired in parallel via allSettled so one failing category never sinks the
-// rest; each category comes back either its own data or { error }, same shape a failed tool call
-// already returns elsewhere in this file. Still deliberately scoped to what's CONFIRMED to work:
-// macro series (10Y G-Sec/repo/CPI/GDP) and SOTP subsidiary/investee-specific research (a stake %
-// or standalone valuation for ONE named subsidiary, as opposed to same-industry peer comparables,
-// which comparable_peers below already covers) have no confirmed structured endpoint anywhere —
-// those stay on ask_website_datagpt, named as such in the financial-model prompt addendum.
+// the user's behalf, just without that natural-language round trip — this also now covers
+// backend/routers/wallet.py's own two new excel_-prefixed endpoints, equityBeta/guidanceTracking
+// below, once those were confirmed deployed) plus goindiainvest.in's own /mcp/* routes (a separate
+// host, confirmed live by curl — see managementGuidanceSentiment/creditRating/brokerReports below)
+// — fired in parallel via allSettled so one failing category never sinks the rest; each category
+// comes back either its own data or { error }, same shape a failed tool call already returns
+// elsewhere in this file. Still deliberately scoped to what's CONFIRMED to work: macro series
+// (10Y G-Sec/repo/CPI/GDP — company-agnostic, so still left on ask_website_datagpt, once per
+// build) and SOTP subsidiary/investee-specific research (a standalone VALUATION for ONE named
+// subsidiary, as opposed to its stake %/classification, which subsidiaries_aoc1 below already
+// covers, or same-industry peer comparables, which comparable_peers covers) have no confirmed
+// structured endpoint anywhere — those stay on ask_website_datagpt, named as such in the
+// financial-model prompt addendum.
 async function fetchFmDataPack(companyName) {
     const resolved = await resolveFincodeForFmPrefetch(companyName);
     if (!resolved) return { error: `Could not resolve "${companyName}" to a company via company_search.` };
@@ -893,26 +861,6 @@ async function fetchFmDataPack(companyName) {
         const data = await res.json();
         if (!data || !data.table_data) throw new Error("empty operational dashboard response");
         return data.table_data;
-    };
-    const shareholding = async () => {
-        const res = await fetch("https://api.goindiastocks.com/goindiastock/share_holding_pattern", {
-            method: "POST",
-            headers: gapiHeaders({ "Content-Type": "application/json" }),
-            body: JSON.stringify({ fincode: String(fincode) }),
-        });
-        const data = await res.json();
-        if (!data || !data.value || !data.value.length) throw new Error("empty shareholding response");
-        return data;
-    };
-    const topShareholders = async () => {
-        const res = await fetch("https://api.goindiastocks.com/goindiastock/top_shareholders", {
-            method: "POST",
-            headers: gapiHeaders({ "Content-Type": "application/json" }),
-            body: JSON.stringify({ fincode: String(fincode) }),
-        });
-        const data = await res.json();
-        if (!data || !data.value || !data.value.length) throw new Error("empty top shareholders response");
-        return data;
     };
     const announcements = async () => {
         const res = await fetch("https://api.goindiastocks.com/goindiastock/anouncement", {
@@ -1003,17 +951,66 @@ async function fetchFmDataPack(companyName) {
         if (!text) throw new Error("empty subsidiaries/AOC-1 response");
         return text;
     };
+    // backend/routers/wallet.py's own excel_equity_beta — 5-year (60-month) raw and Bloomberg-
+    // adjusted ((2/3)*raw + 1/3) equity beta vs. the Tata Nifty 50 ETF, computed from monthly EOD
+    // returns (see that endpoint's own comment for why this benchmark over the broader Nifty 500:
+    // the latter's own Accord price feed is too sparse to use). The ONE company-specific macro-ish
+    // input ask_website_datagpt used to need a dedicated call for, every build, regardless of
+    // company — now prefetchable like everything else here.
+    const equityBeta = async () => {
+        const res = await fetch(`https://api.goindiastocks.com/wallet/excel_equity_beta?fincode=${fincode}&months=60`, { headers: gapiHeaders() });
+        if (!res.ok) throw new Error(`excel_equity_beta HTTP ${res.status}`);
+        const data = await res.json();
+        if (!data || typeof data.beta_raw !== "number") throw new Error("empty equity beta response");
+        return data;
+    };
+    // backend/routers/wallet.py's own excel_guidance_tracking — the management-guidance LIFECYCLE
+    // from GIS.dbo.guidance_tracking, revision chains already walked server-side: one entry per
+    // CURRENT (terminal) guidance statement, its own prior revisions oldest-first, and the
+    // outcome/sentiment once qtr_to_check_in has passed. Complements management_guidance_sentiment
+    // above rather than duplicating it — that endpoint gives qualitative sentiment across 8 fixed
+    // topics; this one gives precise per-statement figures/outcomes tracked over time.
+    const guidanceTracking = async () => {
+        const res = await fetch(`https://api.goindiastocks.com/wallet/excel_guidance_tracking?fincode=${fincode}&limit=30`, { headers: gapiHeaders() });
+        if (!res.ok) throw new Error(`excel_guidance_tracking HTTP ${res.status}`);
+        const data = await res.json();
+        if (!data || !Array.isArray(data.guidance)) throw new Error("empty guidance tracking response");
+        return data.guidance;
+    };
+    // broker_reports_single_comp (goindiainvest.in — same host as managementGuidanceSentiment/
+    // creditRating/subsidiariesAoc1 above) — summarised sell-side broker reports over a date range:
+    // recommendation, target price (and the PREVIOUS target, where revised), CMP, upside/downside,
+    // and summary bullets per report, each with a Source id a deeper page-wise pull could use later
+    // if ever needed. This is genuinely new narrative content company_snapshot doesn't carry — that
+    // category's own price targets are just three numbers (low/avg/high), with no reasoning behind
+    // them. A 12-month window: long enough to catch each covering broker's latest call, short
+    // enough that the backend returns the compact summary form rather than a full page-wise dump
+    // (its own documented behavior past ~3 months or 50 pages of underlying reports).
+    const brokerReports = async () => {
+        const end = new Date();
+        const start = new Date(end.getTime() - 365 * 24 * 60 * 60 * 1000);
+        const fmt = (d) => d.toISOString().slice(0, 10);
+        const res = await fetch(`${GOINDIAINVEST_MCP_BASE_URL}/broker_reports_single_comp`, {
+            method: "POST",
+            headers: gapiHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ fincode: Number(fincode), start_date: fmt(start), end_date: fmt(end) }),
+        });
+        if (!res.ok) throw new Error(`broker_reports_single_comp HTTP ${res.status}`);
+        const text = await res.text();
+        if (!text) throw new Error("empty broker reports response");
+        return text;
+    };
 
     const basicInfoPromise = basicInfo();
     const jobs = {
         company_snapshot: () => basicInfoPromise, annual_profit_loss: () => statement("ProfitLoss"),
         quarterly_profit_loss: () => statement("QProfitLoss"), balance_sheet: () => statement("BalanceSheet"),
         cash_flow: () => statement("CashFlow"), consensus_estimates: keyFinancials,
-        operational_kpis_and_segments: operationalDashboard, shareholding_pattern: shareholding,
-        top_shareholders: topShareholders, recent_announcements: announcements,
+        operational_kpis_and_segments: operationalDashboard, recent_announcements: announcements,
         historical_valuation_multiples: valuationMultiples, comparable_peers: comparablePeers,
         management_guidance_sentiment: managementGuidanceSentiment, credit_rating: creditRating,
-        subsidiaries_aoc1: subsidiariesAoc1,
+        subsidiaries_aoc1: subsidiariesAoc1, equity_beta: equityBeta, guidance_tracking: guidanceTracking,
+        broker_reports: brokerReports,
     };
     const keys = Object.keys(jobs);
     const settled = await Promise.allSettled(keys.map((k) => jobs[k]()));
@@ -1034,7 +1031,7 @@ async function fetchFmDataPack(companyName) {
     result.cash_flow = flattenStatementTree(result.cash_flow, 6);
     if (Array.isArray(result.recent_announcements)) result.recent_announcements = result.recent_announcements.slice(0, 15);
 
-    return shrinkFmDataPackToBudget(result, FM_DATA_PACK_BUDGET_CHARS);
+    return result;
 }
 
 // ── Live current_price refresh (Valuation & DCF sheet) ──
@@ -1180,14 +1177,6 @@ function showStaleModelWarning(ownerCompanyName) {
     });
 }
 
-// Disables the AI Financial Model toggle (and unchecks it if it was on); re-enables it otherwise.
-function setAiModelAvailability(sufficientBalance) {
-    const check = document.getElementById("aiModelCheck");
-    if (!check) return;
-    check.disabled = !sufficientBalance;
-    if (!sufficientBalance) check.checked = false;
-}
-
 // Minimum wallet balance needed to START a DataGPT query. Unlike the financial model — whose
 // worst case is bounded by MAX_MODEL_COST_INR, so we can require the full amount up front — a
 // chat turn is open-ended (cost depends on how many tool iterations the model needs), so this is
@@ -1236,9 +1225,9 @@ async function refreshWalletBalance() {
     try {
         const user = JSON.parse(localStorage.getItem("user") || "{}");
         userId = user.UserId || null;
-        if (!userId) { setWalletBalanceText("—"); setAiModelAvailability(false); setChatAvailability(false); return; }
+        if (!userId) { setWalletBalanceText("—"); setChatAvailability(false); return; }
         const isTestAccount = userId === TEST_BYPASS_USER_ID;
-        if (isTestAccount) { setAiModelAvailability(true); setChatAvailability(true); }
+        if (isTestAccount) setChatAvailability(true);
 
         const res = await fetch("https://api.goindiastocks.com/wallet/user_credit_balance", {
             method: "POST",
@@ -1247,19 +1236,18 @@ async function refreshWalletBalance() {
         });
         if (!res.ok) {
             setWalletBalanceText("—");
-            if (!isTestAccount) { setAiModelAvailability(false); setChatAvailability(false); }
+            if (!isTestAccount) setChatAvailability(false);
             return;
         }
         const data = await res.json();
         const c = data.credits || {};
         const total = (c.whatsapp_credit || 0) + (c.stockgpt_credit || 0) + (c.balance_credit || 0);
         setWalletBalanceText(`₹${total.toFixed(2)}`);
-        setAiModelAvailability(isTestAccount || total >= MAX_MODEL_COST_INR);
         setChatAvailability(isTestAccount || total >= MIN_CHAT_BALANCE_INR);
     } catch (e) {
         console.warn("Wallet balance fetch failed:", e);
         setWalletBalanceText("—");
-        if (userId !== TEST_BYPASS_USER_ID) { setAiModelAvailability(false); setChatAvailability(false); }
+        if (userId !== TEST_BYPASS_USER_ID) setChatAvailability(false);
     }
 }
 
@@ -1713,7 +1701,7 @@ async function fetchWalletHistory(limit = 20, selector = ".wallet-history-list")
                 label: null,                       // filled in below once the fincode resolves
                 costInr: e.cost_inr,
                 createdUtc: e.created_utc,
-                note: e.used_fallback ? "fallback model" : "",
+                note: e.cost_inr < 0 ? "refund" : e.used_fallback ? "fallback model" : "",
             })),
             ...(chatEntries || []).map(e => ({
                 kind: "chat",
@@ -1796,7 +1784,7 @@ async function fetchWalletHistory(limit = 20, selector = ".wallet-history-list")
                             ${tag}
                             <span style="min-width:0; overflow-wrap:anywhere;" title="${esc(raw)}">${esc(shown)}</span>
                         </span>
-                        <span style="font-weight:700; color:#173760; white-space:nowrap;">₹${Number(entry.costInr).toFixed(2)}</span>
+                        <span style="font-weight:700; color:#173760; white-space:nowrap;">${entry.costInr < 0 ? "+" : ""}₹${Math.abs(Number(entry.costInr)).toFixed(2)}</span>
                     </div>
                     <div style="font-size:10.5px; color:#999; margin-top:2px;">${esc(meta)}</div>
                 </div>
@@ -1971,6 +1959,961 @@ const setDataStatus = (text, kind) => {
 };
 
 let lastMatchedCompany = null;
+
+// ── Financial Model workbooks ──
+// Models are built on the server; financial_model_get returns the link to the workbook.
+function fmQuarterLabel(quarter) {
+    // YYYYQ on the Indian FY (YYYY = FY-end year): 20272 -> "Q2 FY27"
+    const q = Number(quarter);
+    return `Q${q % 10} FY${String(Math.floor(q / 10)).slice(-2)}`;
+}
+
+function arrayBufferToBase64(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(binary);
+}
+
+// Lists the entries of a .zip (an .xlsx is one): [{ name, method, crc, size, data }], data still
+// compressed as stored.
+function listZipEntries(buffer) {
+    const view = new DataView(buffer);
+    const bytes = new Uint8Array(buffer);
+    let eocd = -1;
+    for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65557); i--) {
+        if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) throw new Error("not a valid .xlsx file");
+    const entryCount = view.getUint16(eocd + 10, true);
+    let p = view.getUint32(eocd + 16, true);
+    const decoder = new TextDecoder();
+    const out = [];
+    for (let n = 0; n < entryCount; n++) {
+        if (view.getUint32(p, true) !== 0x02014b50) break;
+        const compSize = view.getUint32(p + 20, true);
+        const nameLen = view.getUint16(p + 28, true);
+        const localOffset = view.getUint32(p + 42, true);
+        const dataStart = localOffset + 30 + view.getUint16(localOffset + 26, true) + view.getUint16(localOffset + 28, true);
+        out.push({
+            name: decoder.decode(bytes.subarray(p + 46, p + 46 + nameLen)),
+            method: view.getUint16(p + 10, true),
+            crc: view.getUint32(p + 16, true),
+            size: view.getUint32(p + 24, true),
+            data: bytes.subarray(dataStart, dataStart + compSize),
+        });
+        p += 46 + nameLen + view.getUint16(p + 30, true) + view.getUint16(p + 32, true);
+    }
+    return out;
+}
+
+// Reads named entries out of a .zip in the browser, using the built-in DecompressionStream for
+// deflated entries. Returns { path: text } for each entry found.
+async function readZipTextEntries(buffer, wantedPaths) {
+    const out = {};
+    for (const { name, method, data } of listZipEntries(buffer)) {
+        if (!wantedPaths(name)) continue;
+        if (method === 0) {
+            out[name] = new TextDecoder().decode(data);
+        } else if (method === 8) {
+            const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+            out[name] = await new Response(stream).text();
+        }
+    }
+    return out;
+}
+
+function crc32(bytes) {
+    let crc = -1;
+    for (let i = 0; i < bytes.length; i++) {
+        crc ^= bytes[i];
+        for (let k = 0; k < 8; k++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+    }
+    return (crc ^ -1) >>> 0;
+}
+
+// The inverse of listZipEntries: entries keep whatever compression their data already has.
+function writeZip(entries) {
+    const encoder = new TextEncoder();
+    const parts = [];
+    const central = [];
+    let offset = 0;
+    for (const e of entries) {
+        const name = encoder.encode(e.name);
+        const local = new DataView(new ArrayBuffer(30));
+        const dir = new DataView(new ArrayBuffer(46));
+        local.setUint32(0, 0x04034b50, true);
+        dir.setUint32(0, 0x02014b50, true);
+        dir.setUint16(4, 20, true);
+        for (const [v, at] of [[local, 4], [dir, 6]]) {
+            v.setUint16(at, 20, true);
+            v.setUint16(at + 2, 0x0800, true); // names are UTF-8
+            v.setUint16(at + 4, e.method, true);
+            v.setUint16(at + 8, 0x21, true); // 1980-01-01, the earliest date a zip can hold
+            v.setUint32(at + 10, e.crc, true);
+            v.setUint32(at + 14, e.data.length, true);
+            v.setUint32(at + 18, e.size, true);
+            v.setUint16(at + 22, name.length, true);
+        }
+        dir.setUint32(42, offset, true);
+        parts.push(new Uint8Array(local.buffer), name, e.data);
+        central.push(new Uint8Array(dir.buffer), name);
+        offset += 30 + name.length + e.data.length;
+    }
+    const centralSize = central.reduce((n, b) => n + b.length, 0);
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true);
+    end.setUint16(8, entries.length, true);
+    end.setUint16(10, entries.length, true);
+    end.setUint32(12, centralSize, true);
+    end.setUint32(16, offset, true);
+    const all = [...parts, ...central, new Uint8Array(end.buffer)];
+    const out = new Uint8Array(all.reduce((n, b) => n + b.length, 0));
+    let at = 0;
+    for (const b of all) { out.set(b, at); at += b.length; }
+    return out.buffer;
+}
+
+// Some Excel platforms (Excel on the web among them) refuse insertWorksheetsFromBase64 outright
+// when the file holds a chart or a comment. Returns the same workbook without either; the charts
+// are drawn again afterwards by drawFmCharts, comments are dropped.
+async function stripXlsxDrawings(buffer) {
+    const edited = (n) => n === "[Content_Types].xml" || /^xl\/worksheets\/(_rels\/)?[^/]+\.(xml|rels)$/.test(n);
+    const dropped = /^xl\/(drawings|charts|threadedComments|persons)\/|^xl\/(comments\/)?comments?\d*\.xml$/i;
+    const texts = await readZipTextEntries(buffer, edited);
+    const entries = [];
+    for (const e of listZipEntries(buffer)) {
+        if (dropped.test(e.name)) continue;
+        const before = texts[e.name];
+        if (before === undefined) { entries.push(e); continue; }
+        let after = before;
+        if (e.name === "[Content_Types].xml") {
+            after = before.replace(/<Override\b[^>]*?(\/>|>\s*<\/Override>)/g, (tag) =>
+                dropped.test(((/PartName="\/([^"]*)"/.exec(tag)) || [])[1] || "") ? "" : tag);
+        } else if (e.name.endsWith(".rels")) {
+            after = before.replace(/<Relationship\b[^>]*?(\/>|>\s*<\/Relationship>)/g, (tag) =>
+                /Type="[^"]*\/(drawing|vmlDrawing|comments|threadedComment)"/.test(tag) ? "" : tag);
+        } else {
+            after = before.replace(/<(?:\w+:)?(?:legacyDrawing|drawing)\b[^>]*?(\/>|>\s*<\/(?:\w+:)?(?:legacyDrawing|drawing)>)/g, "");
+        }
+        if (after === before) { entries.push(e); continue; }
+        const data = new TextEncoder().encode(after);
+        entries.push({ name: e.name, method: 0, crc: crc32(data), size: data.length, data });
+    }
+    return writeZip(entries);
+}
+
+// ── Charts ──
+const FM_EMU_PER_POINT = 12700;
+const fmTags = (node, name) => Array.from(node.getElementsByTagNameNS("*", name));
+const fmChild = (node, name) => (node ? Array.from(node.children).find((c) => c.localName === name) || null : null);
+const fmVal = (node, name) => { const c = fmChild(node, name); return c ? c.getAttribute("val") : null; };
+
+// "../drawings/drawing1.xml" as seen from "xl/worksheets/sheet1.xml" -> "xl/drawings/drawing1.xml"
+function resolveZipPath(from, target) {
+    if (target.startsWith("/")) return target.slice(1);
+    const parts = from.split("/").slice(0, -1);
+    for (const p of target.split("/")) {
+        if (p === "..") parts.pop();
+        else if (p !== ".") parts.push(p);
+    }
+    return parts.join("/");
+}
+
+// "'Segment Build'!$J$5:$N$5" -> { sheet: "Segment Build", address: "J5:N5" }, or null
+function parseChartRef(node) {
+    const f = node && fmTags(node, "f")[0];
+    const m = f && /^(?:'((?:[^']|'')+)'|([^'!]+))!(\$?[A-Z]+\$?\d+(?::\$?[A-Z]+\$?\d+)?)$/.exec(f.textContent.trim());
+    return m ? { sheet: m[1] ? m[1].replace(/''/g, "'") : m[2], address: m[3].replace(/\$/g, "") } : null;
+}
+
+function chartFill(spPr) {
+    if (!spPr) return {};
+    const solid = (n) => { const c = n && fmChild(fmChild(n, "solidFill"), "srgbClr"); return c ? `#${c.getAttribute("val")}` : null; };
+    return { fill: solid(spPr), noFill: !!fmChild(spPr, "noFill"), line: solid(fmChild(spPr, "ln")) };
+}
+
+// Office.js chart type for one plot group, or null for a kind that isn't redrawn.
+function chartGroupType(group) {
+    const grouping = fmVal(group, "grouping");
+    const suffix = grouping === "stacked" ? "Stacked" : grouping === "percentStacked" ? "Stacked100" : "";
+    switch (group.localName) {
+        case "barChart": return (fmVal(group, "barDir") === "bar" ? "Bar" : "Column") + (suffix || "Clustered");
+        case "lineChart": {
+            const marked = fmTags(group, "symbol").some((s) => s.getAttribute("val") !== "none");
+            return `Line${marked ? "Markers" : ""}${suffix}`;
+        }
+        case "areaChart": return `Area${suffix}`;
+        case "pieChart": return "Pie";
+        case "doughnutChart": return "Doughnut";
+        default: return null;
+    }
+}
+
+function parseChartXml(doc) {
+    const chart = fmTags(doc, "chart")[0];
+    const plot = fmChild(chart, "plotArea");
+    const valAxes = Array.from(plot.children).filter((c) => c.localName === "valAx");
+    const catAx = Array.from(plot.children).find((c) => c.localName === "catAx" || c.localName === "dateAx");
+    const axis = (ax) => {
+        const scaling = fmChild(ax, "scaling");
+        const num = (n) => (fmVal(scaling, n) === null ? null : Number(fmVal(scaling, n)));
+        const fmt = fmChild(ax, "numFmt");
+        return {
+            min: num("min"), max: num("max"), hidden: fmVal(ax, "delete") === "1",
+            reversed: fmVal(scaling, "orientation") === "maxMin", gridlines: !!fmChild(ax, "majorGridlines"),
+            format: fmt && fmt.getAttribute("sourceLinked") !== "1" ? fmt.getAttribute("formatCode") : null,
+        };
+    };
+    const series = [];
+    let categories = null;
+    for (const group of Array.from(plot.children).filter((c) => c.localName.endsWith("Chart"))) {
+        const type = chartGroupType(group);
+        if (!type) return null;
+        const axIds = Array.from(group.children).filter((c) => c.localName === "axId").map((c) => c.getAttribute("val"));
+        const secondary = valAxes.length > 1 && axIds.includes(fmVal(valAxes[1], "axId"));
+        for (const ser of Array.from(group.children).filter((c) => c.localName === "ser")) {
+            const values = parseChartRef(fmChild(ser, "val"));
+            if (!values) return null;
+            const cat = parseChartRef(fmChild(ser, "cat"));
+            categories = categories || cat;
+            const tx = fmChild(ser, "tx");
+            const labels = fmChild(ser, "dLbls") || fmChild(group, "dLbls");
+            const labelFmt = fmChild(labels, "numFmt");
+            series.push({
+                type, secondary, values, categories: cat,
+                nameRef: parseChartRef(tx), name: tx && fmTags(tx, "v")[0] ? fmTags(tx, "v")[0].textContent : "",
+                ...chartFill(fmChild(ser, "spPr")),
+                points: Array.from(ser.children).filter((c) => c.localName === "dPt")
+                    .map((d) => ({ index: Number(fmVal(d, "idx")), ...chartFill(fmChild(d, "spPr")) })),
+                labels: fmVal(labels, "showVal") === "1",
+                labelFormat: labelFmt ? labelFmt.getAttribute("formatCode") : null,
+                gapWidth: fmVal(group, "gapWidth") === null ? null : Number(fmVal(group, "gapWidth")),
+            });
+        }
+    }
+    const title = fmChild(chart, "title");
+    const legend = fmChild(chart, "legend");
+    return {
+        title: title ? fmTags(title, "t").map((t) => t.textContent).join("") : "",
+        legend: legend ? ({ b: "Bottom", t: "Top", l: "Left", r: "Right", tr: "Corner" })[fmVal(legend, "legendPos") || "r"] : null,
+        categories, series,
+        valueAxis: valAxes[0] ? axis(valAxes[0]) : null,
+        secondaryAxis: valAxes[1] ? axis(valAxes[1]) : null,
+        categoryAxis: catAx ? axis(catAx) : null,
+    };
+}
+
+// Every chart in the workbook: [{ sheet, from: {row, col, x, y}, to | size, spec }], positions in
+// points from the anchor cell. spec is null for a chart that can't be redrawn.
+async function readXlsxCharts(buffer) {
+    const files = await readZipTextEntries(buffer, (n) => /^xl\/(workbook\.xml|_rels\/workbook\.xml\.rels|worksheets\/_rels\/|drawings\/|charts\/chart)/.test(n));
+    const parse = (xml) => new DOMParser().parseFromString(xml, "application/xml");
+    const rels = (path) => {
+        const cut = path.lastIndexOf("/");
+        const xml = files[`${path.slice(0, cut)}/_rels/${path.slice(cut + 1)}.rels`];
+        return xml ? fmTags(parse(xml), "Relationship").map((r) => ({
+            id: r.getAttribute("Id"), type: r.getAttribute("Type"), path: resolveZipPath(path, r.getAttribute("Target")),
+        })) : [];
+    };
+    const relId = (node, name = "id") => node.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", name);
+    const num = (node, name) => Number((fmChild(node, name) || { textContent: 0 }).textContent);
+    const corner = (n) => ({ row: num(n, "row"), col: num(n, "col"), x: num(n, "colOff") / FM_EMU_PER_POINT, y: num(n, "rowOff") / FM_EMU_PER_POINT });
+    const sheetPaths = new Map(rels("xl/workbook.xml").map((r) => [r.id, r.path]));
+    const out = [];
+    for (const s of fmTags(parse(files["xl/workbook.xml"]), "sheet")) {
+        for (const d of rels(sheetPaths.get(relId(s))).filter((r) => r.type.endsWith("/drawing"))) {
+            const chartPaths = new Map(rels(d.path).map((r) => [r.id, r.path]));
+            for (const anchor of Array.from(parse(files[d.path]).documentElement.children)) {
+                const ref = fmTags(anchor, "chart")[0];
+                const from = fmChild(anchor, "from");
+                if (!ref || !from) continue;
+                const to = fmChild(anchor, "to");
+                const ext = fmChild(anchor, "ext");
+                let spec = null;
+                try { spec = parseChartXml(parse(files[chartPaths.get(relId(ref))])); } catch (e) { console.warn("Chart not readable:", e); }
+                out.push({
+                    sheet: s.getAttribute("name"), from: corner(from), to: to ? corner(to) : null,
+                    size: ext ? { width: Number(ext.getAttribute("cx")) / FM_EMU_PER_POINT, height: Number(ext.getAttribute("cy")) / FM_EMU_PER_POINT } : null,
+                    spec,
+                });
+            }
+        }
+    }
+    return out;
+}
+
+// Draws the charts stripXlsxDrawings took out, reading the same cells on the renamed sheets.
+// One chart failing never fails the model: returns how many could not be drawn.
+async function drawFmCharts(ctx, charts, targetName) {
+    let failed = 0;
+    for (const c of charts) {
+        let chart = null;
+        try {
+            if (!c.spec) throw new Error("unsupported chart type");
+            const { spec } = c;
+            const range = (ref) => ctx.workbook.worksheets.getItem(targetName(ref.sheet)).getRange(ref.address);
+            const ws = ctx.workbook.worksheets.getItem(targetName(c.sheet));
+            const start = ws.getCell(c.from.row, c.from.col);
+            start.load("left,top");
+            const end = c.to ? ws.getCell(c.to.row, c.to.col) : null;
+            if (end) end.load("left,top");
+            const names = spec.series.map((s) => {
+                if (!s.nameRef) return null;
+                const r = range(s.nameRef);
+                r.load("text");
+                return r;
+            });
+            chart = ws.charts.add(spec.series[0].type, range(spec.series[0].values), "Auto");
+            chart.series.load("items");
+            await ctx.sync();
+
+            chart.series.items.slice().reverse().forEach((s) => s.delete());
+            spec.series.forEach((s, i) => {
+                const added = chart.series.add(names[i] ? names[i].text[0][0] : s.name);
+                added.setValues(range(s.values));
+                const cat = s.categories || spec.categories;
+                if (cat) added.setXAxisValues(range(cat));
+                if (s.type !== spec.series[0].type) added.chartType = s.type;
+                if (s.secondary) added.axisGroup = "Secondary";
+                const isLine = s.type.startsWith("Line");
+                if (isLine) {
+                    if (s.line) added.format.line.color = s.line;
+                } else {
+                    if (s.noFill) added.format.fill.clear();
+                    else if (s.fill) added.format.fill.setSolidColor(s.fill);
+                    if (s.gapWidth !== null) added.gapWidth = s.gapWidth;
+                    s.points.forEach((p) => { if (p.fill) added.points.getItemAt(p.index).format.fill.setSolidColor(p.fill); });
+                }
+                added.hasDataLabels = s.labels;
+                if (s.labels && s.labelFormat) added.dataLabels.numberFormat = s.labelFormat;
+            });
+            const left = start.left + c.from.x;
+            const top = start.top + c.from.y;
+            chart.left = left;
+            chart.top = top;
+            chart.width = end ? end.left + c.to.x - left : c.size.width;
+            chart.height = end ? end.top + c.to.y - top : c.size.height;
+            if (spec.title) chart.title.text = spec.title;
+            chart.title.visible = !!spec.title;
+            chart.legend.visible = !!spec.legend;
+            if (spec.legend) chart.legend.position = spec.legend;
+            await ctx.sync();
+
+            const setAxis = (axis, a, isValue) => {
+                if (a.hidden) { axis.visible = false; return; }
+                if (a.reversed) axis.reversePlotOrder = true;
+                if (!isValue) return;
+                if (a.min !== null) axis.minimum = a.min;
+                if (a.max !== null) axis.maximum = a.max;
+                if (a.format) axis.numberFormat = a.format;
+                axis.majorGridlines.visible = a.gridlines;
+            };
+            if (!/^(Pie|Doughnut)/.test(spec.series[0].type)) {
+                if (spec.valueAxis) setAxis(chart.axes.valueAxis, spec.valueAxis, true);
+                if (spec.categoryAxis) setAxis(chart.axes.categoryAxis, spec.categoryAxis, false);
+                if (spec.secondaryAxis) setAxis(chart.axes.getItem("Value", "Secondary"), spec.secondaryAxis, true);
+                await ctx.sync();
+            }
+        } catch (e) {
+            failed++;
+            console.warn(`Chart on "${c.sheet}" not fully drawn:`, e);
+        }
+    }
+    return failed;
+}
+
+// The source workbook's sheets, in order, with every formula that references another sheet:
+// [{ name, formulas: [[address, "=..."], ...] }]. Excel's insertWorksheetsFromBase64 inserts
+// sheets one at a time, so a formula pointing at a sheet that hasn't been inserted yet comes in
+// as #REF!; these are rewritten once every sheet exists.
+async function readXlsxCrossSheetFormulas(buffer) {
+    const files = await readZipTextEntries(buffer, (n) =>
+        n === "xl/workbook.xml" || n === "xl/_rels/workbook.xml.rels" || /^xl\/worksheets\/[^/]+\.xml$/.test(n));
+    const parse = (xml) => new DOMParser().parseFromString(xml, "application/xml");
+    const targets = {};
+    for (const rel of parse(files["xl/_rels/workbook.xml.rels"]).getElementsByTagName("Relationship")) {
+        const t = rel.getAttribute("Target").replace(/^\/?xl\//, "");
+        targets[rel.getAttribute("Id")] = `xl/${t}`;
+    }
+    const sheets = [];
+    for (const s of parse(files["xl/workbook.xml"]).getElementsByTagName("sheet")) {
+        const xml = files[targets[s.getAttribute("r:id")]];
+        const formulas = [];
+        if (xml) {
+            for (const c of parse(xml).getElementsByTagName("c")) {
+                const f = c.getElementsByTagName("f")[0];
+                const text = f && f.textContent;
+                if (text && text.includes("!")) formulas.push([c.getAttribute("r"), `=${text}`]);
+            }
+        }
+        sheets.push({ name: s.getAttribute("name"), formulas });
+    }
+    return sheets;
+}
+
+const FM_SHEET_NAME_MAX = 31; // Excel's limit on a sheet name
+const FM_FINCODE_PROP = "goia_fm_fincode"; // worksheet custom property tagging a model sheet's company
+
+// Each model sheet is named "<prefix> <sheet>", e.g. "TCS Assumptions", so several companies'
+// models can share a workbook. The prefix is the company's short name when the longest sheet
+// still fits in 31 characters; otherwise as many of its leading words as fit
+// ("Reliance Industries" -> "Reliance"). byChars cuts at the character limit instead, for when
+// the word-level prefix would collide with another company's model.
+function fmSheetPrefix(shortName, sheetNames, byChars = false) {
+    const clean = String(shortName || "").replace(/[\\/?*[\]:]/g, " ").replace(/\s+/g, " ").trim() || "Model";
+    const room = FM_SHEET_NAME_MAX - 1 - Math.max(...sheetNames.map((n) => n.length));
+    if (clean.length <= room) return clean;
+    if (byChars) return clean.slice(0, Math.max(1, room)).trim();
+    let out = "";
+    for (const word of clean.split(" ")) {
+        const next = out ? `${out} ${word}` : word;
+        if (next.length > room) break;
+        out = next;
+    }
+    out = out.replace(/(\s+(&|and|-))+$/i, ""); // "Mahindra &" -> "Mahindra"
+    return out || clean.slice(0, Math.max(1, room)).trim();
+}
+
+// Points a formula's sheet references at the renamed sheets. renames: [[oldName, newName]],
+// longest old name first. The new names contain a space, so they're always written quoted.
+function fmRetargetFormula(formula, renames) {
+    const quoted = (n) => `'${n.replace(/'/g, "''")}'!`;
+    let f = formula;
+    for (const [from, to] of renames) f = f.split(quoted(from)).join(quoted(to));
+    for (const [from, to] of renames) {
+        if (/^[A-Za-z_][A-Za-z0-9_.]*$/.test(from)) {
+            const re = new RegExp(`(^|[^A-Za-z0-9_.'])${from.replace(/\./g, "\\.")}!`, "g");
+            f = f.replace(re, (m, before) => `${before}${quoted(to)}`);
+        }
+    }
+    return f;
+}
+
+// Downloads a model and adds its sheets to this workbook as "<company> <sheet>", replacing this
+// company's earlier copy. Returns the message to show; step() receives what it is doing.
+async function insertFmModel({ url, fincode, shortName, label, step }) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`download failed (HTTP ${res.status})`);
+    const buffer = await res.arrayBuffer();
+
+    // Without in-browser unzip (older Excel for Mac) the cross-sheet formulas can't be
+    // repaired after insertion, so open the model as its own workbook instead — that's
+    // the same as opening the file, so every formula stays intact.
+    if (typeof DecompressionStream === "undefined") {
+        await Excel.createWorkbook(arrayBufferToBase64(buffer));
+        return `Opened the ${label} model in a new workbook.`;
+    }
+
+    step("Adding sheets…");
+    const sheets = await readXlsxCrossSheetFormulas(buffer);
+    const charts = await readXlsxCharts(buffer);
+    const base64 = arrayBufferToBase64(await stripXlsxDrawings(buffer));
+    const sourceNames = sheets.map((s) => s.name);
+    let chartsFailed = 0;
+    let prefix = fmSheetPrefix(shortName, sourceNames);
+    await Excel.run(async (ctx) => {
+        const wsColl = ctx.workbook.worksheets;
+        wsColl.load("items/name");
+        await ctx.sync();
+        const tags = wsColl.items.map((ws) => {
+            const p = ws.customProperties.getItemOrNullObject(FM_FINCODE_PROP);
+            p.load("value");
+            return p;
+        });
+        await ctx.sync();
+        const existing = wsColl.items.map((ws, i) => ({
+            ws, name: ws.name, fincode: tags[i].isNullObject ? null : String(tags[i].value),
+        }));
+        const byName = new Map(existing.map((e) => [e.name.toLowerCase(), e]));
+
+        // A word-level prefix shared with another company's model ("Hindustan") would
+        // overwrite that model; fall back to the character-cut short name.
+        const takenByOtherCompany = (p) => sourceNames.some((n) => {
+            const e = byName.get(`${p} ${n}`.toLowerCase());
+            return e && e.fincode && e.fincode !== fincode;
+        });
+        if (takenByOtherCompany(prefix)) prefix = fmSheetPrefix(shortName, sourceNames, true);
+        if (takenByOtherCompany(prefix)) {
+            throw new Error(`sheets starting "${prefix}" already belong to another company's model. Rename or delete them and try again.`);
+        }
+        const targets = sourceNames.map((n) => `${prefix} ${n}`);
+        const targetSet = new Set(targets.map((t) => t.toLowerCase()));
+
+        // Sheets of the user's own that share a model sheet's unprefixed name ("P&L",
+        // "Cover") are moved aside while the model goes in, then given their names back.
+        const sourceSet = new Set(sourceNames.map((n) => n.toLowerCase()));
+        const parked = existing.filter((e) => sourceSet.has(e.name.toLowerCase()));
+        parked.forEach((e, i) => { e.ws.name = `~goia-fm-${i}`; });
+        await ctx.sync();
+        try {
+            const active = ctx.workbook.worksheets.getActiveWorksheet();
+            ctx.workbook.insertWorksheetsFromBase64(base64, {
+                positionType: Excel.WorksheetPositionType.after,
+                relativeTo: active,
+            });
+            await ctx.sync();
+
+            // Overwrite: drop this company's earlier copy and any sheet already using a
+            // target name — done after the insert so the workbook is never left empty.
+            existing
+                .filter((e) => e.fincode === fincode || targetSet.has(e.name.toLowerCase()))
+                .filter((e) => !parked.includes(e))
+                .forEach((e) => e.ws.delete());
+            await ctx.sync();
+
+            sheets.forEach((s, i) => {
+                const ws = ctx.workbook.worksheets.getItem(s.name);
+                ws.name = targets[i];
+                ws.customProperties.add(FM_FINCODE_PROP, fincode);
+            });
+            await ctx.sync();
+
+            // Every sheet exists under its final name now, so cross-sheet references
+            // resolve; rewrite them pointing at the prefixed names.
+            step("Linking sheets…");
+            const renames = sourceNames.map((n, i) => [n, targets[i]]).sort((a, b) => b[0].length - a[0].length);
+            sheets.forEach((s, i) => {
+                const ws = ctx.workbook.worksheets.getItem(targets[i]);
+                for (const [address, formula] of s.formulas) {
+                    ws.getRange(address).formulas = [[fmRetargetFormula(formula, renames)]];
+                }
+            });
+            await ctx.sync();
+
+            if (charts.length) step("Drawing charts…");
+            const targetOf = new Map(sourceNames.map((n, i) => [n.toLowerCase(), targets[i]]));
+            chartsFailed = await drawFmCharts(ctx, charts, (n) => targetOf.get(n.toLowerCase()) || n);
+            if (targets.length) {
+                ctx.workbook.worksheets.getItem(targets[0]).activate();
+                await ctx.sync();
+            }
+        } finally {
+            parked.forEach((e) => { e.ws.name = e.name; });
+            await ctx.sync();
+        }
+    });
+    return `Added the ${label} model to this workbook as "${prefix} …" sheets.${chartsFailed ? ` ${chartsFailed} of its ${charts.length} charts couldn't be fully drawn.` : ""}`;
+}
+
+// ── Financial Model card (Company tab): get a ready model, or ask for one to be built ──
+// Prices, limits and the queue live in backend/routers/wallet.py (financial_model_*). The card only
+// draws the status that returns, and always sends the price it is showing, so nobody can be
+// charged an amount they did not see.
+const FM_WALLET_PAGE = "https://www.goindiastocks.com/wallet";
+const FM_POLL_MS = 60 * 1000;
+const FM_OPEN_COMPANY = "goia_fm_open_company"; // chosen in a pop-up, for the next Get Financials pane
+
+async function fmApi(path, body) {
+    const res = await fetch(`${WALLET_BASE_URL}/${path}`, body
+        ? { method: "POST", headers: gapiHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body) }
+        : { headers: gapiHeaders() });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+}
+
+const fmRupees = (n) => `₹${Number(n) % 1 ? Number(n).toFixed(2) : Number(n)}`;
+const fmPriceTag = (price) => (price ? ` · ${fmRupees(price)}` : "");
+
+// What the card says for a status and the quarter chosen in it: { text, tone, action, button, link }.
+// action: get | request | notify | money | limit, or none when there is nothing to press.
+function fmCardView(s, quarter) {
+    const lowBalance = (price, what) => ({
+        text: `You need ${fmRupees(price)} to ${what}. Your balance is ${fmRupees(s.balance)}.`,
+        action: "money", button: "Add Money",
+    });
+    const model = s.models.find((m) => m.quarter === quarter);
+    if (model) {
+        if (model.price > s.balance) return lowBalance(model.price, "get this model");
+        return {
+            text: model.access ? "You already have access to this model." : "AI-generated",
+            action: "get", button: `Get Model${fmPriceTag(model.price)}`, price: model.price,
+        };
+    }
+    if (s.state === "building") {
+        const mine = s.queued ? "Your request is in the queue. We'll email you and notify you here."
+            : `Your ${s.company_name} model is being prepared. We'll email you and notify you here.`;
+        if (s.my_request === "request") return { text: mine };
+        if (s.my_request === "notify") return { text: "This model is already being prepared. We'll email you and notify you here." };
+        return { text: "This model is already being prepared.", action: "notify", button: "Notify Me" };
+    }
+    if (s.state === "finance") return { text: "Models for banks and finance companies are coming soon." };
+    if (s.state === "unlisted") return { text: "Models are only available for listed companies." };
+    if (s.state !== "none") return { text: "This model isn't available right now." };
+
+    const { month_limit: limit, month_used: used, next_request_at: nextAt, pending_limit: pending } = s.limits;
+    const failed = !s.failed ? "" : `We couldn't build this model.${s.failed.refunded ? ` Your ${fmRupees(s.failed.refunded)} has been refunded.` : ""}`;
+    const withFailed = (view) => ({ ...view, text: failed ? `${failed} ${view.text}` : view.text });
+    if (used >= limit) {
+        const resets = new Date(s.limits.month_resets_at)
+            .toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "Asia/Kolkata" });
+        const text = `You've used all ${limit} requests this month. They reset on ${resets}.`;
+        return withFailed(pending ? { text: `${text} We're reviewing your request for a higher limit.` }
+            : { text, action: "limit", button: "Request higher limit" });
+    }
+    if (nextAt) {
+        const time = new Date(nextAt).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+        return withFailed({ text: `You've requested 5 models in the last 5 hours. You can request another at ${time}.` });
+    }
+    if (s.price > s.balance) return withFailed(lowBalance(s.price, "request this model"));
+    const left = limit - used;
+    return {
+        text: failed || `No model for ${s.company_name} yet. We can build one, usually in 15–20 minutes.`,
+        tone: failed ? "err" : "",
+        action: "request", price: s.price,
+        button: `${failed ? "Try Again" : "Request Model"}${s.price ? fmPriceTag(s.price) : " · Free"}`,
+        link: left <= 5 && !pending ? `${left} request${left === 1 ? "" : "s"} left this month. Request a higher limit` : "",
+    };
+}
+
+// The pop-up for one unseen update, or null.
+function fmToastView({ request: r, decision: d }) {
+    if (d) {
+        return d.approved
+            ? { title: `Your monthly limit is now ${d.limit} models.`, text: "This applies to the current month." }
+            : { title: "We couldn't raise your limit this time.", text: "" };
+    }
+    if (r.state === "ready") {
+        return { title: `Your ${r.company_name} model is ready`, text: `${r.label} · AI-generated`, button: "View model" };
+    }
+    return {
+        title: `We couldn't build the ${r.company_name} model`,
+        text: r.refunded ? `Your ${fmRupees(r.refunded)} has been refunded.` : "You can request it again.",
+    };
+}
+
+function setupFinancialModelPicker() {
+    const el = (id) => document.getElementById(id);
+    const [text, quarterSel, note, mainBtn, link, limitForm, listBtn, list, toast] =
+        ["fmCardText", "fmPickerQuarter", "fmPickerNote", "fmPickerGet", "fmCardLink",
+            "fmLimitForm", "fmListBtn", "fmList", "fmToast"].map(el);
+    if (!text || !toast || QD_DIALOG_MODE) return; // not in the Table Builder window
+
+    let status = null;      // financial_model_status of the selected company
+    let view = {};
+    let busy = false;       // an action is running: nothing else may start or redraw the button
+    let loadId = 0;         // only the latest status request may draw
+    let updates = null;     // financial_model_updates, null until loaded once
+    let toastItem = null;
+    const dismissed = new Set(); // closed here already, in case saving "seen" failed
+
+    const userId = () => Number(getWalletIdentity().userId) || null;
+    const selectedFincode = () => Number((el("dropdownToggle") || { dataset: {} }).dataset.value) || null;
+    const make = (tag, className, content) => {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (content != null) node.textContent = content;
+        return node;
+    };
+    const setNote = (message, kind) => {
+        note.textContent = message || "";
+        note.className = `fm-picker-note${kind ? ` fm-picker-note-${kind}` : ""}`;
+    };
+
+    // ── Card ──
+    const draw = () => {
+        if (busy) return;
+        view = status ? fmCardView(status, Number(quarterSel.value)) : {};
+        if (status) text.textContent = view.text;
+        text.className = `fm-picker-desc${view.tone ? ` fm-picker-note-${view.tone}` : ""}`;
+        mainBtn.hidden = !view.action;
+        mainBtn.disabled = false;
+        mainBtn.textContent = view.button || "";
+        link.hidden = !view.link;
+        link.textContent = view.link || "";
+    };
+
+    const setStatus = (s, keepQuarter) => {
+        const previous = Number(quarterSel.value);
+        status = s;
+        // The latest quarter (ready or to be requested), then the older ones that have a model.
+        const quarters = s.models.map((m) => ({ quarter: m.quarter, label: m.label }));
+        const latestCounts = ["none", "building"].includes(s.state);
+        if (latestCounts || !quarters.length) quarters.unshift({ quarter: s.quarter, label: s.label });
+        quarterSel.innerHTML = "";
+        quarters.forEach((q) => {
+            const opt = make("option", "", q.label);
+            opt.value = q.quarter;
+            quarterSel.appendChild(opt);
+        });
+        if (keepQuarter && quarters.some((q) => q.quarter === previous)) quarterSel.value = previous;
+        quarterSel.hidden = !s.models.length && !latestCounts; // shown for a single quarter too; hidden when there is no model to get or request
+        draw();
+    };
+
+    const loadStatus = async (keep) => {
+        const fincode = selectedFincode();
+        const user = userId();
+        const id = ++loadId;
+        if (!keep) {
+            status = null;
+            limitForm.hidden = true;
+            setNote("");
+            quarterSel.hidden = true;
+            text.textContent = !fincode ? "Select a company above to see its financial model."
+                : !user ? "Log in to see this company's financial model." : "Checking for a model…";
+            draw();
+        }
+        if (!fincode || !user) return;
+        try {
+            const s = await fmApi(`financial_model_status?user_id=${user}&fincode=${fincode}`);
+            if (id === loadId) setStatus(s, keep);
+        } catch (e) {
+            console.warn("Financial model status failed:", e);
+            if (id === loadId && !keep) text.textContent = "Couldn't check this company's model. Select it again in a moment.";
+        }
+    };
+
+    // Applies the status an action returned, unless the user has moved to another company meanwhile.
+    const applyStatus = (s) => {
+        if (s && s.fincode === selectedFincode()) {
+            loadId++;
+            setStatus(s, true);
+        } else {
+            draw(); // the company was changed while the action ran
+        }
+    };
+
+    // ── Get Model: from the card, the pop-up or the request list ──
+    const getModel = async ({ fincode, quarter, price, step, done }) => {
+        if (!Office.context.requirements.isSetSupported("ExcelApi", "1.13")) { // checked before any charge
+            done("This version of Excel can't insert sheets from a file. Update Excel and try again.", "err");
+            busy = false;
+            draw();
+            drawList();
+            return false;
+        }
+        let model = null;
+        try {
+            step("Fetching model…");
+            model = await fmApi("financial_model_get", { user_id: userId(), fincode, quarter, price });
+            if (model.charged) refreshWalletBalance();
+            if (!model.ok) {
+                done({
+                    low_balance: `You need ${fmRupees(price)} to get this model. Your balance is ${fmRupees(model.status.balance)}.`,
+                    price_changed: "The price of this model has changed. Check it and try again.",
+                }[model.reason] || "This model isn't available right now.", "err");
+                return false;
+            }
+            const name = `${model.company_name} (${model.label})`;
+            done(await insertFmModel({ url: model.url, fincode: String(fincode), shortName: model.short_name, label: name, step }), "ok");
+            return true;
+        } catch (e) {
+            console.error("Get model failed:", e);
+            const paid = model && model.charged ? " You won't be charged again when you retry." : "";
+            done(model ? `Couldn't add the model: ${e.message || e}.${paid}` : "Couldn't reach the server. Try again in a moment.", "err");
+            return false;
+        } finally {
+            busy = false;
+            draw();
+            if (model) applyStatus(model.status);
+            else loadStatus(true);
+            loadUpdates();
+        }
+    };
+
+    const requestOrNotify = async (path, body) => {
+        try {
+            const answer = await fmApi(path, body);
+            busy = false;
+            if (answer.charged) refreshWalletBalance();
+            if (answer.reason === "price_changed") setNote("The price has changed. Check it and try again.", "err");
+            applyStatus(answer.status); // any other reason shows as the card's new state
+            loadUpdates();
+        } catch (e) {
+            console.error(`${path} failed:`, e);
+            busy = false;
+            draw();
+            setNote("Couldn't reach the server. Try again in a moment.", "err");
+            loadStatus(true); // it may have gone through
+        }
+    };
+
+    mainBtn.addEventListener("click", () => {
+        if (busy || !status || !view.action) return;
+        const { action, price } = view;
+        setNote("");
+        if (action === "money") { window.open(FM_WALLET_PAGE, "_blank"); return; }
+        if (action === "limit") { openLimitForm(); return; }
+        busy = true;
+        mainBtn.disabled = true;
+        const body = { user_id: userId(), fincode: status.fincode };
+        if (action === "get") {
+            getModel({
+                fincode: status.fincode, quarter: Number(quarterSel.value), price,
+                step: (t) => { mainBtn.textContent = t; }, done: setNote,
+            });
+        } else {
+            mainBtn.textContent = action === "request" ? "Requesting…" : "Saving…";
+            requestOrNotify(action === "request" ? "financial_model_request" : "financial_model_notify",
+                action === "request" ? { ...body, price } : body);
+        }
+    });
+    quarterSel.addEventListener("change", () => { setNote(""); draw(); });
+
+    // ── Higher monthly limit ──
+    const limitChoice = el("fmLimitChoice");
+    const limitCustom = el("fmLimitCustom");
+    const openLimitForm = () => {
+        [...limitChoice.options].forEach((o) => { o.hidden = o.disabled = Number(o.value) <= status.limits.month_limit; });
+        limitChoice.value = [...limitChoice.options].find((o) => !o.disabled).value;
+        limitCustom.hidden = limitChoice.value !== "custom";
+        limitForm.hidden = false;
+    };
+    link.addEventListener("click", openLimitForm);
+    limitChoice.addEventListener("change", () => { limitCustom.hidden = limitChoice.value !== "custom"; });
+    el("fmLimitCancel").addEventListener("click", () => { limitForm.hidden = true; });
+    el("fmLimitSend").addEventListener("click", async () => {
+        const wanted = Number(limitChoice.value === "custom" ? limitCustom.value : limitChoice.value);
+        if (!Number.isInteger(wanted) || wanted <= status.limits.month_limit || wanted > 1000) {
+            setNote(`Enter a number from ${status.limits.month_limit + 1} to 1000.`, "err");
+            return;
+        }
+        el("fmLimitSend").disabled = true;
+        try {
+            const answer = await fmApi("financial_model_limit_request",
+                { user_id: userId(), requested_limit: wanted, reason: el("fmLimitReason").value });
+            limitForm.hidden = true;
+            setNote(answer.ok || answer.reason === "pending"
+                ? "We've received your request for a higher limit. We'll notify you once it's reviewed."
+                : "That limit can't be requested. Try another number.", answer.ok || answer.reason === "pending" ? "ok" : "err");
+            if (status) { status.limits = answer.limits; draw(); }
+        } catch (e) {
+            console.error("Limit request failed:", e);
+            setNote("Couldn't reach the server. Try again in a moment.", "err");
+        } finally {
+            el("fmLimitSend").disabled = false;
+        }
+    });
+
+    // ── My requests ──
+    const drawList = () => {
+        const rows = updates ? updates.requests.slice(0, 3) : []; // the latest three; the server sends newest first
+        listBtn.hidden = !rows.length;
+        if (!rows.length) list.hidden = true;
+        list.innerHTML = "";
+        rows.forEach((r) => {
+            const row = make("div", "fm-list-row");
+            const name = make("span", "fm-list-name", `${r.company_name} · ${r.label}`);
+            row.appendChild(name);
+            if (r.state === "ready") {
+                const btn = make("button", "fm-list-get", `Get Model${fmPriceTag(r.price)}`);
+                btn.type = "button";
+                btn.addEventListener("click", () => {
+                    if (busy) return;
+                    busy = true;
+                    btn.disabled = true;
+                    getModel({ fincode: r.fincode, quarter: r.quarter, price: r.price, step: (t) => { btn.textContent = t; }, done: setNote });
+                });
+                row.appendChild(btn);
+            } else {
+                row.appendChild(make("span", `fm-list-state fm-list-${r.state}`, r.state === "building" ? "Being prepared" : "Couldn't be built"));
+            }
+            list.appendChild(row);
+        });
+    };
+    listBtn.addEventListener("click", () => { list.hidden = !list.hidden; });
+
+    // ── Pop-up ──
+    const itemKey = (i) => (i.request ? `r${i.request.id}${i.request.state}` : `d${i.decision.id}`);
+    const markSeen = (item) => {
+        dismissed.add(itemKey(item));
+        fmApi("financial_model_seen", {
+            user_id: userId(),
+            request_ids: item.request ? [item.request.id] : [],
+            limit_ids: item.decision ? [item.decision.id] : [],
+        }).catch((e) => console.warn("Marking update as seen failed:", e));
+    };
+    const closeToast = () => { toastItem = null; toast.hidden = true; toast.innerHTML = ""; };
+
+    const drawToast = () => {
+        if (toastItem) return; // one at a time; the next shows when this one is closed
+        const item = [
+            ...updates.requests.filter((r) => !r.seen && r.state !== "building").map((request) => ({ request })),
+            ...updates.limit_decisions.map((decision) => ({ decision })),
+        ].find((i) => !dismissed.has(itemKey(i)));
+        if (!item) return;
+        toastItem = item;
+        const v = fmToastView(item);
+        toast.innerHTML = "";
+        const close = make("button", "fm-toast-close", "×");
+        close.type = "button";
+        close.setAttribute("aria-label", "Close");
+        const dismiss = () => { markSeen(item); closeToast(); drawToast(); };
+        close.addEventListener("click", dismiss);
+        const message = make("div", "fm-toast-text", v.text);
+        toast.append(close, make("div", "fm-toast-title", v.title), message);
+        if (v.button) {
+            const btn = make("button", "fm-picker-btn", v.button);
+            btn.type = "button";
+            // Only selects the company in Get Financials; its card has the Get Model button.
+            btn.addEventListener("click", async () => {
+                const { fincode, company_name: name } = item.request;
+                markSeen(item);
+                if (!["main", "download", undefined].includes(document.body.dataset.view)) {
+                    // DataGPT, Table Builder etc. are panes without Get Financials.
+                    localStorage.setItem(FM_OPEN_COMPANY, String(fincode));
+                    message.textContent = `Click Get Financials in the GoIndia Stocks ribbon tab. ${name} will be selected there.`;
+                    btn.remove();
+                    return;
+                }
+                btn.disabled = true;
+                const selected = await window.goiaSelectCompany(fincode);
+                if (!selected) {
+                    message.textContent = `Select ${name} in Get Financials to get it.`;
+                    btn.remove();
+                    return;
+                }
+                el("includeOptions").scrollIntoView({ block: "center" });
+                closeToast();
+                drawToast();
+            });
+            toast.appendChild(btn);
+        }
+        toast.hidden = false;
+    };
+
+    // ── Updates: once when the add-in opens, then every minute while something is pending ──
+    let updatesFor = null;
+    const loadUpdates = async () => {
+        const user = userId();
+        if (!user) return;
+        try {
+            const u = await fmApi(`financial_model_updates?user_id=${user}`);
+            const selected = selectedFincode();
+            const stateOf = (x) => ((x && x.requests.find((r) => r.fincode === selected)) || {}).state;
+            const changed = updates && (stateOf(updates) !== stateOf(u) || u.limit_decisions.length);
+            updates = u;
+            updatesFor = user;
+            if (!busy) drawList();
+            drawToast();
+            if (changed && !busy) loadStatus(true);
+        } catch (e) {
+            console.warn("Financial model updates failed:", e);
+        }
+    };
+    const pending = () => updatesFor !== userId() || updates.requests.some((r) => r.state === "building")
+        || (status && status.limits.pending_limit);
+    setInterval(() => {
+        if (busy || !userId()) return;
+        if (!status) loadStatus(true); // logged in since, or the last check failed
+        if (pending()) loadUpdates();
+    }, FM_POLL_MS);
+
+    document.addEventListener("goia:company-selected", () => loadStatus(false));
+    // Back from the wallet page: show the new balance.
+    window.addEventListener("focus", () => { if (view.action === "money" && !busy) loadStatus(true); });
+
+    loadStatus(false);
+    loadUpdates();
+    const waiting = localStorage.getItem(FM_OPEN_COMPANY);
+    if (waiting && ["main", "download"].includes(resolveRibbonView())) {
+        localStorage.removeItem(FM_OPEN_COMPANY);
+        window.goiaSelectCompany(Number(waiting));
+    }
+}
 
 async function fetchFinancialData() {
     try {
@@ -3000,6 +3943,46 @@ function applyRibbonView() {
             };
             const DT_V4_FILTER_ROW_CAP = 500;
 
+            // Cached ONCE per session — the index catalog itself (~180 rows) barely changes.
+            let dtFnV4IndexListPromise = null;
+            const dtFnV4LoadIndexList = () => {
+                if (!dtFnV4IndexListPromise) {
+                    dtFnV4IndexListPromise = (async () => {
+                        const sql = "SELECT DISTINCT Val, INDICES, exchange FROM GIAStock_Data.dbo.indecies_list ORDER BY exchange, INDICES";
+                        const data = await runGeneratedSql(sql, null, "formula picker: index list");
+                        return (data.rows || []).map((r) => ({ val: r[0], name: String(r[1] == null ? "" : r[1]), exchange: String(r[2] == null ? "" : r[2]) })).filter((i) => i.name);
+                    })();
+                    dtFnV4IndexListPromise.catch(() => { dtFnV4IndexListPromise = null; });
+                }
+                return dtFnV4IndexListPromise;
+            };
+
+            // Every real (Sector, Industry) pair in basic_info, e.g. ("IT", "IT - Software"). Cached
+            // once per session. Raw values are kept as stored: some carry double spaces
+            // ("Diamond  &  Jewellery") and have to go back into SQL unchanged.
+            let qdCompanyClassesPromise = null;
+            const qdLoadCompanyClasses = () => {
+                if (!qdCompanyClassesPromise) {
+                    qdCompanyClassesPromise = (async () => {
+                        const sql = `SELECT DISTINCT Sector, Industry FROM ${BASIC_INFO_TABLE} WHERE isdefault = 'yes' ORDER BY Sector, Industry`;
+                        const data = await runGeneratedSql(sql, null, "sector and industry list");
+                        return (data.rows || []).map((r) => ({ sector: String(r[0] == null ? "" : r[0]), industry: String(r[1] == null ? "" : r[1]) }));
+                    })();
+                    qdCompanyClassesPromise.catch(() => { qdCompanyClassesPromise = null; });
+                }
+                return qdCompanyClassesPromise;
+            };
+            // {sectors, industries, notSectors, notIndustries} (raw stored values) -> one SQL
+            // condition on basic_info `b`, or "". A company matches when its sector OR its industry
+            // is listed, so "banks and pharma" can mix the two levels.
+            const qdCompanyClassSql = (c) => {
+                const inList = (col, vals) => ((vals && vals.length) ? `b.${col} IN (${vals.map((v) => `'${escapeSqlLiteral(v)}'`).join(", ")})` : "");
+                const either = (a, b) => [a, b].filter(Boolean).join(" OR ");
+                const inc = either(inList("Sector", c && c.sectors), inList("Industry", c && c.industries));
+                const exc = either(inList("Sector", c && c.notSectors), inList("Industry", c && c.notIndustries));
+                return [inc && `(${inc})`, exc && `NOT (${exc})`].filter(Boolean).join(" AND ");
+            };
+
             // A registry entity's period expression, qualified to ONE table alias.
             //
             // `filter.period_expr` is written with BARE column names ("UPD_TIME",
@@ -3052,7 +4035,7 @@ function applyRibbonView() {
             // alongside "name") whenever `sort` is present — added for rank_entities, which needs
             // the actual numbers back, not just an ordered name list, to sanity-check what it got
             // and to report real figures. The unranked (plain screen) SELECT stays name-only.
-            const dtFnV4BuildFilterSql = ({ path, tables, predicates, combinator, indexVals, periodLiteral, periodLiterals, periodYear, sort, limit }) => {
+            const dtFnV4BuildFilterSql = ({ path, tables, predicates, combinator, indexVals, classSql, periodLiteral, periodLiterals, periodYear, sort, limit }) => {
                 const preds = (predicates || []).filter(Boolean);
                 if (!preds.length && !(sort && limit)) return null; // a screen with no condition and no ranking isn't a screen
                 const top = Math.min(limit || DT_V4_FILTER_ROW_CAP, DT_V4_FILTER_ROW_CAP);
@@ -3082,6 +4065,10 @@ function applyRibbonView() {
                     (indexVals || []).forEach((v) => {
                         if (Number.isFinite(Number(v))) where.push(`b.fincode IN (SELECT fincode FROM ${DT_V4_INDEX_TABLE} WHERE Val = ${Number(v)})`);
                     });
+                    if (classSql) where.push(classSql);
+                    // SQL Server sorts NULL first, so a "lowest" ranking would open with companies
+                    // that have no figure at all.
+                    if (sort && sort.colExpr && !sort.keepBlanks) where.push(`${sort.colExpr} IS NOT NULL`);
                     const joins = tbls.map((t) => `JOIN ${t.table} ${t.alias} ON ${t.joinOn(t.alias)}`).join("\n");
                     const from = tbls.length ? `FROM ${BASIC_INFO_TABLE} b\n${joins}` : `FROM ${BASIC_INFO_TABLE} b`;
                     const orderBy = sort && sort.colExpr ? `\nORDER BY ${sort.colExpr} ${sort.dir === "asc" ? "ASC" : "DESC"}` : "";
@@ -3128,6 +4115,7 @@ function applyRibbonView() {
                     where.push(`${t1PeriodExpr} = '${escapeSqlLiteral(periodLiteral)}'`);
                 }
                 combinedPreds.forEach((p) => where.push(p));
+                if (sort && sort.colExpr && !sort.keepBlanks) where.push(`${sort.colExpr} IS NOT NULL`);
                 if (!where.length) return null;
                 let from = `FROM ${f.table} t1`;
                 let nameExpr;
@@ -3668,7 +4656,8 @@ function applyRibbonView() {
                 // That is the intended behaviour; the UI is responsible for saying so.
                 //
                 // filterSet shape: { conditions: [{metric, op, value, value2, periods, compareTo}],
-                // combinator: "AND"|"OR", sort: {metric, dir}, limit, indexVals }. One combinator
+                // combinator: "AND"|"OR", sort: {metric, dir, periods, keepBlanks}, limit, indexVals, classes (see
+                // qdCompanyClassSql), skipUniverse }. One combinator
                 // applies to the WHOLE condition list (a flat list, not nested groups) — that is
                 // deliberately all the UI offers; see dtFnV4BuildFilterSql's own comment for why a
                 // single flat combinator was chosen over per-pair nesting.
@@ -3766,7 +4755,11 @@ function applyRibbonView() {
                             const r = await dtFnV4FilterResolveMetric("Company", name, { quarterly: !!filterSet.quarterly, future: !!filterSet.future });
                             if (!r) { ref = { ok: false, reason: `Couldn't resolve "${name}" to a column to screen on.` }; refCache.set(name, ref); return ref; }
                             if (!tableInfoByTable.has(r.table)) {
-                                tableInfoByTable.set(r.table, { table: r.table, alias: `t${++nextAliasNum}`, meta: r.meta, guardSql: r.guardSql, joinOn: r.joinOn });
+                                // basic_info itself (market cap, …) is already the query's own
+                                // anchor `b`; joining it to itself would only risk duplicate rows.
+                                tableInfoByTable.set(r.table, r.table === BASIC_INFO_TABLE
+                                    ? { table: r.table, alias: "b", meta: r.meta }
+                                    : { table: r.table, alias: `t${++nextAliasNum}`, meta: r.meta, guardSql: r.guardSql, joinOn: r.joinOn, firstColumns: r.columns });
                             }
                             const info = tableInfoByTable.get(r.table);
                             ref = { ok: true, table: r.table, colExpr: dtFnV4FilterColExpr(info.alias, r.columns), unit: r.unit };
@@ -3799,7 +4792,9 @@ function applyRibbonView() {
                         predicates.push(pred);
                     }
                     let sortColExpr = null;
-                    if (filterSet.sort && filterSet.sort.metric) {
+                    const sortPeriods = ((filterSet.sort && filterSet.sort.periods) || []).filter((p) => p != null && String(p).trim() !== "");
+                    const sortUsesSubquery = periodsAllowed && sortPeriods.length > 0;
+                    if (filterSet.sort && filterSet.sort.metric && !sortUsesSubquery) {
                         const ref = await resolveMetricRef(filterSet.sort.metric);
                         if (!ref.ok) return ref;
                         sortColExpr = ref.colExpr;
@@ -3857,7 +4852,9 @@ function applyRibbonView() {
                         subqueryRefCache.set(cacheKey, ref);
                         return ref;
                     };
-                    for (const cond of subqueryConditions) {
+                    // One condition's (or the ranking's) own value over its own period(s), as a SQL
+                    // expression: { ok, ref, literals, colExpr } or { ok: false, reason }.
+                    const periodValueFor = async (cond) => {
                         // Quarterly is a Company notion (its metrics exist in annual AND quarterly
                         // tables). A registry entity has exactly one table whose grain is whatever
                         // its period_expr produces, so there is nothing to infer.
@@ -3915,6 +4912,17 @@ function applyRibbonView() {
                         });
                         if (valueSubqueries.some((s) => !s)) return { ok: false, reason: `Couldn't build a condition for "${cond.metric}".` };
                         const colExpr = dtFnV4BuildAverageExpr(valueSubqueries);
+                        return { ok: true, ref, literals, colExpr };
+                    };
+                    if (sortUsesSubquery) {
+                        const v = await periodValueFor({ metric: filterSet.sort.metric, periods: sortPeriods });
+                        if (!v.ok) return v;
+                        sortColExpr = v.colExpr;
+                    }
+                    for (const cond of subqueryConditions) {
+                        const v = await periodValueFor(cond);
+                        if (!v.ok) return v;
+                        const { ref, literals, colExpr } = v;
 
                         let pred;
                         // isCompany is re-checked here, not just in usesSubquery: a condition
@@ -3950,7 +4958,7 @@ function applyRibbonView() {
                         predicates.push(pred);
                     }
 
-                    if (!tableInfoByTable.size && !subqueryConditions.length) return { ok: false, reason: "Couldn't build that filter." };
+                    if (!tableInfoByTable.size && !subqueryConditions.length && !sortUsesSubquery) return { ok: false, reason: "Couldn't build that filter." };
 
                     // An explicit per-condition period wins; otherwise the latest ACTUAL period,
                     // resolved against whichever table was referenced FIRST (every joined table
@@ -3966,15 +4974,20 @@ function applyRibbonView() {
                     // rather than by the latest one. dtFnV4BuildFilterSql's registry branch spells
                     // out the bug this avoids (an entity absent from the single latest period would
                     // vanish from a screen that never looked at that period).
-                    const registryUniverseOnly = !isCompany && !joinConditions.length && !sortColExpr && subqueryPeriodLits.size > 0;
+                    const registryUniverseOnly = !isCompany && !joinConditions.length && (!sortColExpr || sortUsesSubquery) && subqueryPeriodLits.size > 0;
                     if (registryUniverseOnly) {
                         periodLiterals = [...subqueryPeriodLits];
                     } else if (tableInfoByTable.size) {
                         const firstTableInfo = tableInfoByTable.values().next().value;
                         const firstColExpr = joinConditions.length ? (await resolveMetricRef(joinConditions[0].metric)).colExpr : sortColExpr;
                         if (isCompany) {
-                            periodYear = await dtFnV4FilterDefaultPeriod("company", firstTableInfo, firstColExpr);
-                            if (!Number.isFinite(periodYear)) return { ok: false, reason: "Couldn't work out which period to screen on." };
+                            // Only tables that HAVE a period need one. A screen on market cap alone
+                            // (basic_info holds one current value, no year) has nothing to pin.
+                            const dated = [...tableInfoByTable.values()].find((t) => t.meta && t.meta.period && t.firstColumns);
+                            if (dated) {
+                                periodYear = await dtFnV4FilterDefaultPeriod("company", dated, dtFnV4FilterColExpr("t1", dated.firstColumns));
+                                if (!Number.isFinite(periodYear)) return { ok: false, reason: "Couldn't work out which period to screen on." };
+                            }
                         } else if (firstColExpr) {
                             periodLiteral = await dtFnV4FilterDefaultPeriod("registry", firstTableInfo, firstColExpr);
                             if (periodLiteral == null) return { ok: false, reason: "Couldn't work out which period to screen on." };
@@ -3985,7 +4998,8 @@ function applyRibbonView() {
                         path: isCompany ? "company" : "registry",
                         tables: [...tableInfoByTable.values()],
                         predicates, combinator, indexVals, periodYear, periodLiteral, periodLiterals,
-                        sort: sortColExpr ? { colExpr: sortColExpr, dir: (filterSet.sort && filterSet.sort.dir) || "desc" } : null,
+                        classSql: isCompany ? qdCompanyClassSql(filterSet.classes) : "",
+                        sort: sortColExpr ? { colExpr: sortColExpr, dir: (filterSet.sort && filterSet.sort.dir) || "desc", keepBlanks: !!(filterSet.sort && filterSet.sort.keepBlanks) } : null,
                         limit: filterSet.limit || null,
                     });
                     if (!built) return { ok: false, reason: "Couldn't build that filter." };
@@ -4001,7 +5015,7 @@ function applyRibbonView() {
                     // never correctness.
                     const listData = await runGeneratedSql(built.listSql, null, `formula picker: filter ${entityType}`);
                     const countData = await runGeneratedSql(built.countSql, null, `formula picker: filter count ${entityType}`);
-                    const universeCount = isCompany ? await dtFnV4FilterUniverseCount(indexVals) : null;
+                    const universeCount = (isCompany && !filterSet.skipUniverse) ? await dtFnV4FilterUniverseCount(indexVals) : null;
                     const names = (listData.rows || []).map((r) => String(r[0] == null ? "" : r[0])).filter(Boolean);
                     // The ranked SELECT (see dtFnV4BuildFilterSql) also carries the sort column's
                     // own value in position 1 whenever `sort` was given — read alongside `names` so
@@ -6006,19 +7020,6 @@ function applyRibbonView() {
                 // own (e.g. switching the v4 pill away from Company and back) — if the user picked
                 // one, it stays picked until they clear it themselves via the "✕" on its chip.
                 let dtFnV4CompanyIndexFilter = null;
-                // Cached ONCE per session — the index catalog itself (~180 rows) barely changes.
-                let dtFnV4IndexListPromise = null;
-                const dtFnV4LoadIndexList = () => {
-                    if (!dtFnV4IndexListPromise) {
-                        dtFnV4IndexListPromise = (async () => {
-                            const sql = "SELECT DISTINCT Val, INDICES, exchange FROM GIAStock_Data.dbo.indecies_list ORDER BY exchange, INDICES";
-                            const data = await runGeneratedSql(sql, null, "formula picker: index list");
-                            return (data.rows || []).map((r) => ({ val: r[0], name: String(r[1] == null ? "" : r[1]), exchange: String(r[2] == null ? "" : r[2]) })).filter((i) => i.name);
-                        })();
-                        dtFnV4IndexListPromise.catch(() => { dtFnV4IndexListPromise = null; });
-                    }
-                    return dtFnV4IndexListPromise;
-                };
                 // Companies belonging to ONE index — cached per index Val. Uses b.CompName
                 // directly, NOT the COALESCE(s_name, CompName) convention every other
                 // entity-registry.json query resolving a fincode to a display name uses (e.g.
@@ -11015,7 +12016,7 @@ function applyRibbonView() {
             // own caller, which never routes through this).
             const classifyQueryDataIntent = async (userQuery) => {
                 const systemPrompt = "Query Data can ONLY build a brand-new result table from scratch — one or "
-                    + "more named companies x one or more financial metrics x a period. It cannot read or change "
+                    + "more named companies, or a filtered or ranked list of companies, x one or more financial metrics x a period. It cannot read or change "
                     + "anything already in the workbook (an existing table, cell, formula, chart, or model) — "
                     + "DataGPT is the assistant for that, since it can see and edit the whole sheet.\n\n"
                     + "Classify the request into exactly one of:\n"
@@ -11180,13 +12181,216 @@ function applyRibbonView() {
             // construction code: every axis-assignment, period-range and category rule already
             // proven for the old path keeps working unchanged for this one.
             //
-            // v1 scope: company/metric/period name verification only — no SQL/ranking tool yet,
-            // so "top 10 X by Y" still declines the same way it did before this agent existed.
-            // Company Financials is NOT one of this agent's entity types at all (it has no
+            // Listed companies picked by a rule go through screen_companies, rankings of the other
+            // entity types through rank_entities. Named companies' own financials are NOT one of this agent's entity types at all (it has no
             // registry entry, so none of its tools can check anything about it) — a request this
             // agent can't verify against any registry entity type comes back matched:false, and
             // falls through to classifyEntityRequest and then the unchanged Company Financials
             // path exactly as it did before this existed.
+            // ── screen_companies: "find companies" for TableGPT ────────────────────────────────
+            // One tool call covers everything the builder's filter popup does (conditions, AND/OR,
+            // specific or averaged periods, industry-average comparison, index) plus sector and
+            // industry, a ranking, and the table's own columns and periods. It resolves every name
+            // against the real lists, runs dtFnV4ResolveFilter (the builder's own engine), and its
+            // success IS the finished table spec: the model never copies company names around.
+            // Anything it can't match comes back as an error listing real alternatives.
+            const QD_SCREEN_ROW_CAP = 100;
+            const qdLoose = (s) => String(s == null ? "" : s).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim();
+            // Exact name (ignoring case/punctuation), else the one shortest candidate containing
+            // EVERY word asked for. Never a partial match: "revenue growth" must not become
+            // "Revenue". Returns { match } or { suggestions }.
+            const qdMatchName = (list, text, getLabel) => {
+                const q = qdLoose(text);
+                if (!q) return { suggestions: [] };
+                const items = list.map((c) => ({ c, label: getLabel(c), n: qdLoose(getLabel(c)) }));
+                const exact = items.find((i) => i.n === q) || items.find((i) => i.n.replace(/ /g, "") === q.replace(/ /g, ""));
+                if (exact) return { match: exact.c };
+                const words = q.split(" ");
+                const scored = items.map((i) => {
+                    const t = i.n.split(" ");
+                    return { ...i, size: t.length, hit: words.filter((w) => t.some((x) => fuzzyTokenMatches(w, x))).length };
+                }).filter((i) => i.hit > 0).sort((a, b) => b.hit - a.hit || a.size - b.size);
+                const full = scored.filter((i) => i.hit === words.length);
+                if (full.length && (full.length === 1 || full[0].size < full[1].size)) return { match: full[0].c };
+                return { suggestions: scored.slice(0, 15).map((i) => i.label) };
+            };
+            const QD_METRIC_NICKNAMES = {
+                mcap: "Market Cap", "market capitalisation": "Market Cap", "market capitalization": "Market Cap",
+                "p e": "PE", "pe ratio": "PE", "p b": "PB", "pb ratio": "PB", "net profit": "PAT", sales: "Revenue", turnover: "Revenue",
+            };
+            const qdMatchMetric = (text) => {
+                const clean = String(text || "").replace(/\b(latest|current)\b/gi, " ").trim();
+                const known = qdRegistryByKey.get(normalizeMetricKey(clean)) || qdRegistryByKey.get(normalizeMetricKey(QD_METRIC_NICKNAMES[qdLoose(clean)] || ""));
+                return known ? { match: known } : qdMatchName(qdRegistryEntries, clean, (e) => e.name);
+            };
+            // Period words -> [{ fiscalYear, quarter }], newest first; null when nothing in the text
+            // is a period. "", "latest" -> latest year; "last 3 years", "last 4 quarters",
+            // "FY22 to FY25", "Q1 FY26 to Q2 FY27", "FY24, FY26" and "Q2 FY27" all work.
+            const qdLastPeriods = (n, quarterly) => expandPeriodToList({ mode: "range", range_count: n }, quarterly)
+                .map((p) => ({ fiscalYear: p.fiscalYear, quarter: p.quarterNo }));
+            const qdCompanyPeriods = (text) => {
+                const s = String(text == null ? "" : text).trim();
+                const quarterly = /quarter|\bqtrs?\b/i.test(s);
+                const out = [];
+                const counted = /\b(?:last|past|recent|trailing|previous)\s+(\d{1,2})\s*(years?|yrs?|quarters?|qtrs?|periods?|fys?)?/gi;
+                let m;
+                while ((m = counted.exec(s))) out.push(...qdLastPeriods(Math.min(Number(m[1]), 20), /^q/i.test(m[2] || "") || (!/^[yf]/i.test(m[2] || "") && quarterly)));
+                if (out.length) return out;
+                const one = (t) => {
+                    const p = dtFnV4ParseCompanyPeriod(t);
+                    return Number.isFinite(p.year) ? { fiscalYear: p.year, quarter: p.quarter } : null;
+                };
+                s.replace(/\b(from|between)\b/gi, " ").split(/,|;|&/).forEach((part) => {
+                    const range = part.split(/\s+to\s+|\s*[-–—]\s*|\s+and\s+/i).map((x) => x.trim()).filter(Boolean);
+                    const ends = range.map((x) => one(x) || (/^\d{2}$/.test(x) ? { fiscalYear: 2000 + Number(x), quarter: null } : null));
+                    const isRange = range.length === 2 && ends[0] && ends[1] && (!/\s+and\s+/i.test(part) || /\bbetween\b/i.test(s));
+                    if (!isRange) { ends.filter(Boolean).forEach((p) => out.push(p)); return; }
+                    const step = ends[0].quarter && ends[1].quarter ? 1 : 4;
+                    const at = (p) => p.fiscalYear * 4 + (step === 1 ? p.quarter - 1 : 0);
+                    for (let i = at(ends[1]); i >= at(ends[0]) && out.length < 40; i -= step) out.push({ fiscalYear: Math.floor(i / 4), quarter: step === 1 ? (i % 4) + 1 : null });
+                });
+                if (out.length) return out;
+                return (!s || /latest|current|now|today|recent|last|annual|year|quarter/i.test(s)) ? qdLastPeriods(1, quarterly) : null;
+            };
+            const qdPeriodLabel = (p) => `${p.quarter ? `Q${p.quarter} ` : ""}FY${String(p.fiscalYear).slice(-2)}`;
+            const QD_OP_WORDS = { gt: "above", gte: "at least", lt: "below", lte: "at most", eq: "equal to", neq: "not equal to", between: "between" };
+
+            const qdScreenCompanies = async (args) => {
+                const a = args || {};
+                const arr = (v) => (Array.isArray(v) ? v : v == null || v === "" ? [] : [v]).map((x) => (typeof x === "string" ? x.trim() : x)).filter(Boolean);
+                const notFound = (what, text, suggestions) => ({ error: `No ${what} called "${text}".${suggestions.length ? ` Closest real ones: ${suggestions.join("; ")}.` : ""} Call screen_companies again with a real name, or list it in notApplied if there is none.` });
+                await qdEnsureMetricRegistryLoaded();
+
+                // Sector / industry. Either list may hold either kind; its own kind is tried first.
+                const classes = { sectors: [], industries: [], notSectors: [], notIndustries: [] };
+                if (arr(a.sectors).length || arr(a.industries).length || arr(a.exclude).length) {
+                    const pairs = await qdLoadCompanyClasses();
+                    const uniq = (k) => [...new Set(pairs.map((p) => p[k]))].filter(Boolean);
+                    const sectors = uniq("sector").map((name) => ({ name, kind: "sectors" })), industries = uniq("industry").map((name) => ({ name, kind: "industries" }));
+                    for (const [texts, first, second, not] of [[arr(a.sectors), sectors, industries], [arr(a.industries), industries, sectors], [arr(a.exclude), sectors, industries, true]]) {
+                        for (const text of texts) {
+                            const exact = [...first, ...second].find((c) => qdLoose(c.name) === qdLoose(text));
+                            const found = exact ? { match: exact } : qdMatchName([...first, ...second], text, (c) => c.name);
+                            if (!found.match) return notFound("sector or industry", text, found.suggestions);
+                            classes[not ? (found.match.kind === "sectors" ? "notSectors" : "notIndustries") : found.match.kind].push(found.match.name);
+                        }
+                    }
+                }
+                const indexes = [];
+                if (arr(a.indexes).length) {
+                    const all = await dtFnV4LoadIndexList();
+                    for (const text of arr(a.indexes)) {
+                        const exact = ["", "bse ", "nifty "].map((p) => all.find((i) => qdLoose(i.name) === p + qdLoose(text))).find(Boolean);
+                        const found = exact ? { match: exact } : qdMatchName(all, text, (i) => i.name);
+                        if (!found.match) return notFound("index", text, found.suggestions);
+                        indexes.push(found.match);
+                    }
+                }
+
+                // Metrics: conditions, ranking, then the columns asked for.
+                const metricOf = (text, needsPeriod) => {
+                    const found = qdMatchMetric(text);
+                    if (!found.match) return notFound("metric", text, found.suggestions);
+                    if (needsPeriod && !found.match.annual) return { error: `"${found.match.name}" is only reported quarterly: give its period, e.g. "${qdPeriodLabel(qdLastPeriods(1, true)[0])}".` };
+                    return { name: found.match.name, dated: ((found.match.annual || found.match.quarterly) || {}).table !== BASIC_INFO_TABLE };
+                };
+                const periodTexts = (list) => {
+                    const out = [];
+                    for (const t of arr(list)) {
+                        const ps = qdCompanyPeriods(t);
+                        if (!ps) return { error: `Couldn't read "${t}" as a period. Use e.g. "FY2026", "Q2 FY2027" or "last 3 years".` };
+                        out.push(...ps);
+                    }
+                    return { list: out };
+                };
+                const asText = (p) => `${p.quarter ? `Q${p.quarter} ` : ""}${p.fiscalYear}`;
+                const conditions = [], conditionNotes = [];
+                for (const c of arr(a.conditions)) {
+                    const periods = periodTexts(c.periods);
+                    if (periods.error) return periods;
+                    const m = metricOf(c.metric, !periods.list.length);
+                    if (m.error) return m;
+                    if (!QD_OP_WORDS[c.op]) return { error: `Unknown comparison "${c.op}".` };
+                    const industryAvg = c.compareTo === "industryAvg";
+                    if (!industryAvg && (c.value == null || c.value === "" || (c.op === "between" && (c.value2 == null || c.value2 === "")))) return { error: `The condition on "${m.name}" has no value to compare with.` };
+                    if (industryAvg && !m.dated) return { error: `"${m.name}" can't be compared with an industry average. List that condition in notApplied.` };
+                    const use = m.dated ? periods.list : []; // market cap and the like hold one current value, no year
+                    conditions.push({ metric: m.name, op: c.op, value: industryAvg ? "" : String(c.value), value2: c.value2 == null ? "" : String(c.value2), periods: use.map(asText), compareTo: industryAvg ? "industryAvg" : "value" });
+                    conditionNotes.push(`${use.length > 1 ? "average " : ""}${m.name} ${QD_OP_WORDS[c.op]} ${industryAvg ? "its industry average" : c.op === "between" ? `${c.value} and ${c.value2}` : c.value}${use.length ? ` (${use.map(qdPeriodLabel).join(", ")})` : ""}`);
+                }
+                const shown = periodTexts(a.periods);
+                if (shown.error) return shown;
+                const rankPeriods = periodTexts(a.rankPeriods);
+                if (rankPeriods.error) return rankPeriods;
+                const ranked = !!String(a.rankBy || "").trim();
+                // One period shown and none given for the ranking: rank on the period shown.
+                let rankOn = rankPeriods.list.length ? rankPeriods.list : shown.list.length === 1 ? shown.list : [];
+                const rank = metricOf(ranked ? a.rankBy : "Market Cap", !rankOn.length);
+                if (rank.error) return rank;
+                if (!rank.dated) rankOn = [];
+                const dir = a.direction === "asc" ? "asc" : "desc";
+                const wanted = parseInt(a.limit, 10) > 0 ? parseInt(a.limit, 10) : null;
+                if (!conditions.length && !indexes.length && !Object.values(classes).some((v) => v.length) && !ranked && !wanted) {
+                    return { error: "Nothing to filter or rank by. For named companies call emit_result with matched:false instead." };
+                }
+                const metrics = [];
+                const addMetric = (name) => { if (!metrics.includes(name)) metrics.push(name); };
+                for (const t of arr(a.metrics)) {
+                    const m = metricOf(t, false);
+                    if (m.error) return m;
+                    addMetric(m.name);
+                }
+                addMetric(rank.name); // always visible, so the order and the filters can be checked
+                conditions.forEach((c) => addMetric(c.metric));
+
+                const cap = Math.min(wanted || QD_SCREEN_ROW_CAP, QD_SCREEN_ROW_CAP);
+                const res = await dtFnV4ResolveFilter("Company", {
+                    conditions, combinator: a.combinator === "OR" ? "OR" : "AND", classes,
+                    indexVals: indexes.map((i) => i.val), skipUniverse: true,
+                    sort: { metric: rank.name, dir, periods: rankOn.map(asText), keepBlanks: !ranked },
+                    limit: cap + 5, // a few spare: some companies are listed twice in the database
+                });
+                if (!res.ok) return { error: res.reason || "Couldn't run that filter." };
+
+                const year = res.resolvedPeriod || lastCompletedFiscalYear();
+                const seen = new Set();
+                const periods = (shown.list.length ? shown.list : [{ fiscalYear: year, quarter: null }]).filter((p) => !seen.has(asText(p)) && seen.add(asText(p)));
+                const names = [...new Set(res.names)].slice(0, cap);
+                const who = [
+                    classes.sectors.length && `${classes.sectors.join(", ")} sector`,
+                    classes.industries.length && `${classes.industries.join(", ")} industry`,
+                    indexes.length && indexes.map((i) => i.name).join(" and "),
+                    (classes.notSectors.length || classes.notIndustries.length) && `excluding ${[...classes.notSectors, ...classes.notIndustries].join(", ")}`,
+                ].filter(Boolean);
+                const latestNote = conditions.some((c) => !c.periods.length && metricOf(c.metric).dated) ? ` (FY${String(year).slice(-2)} where no period is given)` : "";
+                const filters = [...who, conditionNotes.length && conditionNotes.join(a.combinator === "OR" ? " or " : " and ") + latestNote].filter(Boolean).join("; ") || "all companies";
+                const rankNote = `${rankOn.length > 1 ? "average " : ""}${rank.name}${rankOn.length ? ` ${rankOn.map(qdPeriodLabel).join(", ")}` : rank.dated ? ` FY${String(year).slice(-2)}` : ""}, ${dir === "asc" ? "lowest" : "highest"} first`;
+                const skipped = arr(a.notApplied);
+                const skippedNote = skipped.length ? `\n⚠ Not applied: ${skipped.join("; ")}.` : "";
+                if (!names.length) return { none: `No company matches: ${filters}.${skippedNote}` };
+                const total = Math.max(res.matchCount, names.length);
+                const undated = metrics.filter((m) => !metricOf(m).dated);
+                const note = [
+                    `Filter: ${filters}.`,
+                    `Sorted by ${rankNote}.`,
+                    total > names.length ? `${total.toLocaleString()} matches, showing ${names.length}${wanted && wanted > cap ? ` (the most one table can hold)` : ""}.` : `${total} ${total === 1 ? "match" : "matches"}.`,
+                    undated.length ? `${undated.join(", ")}: current value, whatever the period.` : "",
+                    metrics.length > TABLEGPT_ENTITY_TABLE_COL_CAP ? `Only the first ${TABLEGPT_ENTITY_TABLE_COL_CAP} columns are shown.` : "",
+                    periods.length > TABLEGPT_ENTITY_TABLE_COL_CAP ? `Only the first ${TABLEGPT_ENTITY_TABLE_COL_CAP} periods are shown.` : "",
+                ].filter(Boolean).join(" ") + skippedNote;
+                return {
+                    table: {
+                        sql: "-- live GIA.GET() formula table (screen) — not executed", tables_used: [], explanation: "",
+                        companies: names,
+                        metrics: metrics.slice(0, TABLEGPT_ENTITY_TABLE_COL_CAP).map((display) => ({ display })),
+                        period: { mode: "years", values: periods.slice(0, TABLEGPT_ENTITY_TABLE_COL_CAP) },
+                        anchorIsQuarterly: periods.some((p) => p.quarter),
+                        screenNote: note,
+                        screenTitle: `${wanted && total > names.length ? `${dir === "asc" ? "Bottom" : "Top"} ${names.length} · ` : ""}${who.join(", ") || (conditionNotes[0] || "All companies")}`,
+                    },
+                };
+            };
+
             const TABLEGPT_AGENT_MODEL = "deepseek/deepseek-v4.1-flash"; // same choice setupAskClaudeChat's own DataGPT agent uses, there explicitly for "stronger multi-step tool-calling"
             const TABLEGPT_AGENT_MAX_ITERS = 6;
             // Ceilings on what ONE list_metrics result may feed back into the next LLM turn — see
@@ -11209,6 +12413,7 @@ function applyRibbonView() {
                     search_entities: q ? `Looking up "${args.query || q}"…` : "Looking up the company/entity…",
                     list_metrics: "Checking available metrics…",
                     list_periods: "Checking available periods…",
+                    screen_companies: "Finding matching companies…",
                     rank_entities: args && args.metric ? `Ranking by "${args.metric}"…` : "Building the ranking…",
                 }[name]) || `Checking ${name.replace(/_/g, " ")}…`;
             };
@@ -11233,12 +12438,13 @@ function applyRibbonView() {
                     type: "function",
                     function: {
                         name: "list_metrics",
-                        description: "List the REAL metric names for an entity type. For an entity type whose metrics are discovered per-company (its own description says so), entityId is required — call search_entities first to get one. For a \"coupled\" entity type (Sector), this returns real (entity, metric) PAIRS directly — no search_entities needed. Always call this before writing a metric name into emit_result — never guess a spelling.",
+                        description: "List the REAL metric names for an entity type. For an entity type whose metrics are discovered per-company (its own description says so), entityId is required — call search_entities first to get one. For a \"coupled\" entity type (Sector), pass query: it returns the real (entity, metric) PAIRS closest to it, and which words match nothing (notFound) — no search_entities needed. If the very thing asked for is in notFound (\"brent\"), it isn't available: say so with answer_informationally, naming the closest rows if any. Always call this before writing a metric name into emit_result — never guess a spelling.",
                         parameters: {
                             type: "object",
                             properties: {
                                 entityType: { type: "string" },
                                 entityId: { type: "string", description: "Only for a per-company entity type, once known from search_entities." },
+                                query: { type: "string", description: "Sector only, required there: the thing wanted in the user's words, e.g. \"domestic gold silver price\"." },
                             },
                             required: ["entityType"],
                         },
@@ -11263,15 +12469,59 @@ function applyRibbonView() {
                 {
                     type: "function",
                     function: {
-                        name: "rank_entities",
-                        description: "For a \"top N\" / \"highest\" / \"lowest\" / \"best\" / \"worst\" request by some metric — e.g. \"top 10 MTFs by amount financed\", \"top 10 companies by revenue\". Returns the REAL, ranked list of entity names (and their values) for that metric, most-extreme first. \"Company\" IS a valid entityType here even though it is never one of the listed non-company entity types elsewhere (see the system prompt) — it is the ONE place this agent reaches ordinary listed-company financials. NOT supported for every entity type — if it returns an error, that entity type can't be ranked this way; explain why via answer_informationally rather than guessing names yourself. NEVER terminal: always follow a successful call with emit_result, requestShape \"table\", entityNameTexts set to the returned names IN THE SAME ORDER (copied verbatim), and metricTexts including the ranked metric (plus any other metric the request also asked for, for those same entities).",
+                        name: "screen_companies",
+                        description: "Listed companies picked by sector, industry, index, conditions and/or a ranking, as a finished table. On success the table is built and the conversation ends: do not call anything else in the same turn. On an error, fix the named argument and call it again.",
                         parameters: {
                             type: "object",
                             properties: {
-                                entityType: { type: "string", description: "Exactly one of the listed entity type names, OR \"Company\" for an ordinary listed company ranking." },
-                                metric: { type: "string", description: "The user's own wording for the metric to rank by." },
+                                sectors: { type: "array", items: { type: "string" }, description: "Real sector names from the SECTORS list. Broad words map here: \"IT companies\" -> IT, \"banks\" -> Bank." },
+                                industries: { type: "array", items: { type: "string" }, description: "Real industry names from the SECTORS list, for a narrower group: \"pharma\" -> Pharmaceuticals & Drugs, \"NBFCs\" -> Finance - NBFC. A company matches if ANY listed sector or industry fits." },
+                                exclude: { type: "array", items: { type: "string" }, description: "Sectors or industries to leave out." },
+                                indexes: { type: "array", items: { type: "string" }, description: "Index membership, e.g. \"Nifty 50\", \"Nifty IT\". Several = must be in all of them." },
+                                conditions: {
+                                    type: "array",
+                                    items: {
+                                        type: "object",
+                                        properties: {
+                                            metric: { type: "string" },
+                                            op: { type: "string", enum: ["gt", "gte", "lt", "lte", "eq", "neq", "between"] },
+                                            value: { type: "string", description: "As written, with its unit: \"1000 cr\", \"15%\", \"20\". Never convert units." },
+                                            value2: { type: "string", description: "Upper bound, only for between." },
+                                            periods: { type: "array", items: { type: "string" }, description: "Empty = latest year. One = that period (\"FY2024\", \"Q2 FY2027\"). Several = the AVERAGE over them." },
+                                            compareTo: { type: "string", enum: ["value", "industryAvg"], description: "industryAvg only when compared with the industry, sector or peer average." },
+                                        },
+                                        required: ["metric", "op"],
+                                    },
+                                },
+                                combinator: { type: "string", enum: ["AND", "OR"], description: "Joins the conditions. Default AND." },
+                                rankBy: { type: "string", description: "Metric for top/bottom/highest/lowest, only when the user says what to rank by (\"by revenue\", \"highest PAT\", \"lowest PE\"). Columns to show are not a ranking: for \"revenue and PAT for the top 10 IT companies\" leave this out. Market Cap is then used and the user is told." },
+                                rankPeriods: { type: "array", items: { type: "string" }, description: "Only if the ranking is for a named period; several = average." },
+                                direction: { type: "string", enum: ["desc", "asc"] },
+                                limit: { type: "integer", description: "The count the user asked for. Leave out when none was given: every match is shown, up to 100." },
+                                metrics: { type: "array", items: { type: "string" }, description: "The columns the user asked to see. Ranking and condition metrics are added by themselves." },
+                                periods: { type: "array", items: { type: "string" }, description: "Periods to SHOW: \"FY2025\", \"Q2 FY2027\", \"last 3 years\", \"last 4 quarters\", \"FY22 to FY25\". Empty = latest year." },
+                                notApplied: { type: "array", items: { type: "string" }, description: "Every part of the request these arguments cannot express, in the user's words. Shown to the user. Never drop a filter without listing it here." },
+                            },
+                        },
+                    },
+                },
+                {
+                    type: "function",
+                    function: {
+                        name: "rank_entities",
+                        description: "Ranks and/or filters a NON-company entity type by its own numeric metrics, e.g. \"top 10 MTFs by amount financed\", \"PMS with AUM above 1000\". Listed companies go to screen_companies instead. Returns the REAL list of names (and values), most extreme first. NOT supported for every entity type — if it returns an error, explain why via answer_informationally rather than guessing names yourself. NEVER terminal: follow a successful call with emit_result, requestShape \"table\", entityNameTexts set to the returned names IN THE SAME ORDER (copied verbatim), and metricTexts including this metric.",
+                        parameters: {
+                            type: "object",
+                            properties: {
+                                entityType: { type: "string", description: "Exactly one of the listed entity type names." },
+                                metric: { type: "string", description: "The metric to rank by. For a filter with no ranking, the metric being filtered." },
+                                conditions: {
+                                    type: "array", description: "Optional filters on the latest period.",
+                                    items: { type: "object", properties: { metric: { type: "string" }, op: { type: "string", enum: ["gt", "gte", "lt", "lte", "eq", "neq", "between"] }, value: { type: "string", description: "A plain number in the metric's own unit." }, value2: { type: "string" } }, required: ["metric", "op", "value"] },
+                                },
+                                combinator: { type: "string", enum: ["AND", "OR"] },
                                 direction: { type: "string", enum: ["desc", "asc"], description: "\"desc\" for highest/top/best (the default), \"asc\" for lowest/worst." },
-                                limit: { type: "integer", description: "How many entities to return. Defaults to 10; capped at 50." },
+                                limit: { type: "integer", description: "How many entities to return. Defaults to 10, or 100 with conditions; at most 100." },
                             },
                             required: ["entityType", "metric"],
                         },
@@ -11329,29 +12579,36 @@ function applyRibbonView() {
             // any failure becomes {error: "..."} so the model can read it and try something else,
             // the same "a tool result is data, not a crash" rule the backend's own tool-callable
             // endpoints already follow.
+            // Sector has 869 (entity, metric) rows, too many to hand over whole: the ones that share
+            // words with the text, rarest words counting most, and the words found nowhere.
+            const qdSearchRowMetrics = (all, text, cap = 60) => {
+                const hay = all.map((m) => `${m.entityName} ${m.metricLabel}`.toLowerCase());
+                const words = [...new Set((String(text || "").toLowerCase().match(/[a-z0-9]{3,}/g) || []).map((w) => (w.length > 4 ? w.replace(/s$/, "") : w)))]
+                    .map((w) => ({ w, n: hay.filter((h) => h.includes(w)).length }));
+                const rows = all.map((m, i) => ({ m, score: words.reduce((t, { w, n }) => t + (n && hay[i].includes(w) ? 1 / Math.sqrt(n) : 0), 0) }))
+                    .filter((x) => x.score).sort((x, y) => y.score - x.score);
+                return {
+                    metrics: rows.slice(0, cap).map(({ m }) => ({ entityName: m.entityName, metric: m.metricLabel, metricId: m.metricId })),
+                    ...(rows.length > cap ? { note: `the ${cap} closest of ${rows.length}` } : {}),
+                    notFound: words.filter((x) => !x.n).map((x) => x.w),
+                };
+            };
             const dispatchEntityAgentTool = async (entityTypes, name, args) => {
                 try {
-                    // "Company" deliberately isn't one of entity-registry.json's own entity_types
-                    // (it's the system prompt's own "completely different system" — a Company
-                    // Financials figure is never looked up THROUGH this registry the way Sector/
-                    // PMS/MTF/etc. are) — but rank_entities now supports it anyway (Phase 2), so a
-                    // plain entityTypes.find() would always miss and report "isn't one of the
-                    // listed entity types" before rank_entities' own Company branch ever ran.
-                    // Synthesized here instead of changing getEntityRegistry's own contract (which
-                    // every OTHER caller — the system prompt's catalog text, the OLD classifier —
-                    // still relies on NOT including Company). The other three tools degrade
-                    // gracefully against this bare stand-in (no ui_queries/available_metrics/
-                    // filter): search_entities/list_metrics return an empty/not-found result,
-                    // list_periods asks for entityId — none of them crash, and none of them are
-                    // what the system prompt tells the model to call for Company anyway.
-                    const entityDef = (args && args.entityType === "Company")
-                        ? { entity: "Company", metric_type: "column" }
-                        : (args && args.entityType) ? entityTypes.find((e) => e.entity === args.entityType) : null;
+                    if (name === "screen_companies") return await qdScreenCompanies(args);
+                    // "Company" isn't one of entity-registry.json's own entity_types.
+                    if (args && args.entityType === "Company") {
+                        if (name !== "list_metrics") return { error: "Listed companies are not looked up here: use screen_companies for a filtered or ranked list, or emit_result with matched:false for named companies." };
+                        await qdEnsureMetricRegistryLoaded();
+                        return { metrics: qdRegistryEntries.map((e) => e.name).filter((n) => !/CAGR \d+Q$/.test(n)) };
+                    }
+                    const entityDef = (args && args.entityType) ? entityTypes.find((e) => e.entity === args.entityType) : null;
                     if (!entityDef) return { error: `"${args && args.entityType}" isn't one of the listed entity types.` };
 
                     if (name === "search_entities") {
                         if (entityDef.metric_type === "row") {
-                            return { note: "This entity type has no separate name search — call list_metrics with just entityType; it returns every real (entity, metric) pair to match against directly." };
+                            const found = await resolveRowMetricsList(entityDef, [], [], false);
+                            return found ? qdSearchRowMetrics(found.universe || [], args.query) : { error: "This entity type has no metric list configured." };
                         }
                         const match = await resolveEntityName(entityDef, String((args && args.query) || ""));
                         return match
@@ -11363,7 +12620,11 @@ function applyRibbonView() {
                         if (entityDef.metric_type === "row") {
                             const rowRes = await resolveRowMetricsList(entityDef, [], [], false);
                             if (!rowRes) return { error: "This entity type has no metric list configured." };
-                            return { metrics: (rowRes.universe || []).slice(0, 500).map((m) => ({ entityName: m.entityName, metric: m.metricLabel, metricId: m.metricId })) };
+                            const all = rowRes.universe || [], text = [args.query, args.entityId].filter(Boolean).join(" ");
+                            if (text) return qdSearchRowMetrics(all, text, 120);
+                            const sizes = {};
+                            all.forEach((m) => { sizes[m.entityName] = (sizes[m.entityName] || 0) + 1; });
+                            return { entities: sizes, note: "Too many metrics to list at once. Call again with query: the user's words, or one of these names." };
                         }
                         if (entityDef.metric_type === "dynamic") {
                             if (!(args && args.entityId)) return { error: "entityId is required for this entity type — call search_entities first." };
@@ -11446,69 +12707,42 @@ function applyRibbonView() {
                         if (entityDef.metric_type === "dynamic" && entityDef.entity === "Operational") {
                             return { error: "Operational metrics are specific to each company's own segment structure (one company's segments don't exist for another), so they can't be ranked/compared across companies. Explain this via answer_informationally, or resolve one company's own metric instead." };
                         }
-                        const isCompany = entityDef.entity === "Company";
-                        // Everything else not yet wired up: F&O (dynamic, no ranking-ready SQL
-                        // table today), Sector (row-shaped, needs its own ranking design), and any
-                        // registry entity with no filter.table (Mutual Fund Scheme, Earnings
-                        // Calls, Upcoming Results, IPO — no numeric metric to rank by).
-                        if (!isCompany && (entityDef.metric_type !== "column" || !entityDef.filter || !entityDef.filter.table)) {
+                        // Not wired up: F&O (dynamic, no ranking-ready SQL table), Sector (row-shaped,
+                        // needs its own ranking design), and any registry entity with no
+                        // filter.table (Mutual Fund Scheme, Earnings Calls, Upcoming Results, IPO —
+                        // no numeric metric to rank by).
+                        if (entityDef.metric_type !== "column" || !entityDef.filter || !entityDef.filter.table) {
                             return { error: "Ranking isn't supported yet for this entity type." };
                         }
-                        const metricText = String((args && args.metric) || "");
-                        let metricName, metricLabel;
-                        if (isCompany) {
-                            // qdRegistryByKey (what dtFnV4ResolveFilter's own Company metric
-                            // resolution reads) only gets built as a side effect of
-                            // gatherAllMetricNames — awaited here for the SAME reason
-                            // dtFnV4ResolveFilter itself awaits it before resolving a Company
-                            // metric: a perfectly real metric name can otherwise resolve as
-                            // "couldn't find" whenever this runs before that unrelated pass has
-                            // finished. qdRegistryByKey is exact-match-only (case/whitespace/
-                            // "(Q)"-suffix insensitive) — no fuzzy layer of its own — so
-                            // pickBestFuzzyMatch (same one every other entity type here already
-                            // uses) resolves the free-text metric name first, against
-                            // qdRegistryEntries' own canonical names.
-                            try { await qdEnsureMetricRegistryLoaded(); }
-                            catch (e) { return { error: `Couldn't load the metric catalog — ${e.message || e}` }; }
-                            const match = pickBestFuzzyMatch(qdRegistryEntries, metricText, (e) => e.name);
-                            if (!match) return { error: `No metric matching "${metricText}" — call list_metrics to see the real names.` };
-                            metricName = match.name;
-                            metricLabel = match.name;
-                        } else {
-                            // dtFnV4ResolveFilter's own dtFnV4FilterDefFor/dtFnV4FilterSupportsEntityType
-                            // read dtFnEntityDefsByName, which (unlike qdRegistryByKey above) only
-                            // ever gets populated as a side effect of dtFnEnsureEntityGroupsLoaded —
-                            // itself only ever triggered by the Formula Picker's OWN UI (opening the
-                            // entity-type modal, etc.). A chat-only session that never opens that UI
-                            // left it an empty Map all session long, so dtFnV4FilterDefFor(entityType)
-                            // returned null and every registry ranking failed with "<entity> can't be
-                            // filtered by metric" — reported live. qdEnsureEntityDefsLoaded (a
-                            // standalone, lean warm-up — see its own comment) is used here rather
-                            // than dtFnEnsureEntityGroupsLoaded itself, which still lives inside the
-                            // Formula Picker's own if-block and is unreachable from here.
-                            try { await qdEnsureEntityDefsLoaded(); }
-                            catch (e) { return { error: `Couldn't load the entity catalog — ${e.message || e}` }; }
-                            const colRes = await resolveColumnMetricsList(entityDef, [metricText]);
-                            if (!colRes.resolved.length) {
-                                return { error: `No metric matching "${metricText}" — call list_metrics to see the real names.` };
-                            }
-                            const picked = colRes.resolved[0];
-                            if (!(entityDef.filter.numeric_metrics || []).includes(picked.raw)) {
-                                return { error: `"${picked.label}" isn't a numeric metric that can be ranked.` };
-                            }
-                            metricName = picked.raw;
-                            metricLabel = picked.label;
-                        }
-                        const dir = (args && args.direction === "asc") ? "asc" : "desc";
-                        const limit = Math.max(1, Math.min(50, parseInt((args && args.limit) || 10, 10) || 10));
-                        const result = await dtFnV4ResolveFilter(isCompany ? "Company" : entityDef.entity, {
-                            conditions: [], combinator: "AND", sort: { metric: metricName, dir }, limit,
+                        // dtFnV4ResolveFilter reads dtFnEntityDefsByName, which a chat-only session
+                        // (the Formula Picker never opened) would otherwise find empty.
+                        try { await qdEnsureEntityDefsLoaded(); }
+                        catch (e) { return { error: `Couldn't load the entity catalog — ${e.message || e}` }; }
+                        const conds = Array.isArray(args.conditions) ? args.conditions.filter(Boolean) : [];
+                        const colRes = await resolveColumnMetricsList(entityDef, [String(args.metric || ""), ...conds.map((c) => String(c.metric || ""))]);
+                        if (colRes.unresolved.length) return { error: `No metric matching "${colRes.unresolved.join('", "')}" — call list_metrics to see the real names.` };
+                        const bad = colRes.resolved.find((m) => !(entityDef.filter.numeric_metrics || []).includes(m.raw));
+                        if (bad) return { error: `"${bad.label}" isn't a numeric metric that can be ranked or filtered.` };
+                        const dir = args.direction === "asc" ? "asc" : "desc";
+                        const limit = Math.max(1, Math.min(QD_SCREEN_ROW_CAP, parseInt(args.limit, 10) || (conds.length ? QD_SCREEN_ROW_CAP : 10)));
+                        const result = await dtFnV4ResolveFilter(entityDef.entity, {
+                            conditions: conds.map((c, i) => ({ metric: colRes.resolved[i + 1].raw, op: c.op, value: String(c.value), value2: c.value2 == null ? "" : String(c.value2) })),
+                            combinator: args.combinator === "OR" ? "OR" : "AND",
+                            sort: { metric: colRes.resolved[0].raw, dir }, limit,
                         });
                         if (!result.ok) return { error: result.reason || "Couldn't build that ranking." };
-                        if (!result.names.length) return { error: "No data found to rank." };
+                        if (!result.names.length) return { error: "Nothing matches. Say so via answer_informationally." };
+                        // Read back by the loop below, never by the model: what the reply under the
+                        // finished table says was filtered, sorted and matched.
+                        const condText = conds.map((c, i) => `${colRes.resolved[i + 1].label} ${QD_OP_WORDS[c.op]} ${[c.value, c.op === "between" ? c.value2 : null].filter((v) => v != null)
+                            .map((v) => (isFinite(v) ? Number(v).toLocaleString("en-IN") : v)).join(" and ")}`).join(args.combinator === "OR" ? " or " : " and ");
+                        lastEntityRanking = {
+                            entityType: entityDef.entity, names: result.names, total: Math.max(result.matchCount || 0, result.names.length),
+                            condText, sortText: `${colRes.resolved[0].label}${result.resolvedPeriod ? ` (${result.resolvedPeriod})` : ""}, ${dir === "asc" ? "lowest" : "highest"} first`, dir,
+                        };
                         return {
-                            names: result.names, values: result.values,
-                            metric: metricLabel, period: result.resolvedPeriod, direction: dir,
+                            names: result.names, values: result.values, matchCount: result.matchCount,
+                            metric: colRes.resolved[0].label, period: result.resolvedPeriod, direction: dir,
                         };
                     }
 
@@ -11576,22 +12810,41 @@ function applyRibbonView() {
                 };
             };
 
+            // The latest rank_entities result of the request being answered, see there.
+            let lastEntityRanking = null;
             const runEntityToolCallingAgent = async (userQuery, onProgress, ctx, signal) => {
+                lastEntityRanking = null;
                 try {
                     const entityTypes = await getEntityRegistry();
                     if (!entityTypes.length) return { matched: false };
                     const catalogText = buildEntityClassifierCatalogText(entityTypes);
+                    // The real sector and industry names, so "pharma" is mapped by reading the list
+                    // rather than guessed. Without it (a failed load) screen_companies still
+                    // answers a wrong name with the closest real ones.
+                    let classText = "";
+                    try {
+                        const bySector = new Map();
+                        (await qdLoadCompanyClasses()).forEach((c) => {
+                            if (c.sector && c.industry) bySector.set(c.sector, [...(bySector.get(c.sector) || []), c.industry]);
+                        });
+                        classText = "SECTORS (sector: its industries), for screen_companies:\n"
+                            + [...bySector].map(([sector, list]) => `${sector}: ${list.join("; ")}`).join("\n");
+                    } catch (e) { console.warn("[QueryData] sector list unavailable:", e.message); }
                     const systemPrompt = "You resolve a user's request against a SEPARATE, small, fixed catalog of "
                         + "non-company \"entity\" data types below — distinct from an ordinary listed company's own "
                         + "WHOLE-COMPANY financial-statement figures, which belong to a completely different system "
                         + "this agent does not cover at all. If the request is about ONE specific company's (or an "
                         + "explicit short list of named companies') own WHOLE-COMPANY TOTAL of a statement line (no "
                         + "segment/division/geography/KPI named), call emit_result with matched:false immediately — "
-                        + "do not call any lookup tool first, that case is handled elsewhere. The ONE exception: a "
-                        + "\"top N\"/\"highest\"/\"lowest\"/\"best\"/\"worst\" request ranking MANY companies by such "
-                        + "a figure (e.g. \"top 10 companies by revenue\", \"highest PE ratio stocks\") is NOT a "
-                        + "single whole-company lookup — it belongs to THIS agent, via rank_entities (see below), so "
-                        + "do not decline it here.\n\n"
+                        + "do not call any lookup tool first, that case is handled elsewhere. Listed "
+                        + "companies picked by any RULE instead of by name go to screen_companies: a sector, industry "
+                        + "or index (\"IT companies\", \"Nifty 50 stocks\"), a condition (\"ROE above 20%\", \"PE below "
+                        + "its industry average\"), a ranking (\"top 10 by revenue\"), or any mix. Call it straight "
+                        + "away, once, with everything in the request; no lookup is needed first. Never leave a "
+                        + "filter out silently: what its arguments cannot express goes in notApplied. If what is "
+                        + "left would answer a different question, use answer_informationally to say what isn't "
+                        + "possible instead. The \"Sector\" entity type below is industry statistics and commodity "
+                        + "prices, NOT a way to find companies of a sector.\n\n"
                         + "For everything else that might plausibly be one of the types below (including a "
                         + "company's named BUSINESS SEGMENT/division/KPI — that belongs to \"Operational\"): use the "
                         + "tools to VERIFY, never guess. Call search_entities to confirm a real name/id exists, then "
@@ -11602,7 +12855,8 @@ function applyRibbonView() {
                         + "ENTITY TYPES:\n" + catalogText + "\n\n"
                         + "When you call emit_result: requestShape \"single\" means one entity x one metric x at "
                         + "most one period — fill entityNameText/metricText/periodText with the REAL names you "
-                        + "already confirmed via tools (periodText null means \"latest\"). requestShape \"table\" "
+                        + "already confirmed via tools (periodText null means \"latest\"). Several dates (\"past 10 days\", \"since "
+                        + "1 December\") are always a table: copy the user's own words into periodRangeText. requestShape \"table\" "
                         + "means the request is plural in at least one of entity/metric/period — fill "
                         + "entityNameTexts (or set allEntities true) / metricTexts / periodRangeText instead, "
                         + "leaving the singular fields unset. For a \"coupled\" entity type (Sector), entity and "
@@ -11633,23 +12887,25 @@ function applyRibbonView() {
                         + "whole answer under roughly 250 words and reach the answer_informationally call quickly — "
                         + "an answer so long you never actually emit the call is worth nothing to the user.\n\n"
                         + "A \"top N\"/\"highest\"/\"lowest\"/\"best\"/\"worst\" request by some metric (e.g. \"top "
-                        + "10 MTFs by amount financed\", \"top 10 companies by revenue\") is a RANKING, not a single "
-                        + "named entity — call rank_entities instead of guessing names, for Company exactly the "
-                        + "same as for any other entity type (Company has no filter.table check to pass — it is "
-                        + "always a valid target). It is NEVER terminal: a successful call returns real, ordered "
+                        + "10 MTFs by amount financed\") on a non-company type is a RANKING, not a single "
+                        + "named entity — call rank_entities instead of guessing names; it also takes conditions "
+                        + "(\"PMS with AUM above 1000\"). It is NEVER terminal: a successful call returns real, ordered "
                         + "names (and values) you must then pass to emit_result yourself — requestShape \"table\", "
                         + "entityNameTexts set to those exact names IN THE SAME ORDER (copied verbatim, never "
                         + "re-sorted or re-worded), metricTexts including the ranked metric. If the request ALSO "
                         + "asks for one or more OTHER metrics for those same ranked entities (e.g. \"top 10 "
-                        + "companies by revenue and also their PE\"), add those to metricTexts too — rank_entities "
+                        + "MTFs by amount financed and also their quantity\"), add those to metricTexts too — rank_entities "
                         + "only ever ranks by ONE metric, but emit_result's own table can carry several columns for "
                         + "the same entityNameTexts, exactly as it already does for a non-ranked table request; "
                         + "verify any EXTRA metric name with list_metrics first, same as always. If rank_entities "
                         + "returns an error, that entity type genuinely can't be ranked this way (checked, not "
                         + "guessed) — explain why via answer_informationally rather than trying to fake a ranking "
                         + "some other way.\n\n"
-                        + "Call exactly ONE of emit_result or answer_informationally, last, after whatever tool "
-                        + "calls you needed.";
+                        + "Unless screen_companies already built the table, call exactly ONE of emit_result or "
+                        + "answer_informationally, last, after whatever tool calls you needed.\n\n"
+                        + `Today is ${new Date().toDateString()}; the latest completed Indian fiscal year is FY${lastCompletedFiscalYear()} `
+                        + `(April-March) and the latest completed quarter is ${qdPeriodLabel(qdLastPeriods(1, true)[0])}.\n\n`
+                        + classText;
 
                     // ctx (from bridge.getSessionContext(), see its own comment) carries this
                     // thread's recent raw turns plus short compacted notes for turns already past
@@ -11675,12 +12931,17 @@ function applyRibbonView() {
                         + "messages are past context only — e.g. a prior \"Wrote N live formula rows to "
                         + "...\" is what a PAST request already did, not something to redo; a follow-up like "
                         + "\"now also show their PE\" means the SAME entities/period that past turn already "
-                        + "resolved, with the new metric added."
+                        + "resolved, with the new metric added — for a list built by screen_companies, call it "
+                        + "again with the same filters (the \"Filter:\" line in that turn's answer) plus the change. "
+                        + "But a request that is complete on its own (\"Top 10 companies by revenue\") starts FRESH: carry over "
+                        + "no filter, sector, index or period from earlier. Reuse them only when the message refers back "
+                        + "(\"their\", \"these\", \"also\", \"now add\", \"same but\", \"only the ones\")."
                         : "";
                     const convo = [
                         { role: "system", content: systemPrompt + notesBlock + historyNote },
                         ...((ctx && ctx.rawMessages && ctx.rawMessages.length) ? ctx.rawMessages : [{ role: "user", content: userQuery }]),
                     ];
+                    let screenError = ""; // the last screen_companies failure not yet put right
                     for (let iter = 0; iter < TABLEGPT_AGENT_MAX_ITERS; iter++) {
                         // Checked at the TOP of every iteration, not just inside a fetch — a Stop
                         // clicked between tool calls (no fetch in flight at that exact instant) must
@@ -11772,6 +13033,21 @@ function applyRibbonView() {
                             let result;
                             try { result = JSON.parse(emitCall.function.arguments || "{}"); }
                             catch (e) { return { matched: false }; }
+                            // A Sector metric is only sure by its id. Left out, its text gets
+                            // shortened ("gold") and then matches several rows or none, so the
+                            // model is shown the real rows and asked again.
+                            const emitDef = result && result.matched && entityTypes.find((e) => e.entity === result.entityType);
+                            if (emitDef && emitDef.metric_type === "row" && iter < TABLEGPT_AGENT_MAX_ITERS - 1) {
+                                const all = ((await resolveRowMetricsList(emitDef, [], [], false)) || {}).universe || [];
+                                const ids = (result.metricIds || []).map(String);
+                                if (all.length && !(ids.length && ids.every((id) => all.some((m) => String(m.metricId) === id)))) {
+                                    const rows = qdSearchRowMetrics(all, [...(result.metricTexts || []), result.metricText || "", userQuery].join(" "), 40);
+                                    calls.forEach((c) => convo.push({ role: "tool", tool_call_id: c.id, content: JSON.stringify(c === emitCall
+                                        ? { error: "metricIds is missing or not from the list. Call emit_result again with the metricId of each row you mean, copied from here, or answer_informationally if none of them is what was asked for.", ...rows }
+                                        : { error: "Not run." }) }));
+                                    continue;
+                                }
+                            }
                             // tryBuildEntityFormulaFromQuery/tryBuildEntityTableFromQuery's very
                             // FIRST check is `classified.confidence !== "high"` — classifyEntityRequest's
                             // own "confidence" reflects a BLIND guess, but this agent's result has
@@ -11786,7 +13062,20 @@ function applyRibbonView() {
                             // Company Financials fallback, with no explanation ever shown for why —
                             // confirmed live: exactly this happened before this line existed.
                             if (result && result.matched) result.confidence = "high";
+                            // Only when the table really is that ranked list, not a request that
+                            // merely looked one up on the way.
+                            const rk = lastEntityRanking;
+                            const shown = (result && result.entityNameTexts) || [];
+                            if (rk && result && result.matched && result.entityType === rk.entityType && shown.length > 1 && shown.every((n) => rk.names.includes(n))) {
+                                const more = rk.total > shown.length;
+                                result.screenNote = `${rk.condText ? `Filter: ${rk.condText}. ` : ""}Sorted by ${rk.sortText}. `
+                                    + (more ? `${rk.total.toLocaleString()} ${rk.condText ? "matches" : "in all"}, showing ${shown.length}.` : `${rk.total} ${rk.total === 1 ? "match" : "matches"}.`);
+                                result.screenTitle = `${more ? `${rk.dir === "asc" ? "Bottom" : "Top"} ${shown.length} · ` : ""}${rk.entityType}${rk.condText ? `, ${rk.condText}` : ""}`;
+                            }
                             console.log("[QueryData] entity tool-calling agent result:", result);
+                            // A company filter that failed must not fall through to the older
+                            // planner, which has nowhere to keep a filter: say why instead.
+                            if (screenError && !(result && result.matched)) return { informational: true, text: `I couldn't build that list. ${screenError}` };
                             return result;
                         }
                         // Every requested tool call this turn gets run and fed back before the
@@ -11805,9 +13094,13 @@ function applyRibbonView() {
                             // failure that only shows the end result can't tell "never looked" apart
                             // from "looked, found nothing real" the way this can.
                             console.log(`[QueryData] entity tool-calling agent: ${toolName}(${JSON.stringify(args)}) ->`, result);
+                            if (result && result.table) return { screen: result.table };
+                            if (result && result.none) return { informational: true, text: result.none };
+                            if (toolName === "screen_companies") screenError = (result && result.error) || "";
                             convo.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
                         }
                     }
+                    if (screenError) return { informational: true, text: `I couldn't build that list. ${screenError}` };
                     // Ran out of iterations without an emit_result call — same safe default as
                     // every other failure path here: treat as unmatched, let the caller fall back.
                     return { matched: false };
@@ -11977,6 +13270,7 @@ function applyRibbonView() {
                 if (!list.length) return null;
                 const text = String(periodText || "").trim();
                 if (!text || /latest|current|now|today/i.test(text)) return list[0];
+                if (qdIsDateList(list)) return resolvePeriodRange(list, text)[0] || null;
                 return pickBestFuzzyMatch(list, text, (p) => p);
             };
             // "dynamic"-type entities (F&O, Operational) have no "list_periods_for_*" SQL at all —
@@ -12215,6 +13509,10 @@ function applyRibbonView() {
                     + "null if no count was given}. Otherwise set ranking to null — including when specific "
                     + "companies ARE named (a ranking only applies to \"top/bottom/highest/lowest N\" phrasing, "
                     + "not an ordinary multi-company request).\n\n"
+                    + "Neither companies nor ranking can hold a FILTER. If the request limits which companies count — "
+                    + "a sector, an industry, an index, or a condition like \"ROE above 20%\" — set feasible to "
+                    + "false and name that filter in reason_if_infeasible, even when it is also a ranking: a "
+                    + "ranking without its filter is a wrong answer.\n\n"
                     + "If the request doesn't name ANY company AND isn't a ranking, or asks for something this "
                     + "shape genuinely can't express (an aggregate across ALL companies collapsed into one row, "
                     + "e.g. \"average revenue across all companies\"; a metric none of these tables actually "
@@ -13061,9 +14359,9 @@ function applyRibbonView() {
                     const rowNum = firstDataRow + ri;
                     const row = [labelFor(rowsAxis, rowVal)];
                     colVals.forEach((colVal, ci) => {
-                        const entitiesRaw = rowsAxis === "rowMetric" ? rowVal.entity
+                        const entitiesRaw = rowsAxis === "rowMetric" ? rowVal.entity : colsAxis === "rowMetric" ? colVal.entity
                             : rowsAxis === "entities" ? rowVal : colsAxis === "entities" ? colVal : (fixedVals || {}).entities;
-                        const metricsRaw = rowsAxis === "rowMetric" ? rowVal.metric
+                        const metricsRaw = rowsAxis === "rowMetric" ? rowVal.metric : colsAxis === "rowMetric" ? colVal.metric
                             : rowsAxis === "metrics" ? rowVal : colsAxis === "metrics" ? colVal : (fixedVals || {}).metrics;
                         // The fixed period is per-METRIC when that metric was broken away from the
                         // shared one — every cell under it, whichever axis the metric sits on.
@@ -13401,7 +14699,7 @@ function applyRibbonView() {
                     if (!entityDef) return null;
                     const decline = (msg) => ({ sql: "", tables_used: [], explanation: msg });
                     const success = (entityType, entityName, metricName, period) =>
-                        ({ sql: "", tables_used: [], explanation: "", entityFormula: { formula: buildEntityFormula(entityType, entityName, metricName, period), numberFormat: "General" } });
+                        ({ sql: "", tables_used: [], explanation: "", entityFormula: { formula: buildEntityFormula(entityType, entityName, metricName, period), numberFormat: "General", what: `${entityName}, ${metricName}`, period } });
                     const periodListExplanation = (subject, periods) =>
                         `Couldn't match "${classified.periodText || "latest"}" to any available period for ${subject} — available periods include: ${periods.slice(0, 5).join(", ")}${periods.length > 5 ? ", …" : ""}.`;
 
@@ -13519,34 +14817,121 @@ function applyRibbonView() {
                 });
                 return { resolved, unresolved, universe: candidates };
             };
-            // periodsList is already most-recent-first (same convention resolveEntityPeriod's own
-            // comment documents). Three readings of rangeText, tried in order: empty/"latest" ->
-            // just the one most recent period (same as the single-cell path); "last/past N" -> the
-            // N most recent; otherwise a comma/"and"-separated list of explicit periods, each
-            // fuzzy-matched independently — falling back to "latest alone" rather than a hard
-            // decline if nothing recognizable parses out, since silently defaulting to the most
-            // recent period is far less surprising here than refusing the whole table over one
-            // unparsed phrase.
+            // ── Which of an entity's real periods a request means ──
+            // periodsList is most-recent-first. Entities differ in what a period is: a date
+            // (commodity prices, MTF), a month (PMS) or a label ("Q2 FY27", Operational).
+            const QD_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+            const QD_COUNT_WORDS = { a: 1, an: 1, one: 1, two: 2, couple: 2, three: 3, few: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, twelve: 12 };
+            const qdIsDateList = (list) => /^\d{4}-\d{2}(-\d{2})?$/.test((list || [])[0] || "");
+            // Does this wording ask for several periods rather than one?
+            const qdIsPeriodRange = (text) => /\b(last|past|previous|recent|trailing)\b.*\b(\d+|days?|sessions?|weeks?|fortnight|months?|quarters?|years?)\b|\b(since|after|before|from|between|to|till|until|onwards|ytd|to date|this (week|month|quarter|year))\b/i.test(text || "")
+                || /^\s*(in|for|during)?\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?\s*(\d{4})?\s*$/i.test(text || "");
+            // Every date, month or year named in the text, in order, as [first day, last day].
+            const qdDateSpans = (text, latest) => {
+                const mon = "(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\\.?";
+                const t = text.toLowerCase().replace(/(\d)(st|nd|rd|th)\b/g, "$1")
+                    // "5 to 10 December" -> "5 December to 10 December"
+                    .replace(new RegExp(`\\b(\\d{1,2})\\s*(to|and|-|–)\\s*(\\d{1,2}\\s+(?:of\\s+)?(${mon}(?:,?\\s+\\d{4})?))`, "g"), "$1 $4 $2 $3");
+                const pad = (n) => String(n).padStart(2, "0");
+                const day = (y, m, d) => { const v = `${y}-${pad(m)}-${pad(d)}`; return [v, v]; };
+                const month = (y, m) => [`${y}-${pad(m)}-01`, `${y}-${pad(m)}-31`];
+                const m = (name) => QD_MONTHS.indexOf(name.slice(0, 3)) + 1;
+                // No year given: the most recent such date the data can have.
+                const year = (y, mm, d) => (y ? Number(y) : Number(latest.slice(0, 4)) - (`${pad(mm)}-${pad(d || 1)}` > latest.slice(5) ? 1 : 0));
+                const kinds = [
+                    ["(\\d{4})-(\\d{1,2})-(\\d{1,2})", (x) => day(x[1], x[2], x[3])],
+                    ["(\\d{1,2})[/.-](\\d{1,2})[/.-](\\d{4})", (x) => day(x[3], x[2], x[1])], // day first, as in India
+                    [`(\\d{1,2})\\s+(?:of\\s+)?${mon}(?:,?\\s+(\\d{4}))?`, (x) => day(year(x[3], m(x[2]), x[1]), m(x[2]), x[1])],
+                    [`${mon}\\s+(\\d{1,2})(?!\\d)(?:,?\\s+(\\d{4}))?`, (x) => day(year(x[3], m(x[1]), x[2]), m(x[1]), x[2])],
+                    [`${mon}(?:,?\\s+(\\d{4}))?`, (x) => month(year(x[2], m(x[1])), m(x[1]))],
+                    ["(\\d{4})-(\\d{1,2})", (x) => month(x[1], x[2])],
+                    ["fy\\s*(?:20)?(\\d{2})", (x) => [`20${pad(Number(x[1]) - 1)}-04-01`, `20${x[1]}-03-31`]],
+                    ["(20\\d{2})", (x) => [`${x[1]}-01-01`, `${x[1]}-12-31`]],
+                ];
+                const out = [];
+                for (let at = 0; at < t.length;) {
+                    let best = null;
+                    kinds.forEach(([re, build]) => {
+                        const rx = new RegExp(`\\b${re}\\b`, "g"); rx.lastIndex = at;
+                        const x = rx.exec(t);
+                        if (x && (!best || x.index < best.x.index)) best = { x, build };
+                    });
+                    if (!best) break;
+                    out.push(best.build(best.x));
+                    at = best.x.index + best.x[0].length;
+                }
+                return out;
+            };
+            // Returns the periods meant, most recent first, or [] when the wording can't be matched.
+            // Never falls back to "latest": the caller says what is available instead, because a
+            // single silent day in answer to "since 1 December" looks like a right answer.
             const resolvePeriodRange = (periodsList, rangeText) => {
                 const list = (periodsList || []).filter(Boolean);
                 if (!list.length) return [];
                 const text = String(rangeText || "").trim();
-                if (!text || /latest|current|now|today/i.test(text)) return list.slice(0, 1);
-                const nMatch = text.match(/(\d+)/);
-                if (nMatch && /last|past|recent|trailing/i.test(text)) return list.slice(0, Math.max(1, parseInt(nMatch[1], 10)));
-                const parts = text.split(/,|\band\b/i).map((s) => s.trim()).filter(Boolean);
-                if (parts.length > 1) {
-                    const seen = new Set();
-                    const resolved = [];
-                    parts.forEach((p) => {
-                        const m = pickBestFuzzyMatch(list, p, (x) => x);
-                        if (m && !seen.has(m)) { seen.add(m); resolved.push(m); }
-                    });
-                    if (resolved.length) return resolved;
+                if (!text) return list.slice(0, 1);
+                const rel = text.toLowerCase().match(/\b(?:last|past|previous|recent|trailing|latest)\b(?:\s+(?:the|a|of))?\s*(\d+|[a-z]+)?\s*(?:of\s+)?(?:(?:trading|calendar|working|business|financial|fiscal)\s+)?(day|session|date|week|fortnight|month|quarter|year)?/);
+                const count = rel ? (Number(rel[1]) || QD_COUNT_WORDS[rel[1]] || 0) : 0;
+                const unit = rel ? (rel[2] || (/^(day|session|date|week|fortnight|month|quarter|year)s?$/.exec(rel[1] || "") || [])[1] || "") : "";
+                if (qdIsDateList(list)) {
+                    const monthly = list[0].length === 7, latest = list[0];
+                    const back = (months, days) => {
+                        const d = new Date(`${latest.slice(0, 7)}-01T00:00:00Z`);
+                        d.setUTCMonth(d.getUTCMonth() - months);
+                        if (monthly) return d.toISOString().slice(0, 7);
+                        const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+                        d.setUTCDate(Math.min(Number(latest.slice(8)), last) - days);
+                        return d.toISOString().slice(0, 10);
+                    };
+                    const spans = qdDateSpans(text, latest);
+                    if (spans.length) {
+                        const cut = (v) => v.slice(0, latest.length);
+                        const inside = (a, b) => list.filter((p) => (!a || p >= cut(a)) && (!b || p <= cut(b)));
+                        if (spans.length === 2 && /\b(to|till|until|and|through)\b|\s[-–]\s/i.test(text) && /\b(from|between|to|till|until|through)\b|\s[-–]\s/i.test(text)) return inside(spans[0][0], spans[1][1]);
+                        if (spans.length === 1 && /\b(since|from|after|onwards?|starting)\b/i.test(text)) return /\bafter\b/i.test(text) ? list.filter((p) => p > cut(spans[0][1])) : inside(spans[0][0], null);
+                        if (spans.length === 1 && /\bbefore\b/i.test(text)) return list.filter((p) => p < cut(spans[0][0]));
+                        if (spans.length === 1 && /\b(till|until|up ?to)\b/i.test(text)) return inside(null, spans[0][1]);
+                        return list.filter((p) => spans.some(([a, b]) => p >= cut(a) && p <= cut(b)));
+                    }
+                    const now = new Date().toISOString();
+                    if (/\bthis month\b|\bmonth to date\b|\bmtd\b/i.test(text)) return list.filter((p) => p.startsWith(now.slice(0, 7)));
+                    if (/\bthis (calendar )?year\b|\bytd\b|\byear to date\b/i.test(text)) return list.filter((p) => p.startsWith(now.slice(0, 4)));
+                    const n = count || 1;
+                    if (/^(day|session|date)$/.test(unit)) {
+                        // The last N dates that have a price: weekends and holidays have none. A
+                        // series published weekly has fewer than N in that stretch, not N weeks.
+                        return monthly ? list.slice(0, 1) : list.slice(0, n).filter((p) => p >= back(0, Math.ceil(n * 1.4) + 5));
+                    }
+                    const months = { month: 1, quarter: 3, year: 12 }[unit];
+                    if (months) { const from = back(n * months, 0); return list.filter((p) => p > from); }
+                    if (unit) { const from = back(0, n * (unit === "week" ? 7 : 14)); return monthly ? list.slice(0, 1) : list.filter((p) => p > from); }
+                    if (count) return list.slice(0, count);
+                    return /\b(latest|last|current|now|today|recent)\b/i.test(text) ? list.slice(0, 1) : [];
                 }
-                const single = pickBestFuzzyMatch(list, text, (p) => p);
-                return single ? [single] : list.slice(0, 1);
+                if (count || unit) {
+                    if (/^(day|session|date|week|fortnight|month)$/.test(unit)) return []; // nothing this fine in "FY26" or "Q2 FY27"
+                    const n = count || 1, quarters = list.every((p) => /q[1-4]/i.test(p));
+                    return list.slice(0, unit === "year" && quarters ? n * 4 : n);
+                }
+                const find = (t) => pickBestFuzzyMatch(list, t.trim(), (x) => x);
+                const exact = find(text);
+                if (exact) return [exact];
+                const ends = text.replace(/^\s*(from|between)\s+/i, "").split(/\s+(?:to|till|until|through|[-–])\s+|\s+and\s+(?=\S+(?:\s\S+)?$)/i);
+                if (ends.length === 2 && /\b(to|till|until|through|between)\b|\s[-–]\s/i.test(text)) {
+                    const [a, b] = ends.map(find).map((x) => list.indexOf(x));
+                    return a < 0 || b < 0 ? [] : list.slice(Math.min(a, b), Math.max(a, b) + 1);
+                }
+                const since = text.match(/^\s*(?:since|from)\s+(.+?)(?:\s+onwards?)?\s*$/i);
+                if (since) { const a = list.indexOf(find(since[1])); return a < 0 ? [] : list.slice(0, a + 1); }
+                const parts = text.split(/,|\band\b/i).map((x) => x.trim()).filter(Boolean);
+                if (parts.length > 1) return [...new Set(parts.map(find).filter(Boolean))];
+                return /\b(latest|last|current|now|today|recent)\b/i.test(text) ? list.slice(0, 1) : [];
             };
+            const qdPeriodMiss = (text, list, subject) =>
+                `There is no data for "${text}" for ${subject.replace(/\.$/, "")}. It is available from ${list[list.length - 1]} to ${list[0]}.`;
+            // The line under a table of dates: which ones it holds and how current the data is.
+            const qdDatesNote = (shown, found, all) => (!qdIsDateList(all) ? "" : shown.length === 1 ? `Date: ${shown[0]}.${shown[0] === all[0] ? " That is the latest available." : ""}`
+                : `${shown.length} ${all[0].length === 7 ? "months" : "dates"}, ${shown[shown.length - 1]} to ${shown[0]}${found > shown.length ? ` (the most recent of ${found})` : ""}. Latest available: ${all[0]}.`);
             // Which TWO of {entities, metrics, periods} become the grid's rows/cols, and which ONE
             // is fixed to a single literal value — TableGPT has no axis-swap tabs to let the user
             // redirect this afterward the way the v4 sandbox does, so it has to land on a sensible
@@ -13602,16 +14987,16 @@ function applyRibbonView() {
                         if (companiesRes.unresolved.length) return decline(`Couldn't find a company matching "${companiesRes.unresolved.join('", "')}" — check the spelling?`);
 
                         const periodText = classified.periodRangeText || classified.periodText;
-                        const parsed = dtFnV4ParseCompanyPeriod(periodText || "");
-                        if (!Number.isFinite(parsed.year)) return decline(`Couldn't work out which period "${periodText || "latest"}" means.`);
+                        const periods = qdCompanyPeriods(periodText);
+                        if (!periods) return decline(`Couldn't work out which period "${periodText}" means — try "FY26", "Q2 FY27" or "last 3 years".`);
 
                         return {
                             sql: "-- live GIA.GET() formula table (ranking-resolved) — not executed",
                             tables_used: [], explanation: "",
-                            companies: companiesRes.resolved.slice(0, TABLEGPT_ENTITY_TABLE_ROW_CAP),
+                            companies: companiesRes.resolved.slice(0, QD_SCREEN_ROW_CAP),
                             metrics: resolvedMetrics.slice(0, TABLEGPT_ENTITY_TABLE_COL_CAP),
-                            period: { mode: "specific", fiscal_year: parsed.year, quarter: parsed.quarter || null },
-                            anchorIsQuarterly: !!parsed.quarter,
+                            period: { mode: "years", values: periods.slice(0, TABLEGPT_ENTITY_TABLE_COL_CAP) },
+                            anchorIsQuarterly: periods.some((p) => p.quarter),
                         };
                     }
 
@@ -13636,7 +15021,7 @@ function applyRibbonView() {
                         if (!rowRes) return null;
                         if (!rowRes.resolved.length) {
                             const subject = rowRes.unresolved.length ? rowRes.unresolved.join('", "') : metricTexts.join('", "');
-                            return decline(`Couldn't find a ${entityDef.entity} metric matching "${subject}" — check the spelling?`);
+                            return decline(`There is no industry or commodity data for "${subject}".`);
                         }
                         const cappedRowMetrics = rowRes.resolved.slice(0, TABLEGPT_ENTITY_TABLE_ROW_CAP);
 
@@ -13646,13 +15031,24 @@ function applyRibbonView() {
                         // every row-metric pair can legitimately have its own period coverage).
                         const periodsQuery = entityDef.ui_queries && entityDef.ui_queries.list_periods_for_metric;
                         if (!periodsQuery || !periodsQuery.sql) return null;
-                        const psql = periodsQuery.sql.replace(/\{\{metricId\}\}/g, `'${escapeSqlLiteral(cappedRowMetrics[0].metricId)}'`);
-                        const pdata = await runGeneratedSql(psql, null, "entity table: row-metric periods");
-                        const allPeriods = (pdata.rows || []).map((r) => String(r[0])).filter(Boolean);
+                        // Each metric has dates of its own (one daily, another weekly), so the
+                        // table takes all of them and leaves a cell blank where a metric has none.
+                        const datesOf = await Promise.all(cappedRowMetrics.map(async (m) => {
+                            const psql = periodsQuery.sql.replace(/\{\{metricId\}\}/g, `'${escapeSqlLiteral(m.metricId)}'`);
+                            const pdata = await runGeneratedSql(psql, null, "entity table: row-metric periods");
+                            return new Set((pdata.rows || []).map((r) => String(r[0])).filter(Boolean));
+                        }));
+                        const allPeriods = datesOf.length === 1 ? [...datesOf[0]] : [...new Set(datesOf.flatMap((d) => [...d]))].sort().reverse();
                         const rowSubject = `${cappedRowMetrics[0].entityName} / ${cappedRowMetrics[0].metricLabel}`;
                         if (!allPeriods.length) return decline(`Couldn't find any periods for ${rowSubject}.`);
-                        const periods = resolvePeriodRange(allPeriods, classified.periodRangeText || classified.periodText).slice(0, TABLEGPT_ENTITY_TABLE_COL_CAP);
-                        if (!periods.length) return decline(`Couldn't match "${classified.periodRangeText || classified.periodText || "latest"}" to any available period for ${rowSubject}.`);
+                        const periodText = classified.periodRangeText || classified.periodText || "";
+                        let found = resolvePeriodRange(allPeriods, periodText);
+                        if (!found.length) return decline(qdPeriodMiss(periodText, allPeriods, rowSubject));
+                        // "Latest" for several metrics: the latest date they all have, if there is one.
+                        if (found.length === 1 && found[0] === allPeriods[0]) found = [allPeriods.find((p) => datesOf.every((d) => d.has(p))) || found[0]];
+                        // Dates run down the sheet as soon as there are more of them than metrics.
+                        const datesDown = found.length > cappedRowMetrics.length && cappedRowMetrics.length <= TABLEGPT_ENTITY_TABLE_COL_CAP;
+                        const periods = found.slice(0, datesDown ? QD_SCREEN_ROW_CAP : TABLEGPT_ENTITY_TABLE_COL_CAP);
 
                         const axisValues = {
                             rowMetric: cappedRowMetrics.map((m) => ({ entity: m.entityName, metric: m.metricLabel, display: `${m.entityName} — ${m.metricLabel}` })),
@@ -13661,22 +15057,24 @@ function applyRibbonView() {
                         const rowOpts = {
                             formulaKind: "ENTITY",
                             entityType: entityDef.entity,
-                            rowsAxis: "rowMetric", colsAxis: "periods",
+                            rowsAxis: datesDown ? "periods" : "rowMetric", colsAxis: datesDown ? "rowMetric" : "periods",
                             axisValues, fixedVals: {},
                             metricPeriods: {},
                             metricLabels: new Map(),
-                            periodsAvailableForRow: null,
+                            periodsAvailableForRow: (metric, entity) => datesOf[cappedRowMetrics.findIndex((m) => m.metricLabel === metric && m.entityName === entity)] || null,
                         };
 
                         const rowNoteBits = [];
                         if (rowRes.resolved.length > cappedRowMetrics.length) rowNoteBits.push(`showing ${cappedRowMetrics.length} of ${rowRes.resolved.length} matched metrics`);
-                        if (allPeriods.length && periods.length < allPeriods.length && /last|past|recent|trailing/i.test(classified.periodRangeText || "") === false && periods.length > 1 && periods.length === TABLEGPT_ENTITY_TABLE_COL_CAP) rowNoteBits.push(`capped at ${TABLEGPT_ENTITY_TABLE_COL_CAP} periods`);
+                        if (found.length > periods.length && !qdIsDateList(allPeriods)) rowNoteBits.push(`the first ${periods.length} of ${found.length} periods`);
 
                         return {
                             sql: "", tables_used: [], explanation: "",
                             entityTableOpts: rowOpts,
-                            entityTableRowsCount: axisValues.rowMetric.length,
-                            entityTableColsCount: axisValues.periods.length,
+                            entityTableRowsCount: axisValues[rowOpts.rowsAxis].length,
+                            entityTableColsCount: axisValues[rowOpts.colsAxis].length,
+                            screenNote: qdDatesNote(periods, found.length, allPeriods),
+                            screenTitle: datesDown ? (cappedRowMetrics.length === 1 ? axisValues.rowMetric[0].display : [...new Set(cappedRowMetrics.map((m) => m.entityName))].join(", ")) : "",
                             entityTableCollapsesEntity: false, // coupled entities never collapse — there is no entities axis to collapse
                             entityTableNote: rowNoteBits.join("; "),
                         };
@@ -13727,8 +15125,9 @@ function applyRibbonView() {
                             if (!seenDynPeriods.has(p)) { seenDynPeriods.add(p); allDynPeriods.push(p); }
                         }));
                         if (!allDynPeriods.length) return decline(`Couldn't find any periods for ${matchedEntity.name}'s own dashboard metrics.`);
-                        const dynPeriods = resolvePeriodRange(allDynPeriods, classified.periodRangeText || classified.periodText).slice(0, TABLEGPT_ENTITY_TABLE_COL_CAP);
-                        if (!dynPeriods.length) return decline(`Couldn't match "${classified.periodRangeText || classified.periodText || "latest"}" to any available period for ${matchedEntity.name}.`);
+                        const dynFound = resolvePeriodRange(allDynPeriods, classified.periodRangeText || classified.periodText);
+                        const dynPeriods = dynFound.slice(0, TABLEGPT_ENTITY_TABLE_COL_CAP);
+                        if (!dynPeriods.length) return decline(qdPeriodMiss(classified.periodRangeText || classified.periodText || "latest", allDynPeriods, matchedEntity.name));
 
                         // NOT dtFnV4TgAxisAssignment — that picks axes by which one has >1 real
                         // value, which is exactly wrong here: entities is architecturally fixed at
@@ -13758,7 +15157,7 @@ function applyRibbonView() {
 
                         const dynNoteBits = [];
                         if (dynRes.resolved.length > cappedDynMetrics.length) dynNoteBits.push(`showing ${cappedDynMetrics.length} of ${dynRes.resolved.length} matched metrics`);
-                        if (allDynPeriods.length && dynPeriods.length < allDynPeriods.length && /last|past|recent|trailing/i.test(classified.periodRangeText || "") === false && dynPeriods.length > 1 && dynPeriods.length === TABLEGPT_ENTITY_TABLE_COL_CAP) dynNoteBits.push(`capped at ${TABLEGPT_ENTITY_TABLE_COL_CAP} periods`);
+                        if (dynFound.length > dynPeriods.length) dynNoteBits.push(`the first ${dynPeriods.length} of ${dynFound.length} periods`);
 
                         return {
                             sql: "", tables_used: [], explanation: "",
@@ -13790,7 +15189,7 @@ function applyRibbonView() {
                         entityRows = res.resolved;
                     }
                     if (!entityRows.length) return decline(`Couldn't find any ${entityDef.entity} matching that request.`);
-                    const cappedEntities = entityRows.slice(0, TABLEGPT_ENTITY_TABLE_ROW_CAP);
+                    const cappedEntities = entityRows.slice(0, classified.allEntities ? TABLEGPT_ENTITY_TABLE_ROW_CAP : QD_SCREEN_ROW_CAP);
 
                     // ── Metrics ──
                     const metricTexts = (classified.metricTexts && classified.metricTexts.length) ? classified.metricTexts : [classified.metricText].filter(Boolean);
@@ -13804,15 +15203,29 @@ function applyRibbonView() {
                     // per-entity union (dtFnV4GetAxisCandidates' "periods" branch, same reasoning).
                     const periodsQuery = entityDef.ui_queries && entityDef.ui_queries.list_periods_for_entity;
                     if (!periodsQuery || !periodsQuery.sql) return null;
-                    const psql = periodsQuery.sql.replace(/\{\{entityId\}\}/g, `'${escapeSqlLiteral(cappedEntities[0].id)}'`);
+                    // When the entity's name is its key (MTF), compare it as stored: MTF's own query
+                    // normalizes every one of 2.3 million rows first, takes about 10 seconds and is
+                    // cut off by the server. The name here was just read from that same column.
+                    const f = entityDef.filter;
+                    const psql = (f && f.table && f.period_expr && f.entity_key && f.entity_key.kind === "name")
+                        ? `SELECT DISTINCT ${f.period_expr} AS period FROM ${f.table} WHERE ${colRef("", f.entity_key.column)} = '${escapeSqlLiteral(cappedEntities[0].id)}' ORDER BY period DESC`
+                        : periodsQuery.sql.replace(/\{\{entityId\}\}/g, `'${escapeSqlLiteral(cappedEntities[0].id)}'`);
                     const pdata = await runGeneratedSql(psql, null, "entity table: periods");
                     const allPeriods = (pdata.rows || []).map((r) => String(r[0])).filter(Boolean);
                     if (!allPeriods.length) return decline(`Couldn't find any periods for ${cappedEntities[0].name}.`);
-                    const periods = resolvePeriodRange(allPeriods, classified.periodRangeText || classified.periodText).slice(0, TABLEGPT_ENTITY_TABLE_COL_CAP);
-                    if (!periods.length) return decline(`Couldn't match "${classified.periodRangeText || classified.periodText || "latest"}" to any available period for ${cappedEntities[0].name}.`);
+                    const periodText = classified.periodRangeText || classified.periodText || "";
+                    const found = resolvePeriodRange(allPeriods, periodText);
+                    if (!found.length) return decline(qdPeriodMiss(periodText, allPeriods, cappedEntities[0].name));
 
                     // ── Axis assignment + buildLiveFormulaGrid-compatible opts ──
-                    const { rowsAxis, colsAxis, fixedAxis } = dtFnV4TgAxisAssignment(cappedEntities.length, cappedMetrics.length, periods.length);
+                    let { rowsAxis, colsAxis, fixedAxis } = dtFnV4TgAxisAssignment(cappedEntities.length, cappedMetrics.length, found.length);
+                    // As in the "row" branch: dates run down once there are more of them.
+                    if (qdIsDateList(allPeriods) && found.length > 1 && fixedAxis !== "periods") {
+                        const other = cappedEntities.length > 1 ? "entities" : "metrics";
+                        const n = other === "entities" ? cappedEntities.length : cappedMetrics.length;
+                        if (found.length > n && n <= TABLEGPT_ENTITY_TABLE_COL_CAP) { rowsAxis = "periods"; colsAxis = other; fixedAxis = other === "entities" ? "metrics" : "entities"; }
+                    }
+                    const periods = found.slice(0, fixedAxis === "periods" ? 1 : rowsAxis === "periods" ? QD_SCREEN_ROW_CAP : TABLEGPT_ENTITY_TABLE_COL_CAP);
                     const allValues = { entities: cappedEntities.map((e) => e.name), metrics: cappedMetrics.map((m) => m.raw), periods };
                     const axisValues = {};
                     axisValues[rowsAxis] = allValues[rowsAxis];
@@ -13834,7 +15247,8 @@ function applyRibbonView() {
                     const noteBits = [];
                     if (entityRows.length > cappedEntities.length) noteBits.push(`showing ${cappedEntities.length} of ${entityRows.length} matched ${entityDef.entity.toLowerCase()}s`);
                     if (metricsRes.resolved.length > cappedMetrics.length) noteBits.push(`${cappedMetrics.length} of ${metricsRes.resolved.length} metrics`);
-                    if (allPeriods.length && periods.length < allPeriods.length && /last|past|recent|trailing/i.test(classified.periodRangeText || "") === false && periods.length > 1 && periods.length === TABLEGPT_ENTITY_TABLE_COL_CAP) noteBits.push(`capped at ${TABLEGPT_ENTITY_TABLE_COL_CAP} periods`);
+                    if (fixedAxis === "periods" && found.length > 1) noteBits.push(`only ${periods[0]}, because one table can't hold several names, several metrics and several periods: ask for one metric to see all ${found.length}`);
+                    else if (found.length > periods.length && !qdIsDateList(allPeriods)) noteBits.push(`the first ${periods.length} of ${found.length} periods`);
 
                     return {
                         sql: "", tables_used: [], explanation: "",
@@ -13848,10 +15262,14 @@ function applyRibbonView() {
                         // collapseCompany already does for the Company path.
                         entityTableCollapsesEntity: fixedAxis === "entities",
                         entityTableNote: noteBits.join("; "),
+                        screenTitle: classified.screenTitle || (rowsAxis === "periods" ? [fixedAxis === "entities" ? cappedMetrics.slice(0, 3).map((m) => m.label).join(", ") : cappedMetrics[0].label, fixedAxis === "entities" ? cappedEntities[0].name : ""].filter(Boolean).join(" · ") : ""),
+                        screenNote: classified.screenNote || (periodText ? qdDatesNote(periods, fixedAxis === "periods" ? 1 : found.length, allPeriods) : ""),
                     };
                 } catch (e) {
                     console.warn("[QueryData] entity table resolution failed:", e.message);
-                    return null;
+                    // The request WAS understood; the data just didn't load. Falling through to the
+                    // company planner from here answers "there is no such data", which is untrue.
+                    return { sql: "", tables_used: [], explanation: `Couldn't load the ${classified.entityType} data just now. Please try again in a moment.` };
                 }
             };
 
@@ -13880,6 +15298,7 @@ function applyRibbonView() {
                 // has no "matched" field at all (it isn't a classification, it's a complete
                 // answer), so the very next check would otherwise read it as unmatched and
                 // silently discard a correct answer in favor of re-running the old classifier.
+                if (entityClassified && entityClassified.screen) return entityClassified.screen;
                 if (entityClassified && entityClassified.informational) {
                     return { sql: "", tables_used: [], explanation: "", informationalAnswer: entityClassified.text };
                 }
@@ -13895,6 +15314,13 @@ function applyRibbonView() {
                 // actionable next step.
                 if (entityClassified && entityClassified.needsClarification && entityClassified.clarifyingQuestion) {
                     return { sql: "", tables_used: [], explanation: "", clarifyingQuestion: entityClassified.clarifyingQuestion };
+                }
+                // "Past 10 days" is a table however it was labelled; one cell can't hold it.
+                if (entityClassified && entityClassified.matched && entityClassified.requestShape !== "table" && (qdIsPeriodRange(entityClassified.periodText || entityClassified.periodRangeText)
+                    || (entityClassified.entityType !== "Operational" && /^\s*(in|for)?\s*(fy\s*)?(20)?\d{2}\s*$/i.test(entityClassified.periodText || "")))) {
+                    const c = entityClassified;
+                    entityClassified = { ...c, requestShape: "table", entityNameTexts: (c.entityNameTexts || []).length ? c.entityNameTexts : [c.entityNameText].filter(Boolean),
+                        metricTexts: (c.metricTexts || []).length ? c.metricTexts : [c.metricText].filter(Boolean), periodRangeText: c.periodText || c.periodRangeText };
                 }
                 const entityResult = await tryBuildEntityFormulaFromQuery(entityClassified);
                 if (entityResult) return entityResult;
@@ -14391,7 +15817,9 @@ function applyRibbonView() {
                         const formulaWriteTarget = { sheetName: block.sheetName, row: block.row, col: block.col };
                         const sheetName = await writeSingleFormulaToSheet(formula, numberFormat, formulaWriteTarget);
                         const whereText = `"${sheetName}" at ${blockAddress(formulaWriteTarget.row, formulaWriteTarget.col, 1, 1)}`;
-                        const msg = `Wrote a live formula to ${whereText}.`;
+                        // The period is always said: the series may be monthly, or older than was asked for.
+                        const { what, period } = result.entityFormula;
+                        const msg = `Wrote a live formula to ${whereText}.${period ? `\n\n${what}. Period: ${period}.` : ""}`;
                         outcome = `ENTITY FORMULA — ${msg}\n(${formula})`;
                         say(msg, "entity_formula", whereText);
                         return;
@@ -14412,11 +15840,13 @@ function applyRibbonView() {
                         const formulaWriteTarget = { sheetName: block.sheetName, row: block.row, col: block.col };
                         const grid = buildLiveFormulaGrid(result.entityTableOpts, formulaWriteTarget);
                         if (grid) {
+                            if (result.screenTitle) grid.title = result.screenTitle.slice(0, 80);
                             const singleCompanyInfo = grid.singleCompanyName ? { companyName: grid.singleCompanyName, label: grid.singleEntityLabel } : null;
                             const sheetName = await writeDownloadedTableToSheet(grid, formulaWriteTarget, singleCompanyInfo, true);
                             const whereText = `"${sheetName}" at ${blockAddress(formulaWriteTarget.row, formulaWriteTarget.col, neededRows, neededCols)}`;
                             const noteText = result.entityTableNote ? ` (${result.entityTableNote})` : "";
-                            const msg = `Wrote ${grid.rows.length} live formula row${grid.rows.length === 1 ? "" : "s"} to ${whereText}${noteText}.`;
+                            const msg = `Wrote ${grid.rows.length} live formula row${grid.rows.length === 1 ? "" : "s"} to ${whereText}${noteText}.`
+                                + (result.screenNote ? `\n\n${result.screenNote}` : "");
                             outcome = `ENTITY TABLE — ${msg}`;
                             say(msg, "entity_table", whereText);
                             return;
@@ -14450,10 +15880,12 @@ function applyRibbonView() {
                             const formulaWriteTarget = { sheetName: block.sheetName, row: block.row, col: block.col };
                             const grid = buildFormulaGrid(result, formulaWriteTarget);
                             if (grid) {
+                                if (result.screenTitle) grid.title = result.screenTitle.slice(0, 80);
                                 const singleCompanyInfo = grid.singleCompanyName ? { companyName: grid.singleCompanyName } : null;
                                 const sheetName = await writeDownloadedTableToSheet(grid, formulaWriteTarget, singleCompanyInfo, true);
                                 const whereText = `"${sheetName}" at ${blockAddress(formulaWriteTarget.row, formulaWriteTarget.col, neededRows, neededCols)}`;
-                                const msg = `Wrote ${grid.rows.length} live formula row${grid.rows.length === 1 ? "" : "s"} to ${whereText}.`;
+                                const msg = `Wrote ${grid.rows.length} live formula row${grid.rows.length === 1 ? "" : "s"} to ${whereText}.`
+                                    + (result.screenNote ? `\n\n${result.screenNote}` : "");
                                 outcome = `FORMULA TABLE — ${msg}\n(SQL would have been:\n${result.sql})`;
                                 say(msg, "formula_table", whereText);
                                 return;
@@ -15403,9 +16835,12 @@ Office.onReady(async (info) => {
         if (activeType === "sector") { handleSectorRefresh(); return; }
         if (activeType === "compare") { handleCompare(); return; }
 
-        // Company tab — financial data is always downloaded; the financial model is optional.
+        // Company tab — downloads the financial data. Ready-made financial models are loaded
+        // separately through the Financial Model picker below the company dropdown.
         const toggle = document.getElementById("dropdownToggle");
         if (!toggle.dataset.value) return;
+        const oldSheets = await confirmDownload(toggle.dataset.value, toggle.value);
+        if (!oldSheets) return;
 
         // If the workbook has an AI Financial Model built for a DIFFERENT company, downloading now
         // will overwrite Key Financials/Annual/Quarterly Data — and that model's historical cells
@@ -15421,19 +16856,6 @@ Office.onReady(async (info) => {
             await deleteExistingModel();
         }
 
-        // Financial data always downloads; also build the model if the user asked for it.
-        // NOTE: the data-source selection modal is DISABLED for now (each company has only
-        // a few sources, so making the user tick boxes isn't worth the extra step). The
-        // modal code is kept below, commented out. To re-enable, swap the block below for:
-        //     if (doModel) { openModelModal(); return; }
-        const doModel = document.getElementById("aiModelCheck").checked;
-
-        // The AI financial model is gated by a disclaimer the user must accept first.
-        if (doModel) {
-            const agreed = await showDisclaimerGate();
-            if (!agreed) return; // declined — don't download or build
-        }
-
         try {
             const currentUser = JSON.parse(localStorage.getItem("user") || "{}");
             logUsageEvent(currentUser.UserId, "download_data");
@@ -15443,11 +16865,7 @@ Office.onReady(async (info) => {
         refreshBtn.disabled = true;
         try {
             refreshBtn.textContent = "Downloading data...";
-            await handleRefresh();
-            if (doModel) {
-                refreshBtn.textContent = "Building model...";
-                await handleBuildModel(); // no selection -> all sources included
-            }
+            await handleRefresh(oldSheets);
         } catch (err) {
             console.error("Download error:", err);
         } finally {
@@ -15455,6 +16873,33 @@ Office.onReady(async (info) => {
             refreshBtn.disabled = false;
         }
     };
+
+    setupFinancialModelPicker();
+    // Before a download: asks once about everything in the workbook that it will replace or delete. Returns the sheets that
+    // are not ticked any more, { ours: [to delete], changed: [kept: the user has worked in them] }, or null for "cancel".
+    async function confirmDownload(fincode, name) {
+        const on = (id) => document.getElementById(id).checked;
+        let old = { ours: [], changed: [] };
+        try {
+            old = await qdWithExcelBusy(() => planCleanup({ financial: on("indASCheck") || on("detailedCheck"), operational: on("operationalCheck"), asReported: asReported.isTicked() }));
+        } catch (e) { console.warn("Could not look for old sheets, so none will be deleted:", e.message); }
+        const replace = await asReported.replaceText(fincode, name);
+        const remove = old.ours.length
+            ? `${old.ours.length > 1 ? "These sheets are" : "This sheet is"} from an earlier download and not ticked now, so ${old.ours.length > 1 ? "they" : "it"} will be deleted: ${old.ours.join(", ")}. Formulas that use ${old.ours.length > 1 ? "them" : "it"} will show #REF!. This can't be undone.`
+            : "";
+        if (!replace && !remove) return old;
+        const el = (id) => document.getElementById(id), modal = el("arReplaceModal");
+        el("arReplaceTitle").textContent = replace && remove ? "Replace and delete sheets?" : remove ? "Delete old sheets?" : "Replace As Reported data?";
+        el("arReplaceText").textContent = [replace, remove].filter(Boolean).join("\n\n");
+        el("arReplaceYes").textContent = replace && remove ? "Continue" : remove ? "Delete and continue" : "Replace";
+        modal.style.display = "flex";
+        return new Promise((resolve) => {
+            const done = (answer) => { modal.style.display = "none"; resolve(answer); };
+            el("arReplaceYes").onclick = () => done(old);
+            el("arReplaceNo").onclick = () => done(null);
+        });
+    }
+    const asReported = QD_DIALOG_MODE ? null : setupAsReported({ headers: gapiHeaders, warn: showWarning, busy: qdWithExcelBusy });
 
     /* --- Financial Model data-selection modal (DISABLED for now; kept for re-enabling) ---
     const modelModal = document.getElementById("modelDataModal");
@@ -15597,7 +17042,7 @@ Office.onReady(async (info) => {
         });
     }
     --- end disabled modal block --- */
-    refreshStatusBtn.onclick = () => {
+    refreshStatusBtn.onclick = async () => {
         const toggle = document.getElementById("dropdownToggle");
 
         // If dropdown is empty but we have a lastMatchedCompany, populate it
@@ -15605,10 +17050,12 @@ Office.onReady(async (info) => {
             toggle.value = lastMatchedCompany.CompName;
             toggle.dataset.value = lastMatchedCompany.fincode;
             toggle.dataset.sector = lastMatchedCompany.sector_type;
+            document.dispatchEvent(new CustomEvent("goia:company-selected"));
         }
 
         // Now call the common handler
-        handleRefresh();
+        const oldSheets = toggle.dataset.value && (await confirmDownload(toggle.dataset.value, toggle.value));
+        if (oldSheets) handleRefresh(oldSheets);
     };
 
     // ── Operational dashboard API ──
@@ -15778,6 +17225,7 @@ Office.onReady(async (info) => {
                 await context.sync();
             });
             console.log("✅ Operational data written to Excel");
+            return true;
         } catch (err) {
             console.error("❌ Error in operational refresh:", err);
             showWarning("Failed to fetch operational data. Check console for details.");
@@ -20331,7 +21779,7 @@ Return ONLY a valid JSON object — no markdown, no explanation, no code fences.
     }
 
     // Attach Refresh button
-    async function handleRefresh() {
+    async function handleRefresh(oldSheets = { ours: [], changed: [] }) { // from confirmDownload
         const toggle = document.getElementById("dropdownToggle");
         const fincode = toggle.dataset.value;
         const name = toggle.value;
@@ -20344,12 +21792,36 @@ Return ONLY a valid JSON object — no markdown, no explanation, no code fences.
         const indASChecked = document.getElementById("indASCheck").checked;
         const detailedChecked = document.getElementById("detailedCheck").checked;
         const operationalChecked = document.getElementById("operationalCheck").checked;
-        if (!indASChecked && !detailedChecked && !operationalChecked) return showWarning("Please select at least one option (IndAS, Detailed, or Operational).");
+        if (!indASChecked && !detailedChecked && !operationalChecked && !asReported.isTicked()) return showWarning("Please select at least one option (IndAS, Detailed, Operational or As Reported).");
+
+        // As Reported goes first: if its data can't be fetched, nothing else moves to the new company either, so the
+        // workbook never mixes two companies. The callers have already asked before replacing another company's data.
+        let hasReported;
+        try { hasReported = await asReported.download(fincode, name); } catch (e) {
+            console.error("As Reported failed:", e);
+            return showWarning(e.message);
+        }
 
         // Operational is independent of the IndAS/Detailed financial-statement flow below — fire
         // it in parallel rather than gating it on (or being gated by) that flow. It writes its own
         // "Operational Data" sheet and handles its own errors, so nothing more to do with it here.
-        if (operationalChecked) handleOperationalRefresh().catch(e => console.error("Operational fetch failed:", e));
+        const operationalDone = operationalChecked ? handleOperationalRefresh() : true;
+
+        // Last step, only once everything ticked has been written: the old sheets that are not ticked go.
+        const deleteOldSheets = async () => {
+            if (!(await operationalDone)) return; // it has shown its own error
+            const names = hasReported ? oldSheets.ours : [...new Set([...oldSheets.ours, "As Reported"])]; // the previous company's
+            const notes = hasReported ? [] : [`As Reported data isn't available for ${name} yet.`];
+            try {
+                const gone = names.length ? await qdWithExcelBusy(() => deleteSheets(names, asReported.record)) : [];
+                if (gone.includes("As Reported")) asReported.forget();
+            } catch (e) {
+                console.error("Could not delete old sheets:", e.message, JSON.stringify(e.debugInfo || {}));
+                notes.push(`Couldn't delete the old sheets (${names.join(", ")}). Please delete them yourself.`);
+            }
+            if (oldSheets.changed.length) notes.push(`Kept because of your own changes: ${oldSheets.changed.join(", ")}.`);
+            if (notes.length) showWarning(notes.join(" "));
+        };
 
         const modes = [];
         // The API's "IND" suffix IS the Ind-AS presentation — these two were wired the wrong way
@@ -20369,7 +21841,12 @@ Return ONLY a valid JSON object — no markdown, no explanation, no code fences.
         // now carries that preference on its own, independent of where the tables sit.
         if (indASChecked) modes.push({ label: "IndAS", suffix: "IND" });
         if (detailedChecked) modes.push({ label: "Detailed", suffix: "" });
-        if (modes.length === 0) return; // Operational-only selection — nothing else to do
+        if (modes.length === 0) { // only Operational and/or As Reported — nothing else to do
+            const first = asReported.isTicked() && asReported.sheets()[0];
+            if (first) await Excel.run(async (context) => { context.workbook.worksheets.getItem(first).activate(); await context.sync(); });
+            await deleteOldSheets();
+            return;
+        }
 
         try {
             // Key Financials — fetch once (independent of the IndAS/Detailed mode toggles below,
@@ -20624,10 +22101,11 @@ Return ONLY a valid JSON object — no markdown, no explanation, no code fences.
                 const extraSheets = [
                     "FM Summary", "FM Assumptions", "FM Operational", "FM P&L",
                     "FM Balance Sheet", "FM Capex & FCF", "FM Valuation & DCF",
-                    "Operational Data", "Financial Model", "Company Comparison"
+                    "Operational Data", "Financial Model", "Company Comparison",
+                    ...asReported.sheets()
                 ];
                 for (const s of extraSheets) {
-                    if (existingNames.includes(s)) {
+                    if (existingNames.includes(s) && !oldSheets.ours.includes(s)) {
                         sections.push({ name: s, sheet: s, marker: null });
                     }
                 }
@@ -20849,6 +22327,7 @@ Return ONLY a valid JSON object — no markdown, no explanation, no code fences.
             });
 
             console.log("✅ Data successfully written to Excel");
+            await deleteOldSheets();
 
             fetchFinancialData();
 
@@ -20980,6 +22459,7 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         renderMode();
         modeBtn.addEventListener("click", (e) => {
             e.stopPropagation();
+            byId("chatSkillsMenu")?.classList.remove("open");
             modeMenu.classList.toggle("open");
         });
         modeMenu.querySelectorAll(".chat-mode-item").forEach(item => {
@@ -21000,14 +22480,14 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
     // The one skill this add-in currently offers — a registry rather than a single hardcoded
     // name so the clarifier's own classification prompt, the dropdown below, and the active-skill
     // tooltip all read from ONE place. Adding a second skill later means adding an entry here
-    // (plus that skill's own prompt/tool-gating wiring elsewhere, the same way fmMode's already
-    // is) — this registry does not invent a generic "skill effects" dispatch system for skills
-    // that don't exist yet.
+    // (plus that skill's own prompt/tool-gating wiring elsewhere, the same way analystMode's
+    // already is) — this registry does not invent a generic "skill effects" dispatch system for
+    // skills that don't exist yet.
     const SKILLS = [
         {
-            id: "financial_model",
-            label: "Financial Model",
-            description: "Build an institutional-grade three-statement model, DCF valuation, and SOTP valuation (where it applies) for a listed Indian company.",
+            id: "financial-analyst",
+            label: "Financial Analyst",
+            description: "Work that needs an equity research analyst's judgement: valuing a company, comparing it with peers, explaining results or what drives a number, building, editing or stress-testing a forecast, financial model or valuation, or analysing the financials and figures in the workbook. Not for a simple data lookup, formatting, or a general question.",
         },
     ];
 
@@ -21038,7 +22518,10 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         renderSkillsMenu();
         skillsBtn.addEventListener("click", (e) => {
             e.stopPropagation();
-            skillsMenu.classList.toggle("open");
+            modeMenu?.classList.remove("open");
+            if (!skillsMenu.classList.toggle("open")) return;
+            const row = skillsMenu.offsetParent; // under its button, but never past the pane's right edge
+            if (row) skillsMenu.style.left = `${Math.max(0, Math.min(skillsBtn.offsetLeft, row.clientWidth - skillsMenu.offsetWidth))}px`;
         });
         skillsMenu.querySelectorAll(".chat-mode-item").forEach((item) => {
             item.addEventListener("click", () => {
@@ -22599,10 +24082,9 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
     // These three manage their own confirm-card/running-card lifecycle (see each function below),
     // the same way the old write_excel_sheet did via maybeConfirmAndWrite — everything else in
     // EXCEL_TOOL_NAMES gets the generic "Running X…" wrapper send() applies itself.
-    // review_fm_assumptions included unconditionally here even though it's only ever OFFERED on an
-    // fmMode turn (see phaseTools' own fmMode branch, further down) — this Set just says how to
-    // handle the call IF it happens; a tool that's never offered simply never reaches it.
-    const EXCEL_SELF_MANAGED_UI_TOOLS = new Set(["create_sheet", "write_cells", "fill_formula", "undo_last_change", "modify_structure", "named_ranges", "confirm_companies", "review_fm_assumptions", "prefetch_financial_data", "scaffold_sheet"]);
+    // prefetch_financial_data is included even though it's only ever OFFERED on an analystMode
+    // turn — this Set just says how to handle the call IF it happens.
+    const EXCEL_SELF_MANAGED_UI_TOOLS = new Set(["create_sheet", "write_cells", "fill_formula", "undo_last_change", "modify_structure", "named_ranges", "confirm_companies", "prefetch_financial_data", "scaffold_sheet"]);
 
     // ── The two DataGPT-loop-specific tools (single-loop, two-stage architecture) ──
     // Neither is dispatched through callTool()/EXCEL_TOOL_NAMES — both are handled directly inside
@@ -22622,108 +24104,43 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
     // gather, not merely withheld by prompt instruction, so the model cannot even attempt one.
     const GATHER_TOOLS = EXCEL_TOOLS.filter(t => ["get_workbook_overview", "read_range", "search_index", "search_workbook", "confirm_companies"].includes(t.function.name)).concat([ASK_WEBSITE_DATAGPT_TOOL, FINDINGS_READY_TOOL]);
 
-    // ═══════════════ Financial-model mode (persona-and-goal prompt, no pause) ════════════════
-    // Deliberately minimal: a persona and a goal, not a playbook. The model has full freedom to
-    // decide how to gather and structure the data itself; only presentation/formatting/formula-
-    // linkage conventions are prescribed, and even those stay terse. No checkpoint, no pause —
-    // gather and build straight through in one continuous run. Scoped to ONE turn at a time via
-    // the local `fmMode` flag computed in send() (`activeSkillId === "financial_model"`, set by
-    // the clarifier's own skill-classification step, see SKILLS/runClarifier above): ordinary
-    // chat turns never see any of this. Nothing persists across turns and nothing here touches
-    // handleBuildModel, Table Builder, or Data Wizard.
-
-    // Appended to the END of the ordinary system prompt for an fmMode turn — an ADDITION, not a
-    // replacement; everything the base prompt already establishes (company resolution, selection
-    // context, "never invent a number", house style) still applies. callCap is interpolated so
-    // this always states the SAME number the loop itself enforces (dataGptCallCount >=
-    // DATAGPT_CALL_CAP below) — no separate hardcoded figure to drift out of sync.
-    const buildFmModeAddendum = (callCap) =>
+    // ═══════════════ Financial Analyst skill ════════════════
+    // Appended to the END of the ordinary system prompt on an analystMode turn (activeSkillId
+    // === "financial-analyst", set by the clarifier's skill classification or the Skills
+    // dropdown) — an ADDITION, not a replacement; everything the base prompt establishes
+    // (company resolution, selection context, "never invent a number", house style) still
+    // applies. Ordinary chat turns never see it.
+    const ANALYST_MODE_ADDENDUM =
         `\n\n` +
-        `=== FINANCIAL MODEL MODE ===\n` +
-        `You are an intelligent, financial-grade professional analyst.\n\n` +
-        `Build an institutional-grade three-statement financial model and DCF valuation, plus a sum-of-\n` +
-        `the-parts valuation where that applies (a multi-segment company, or one with a listed or\n` +
-        `otherwise externally-held subsidiary). Use both quantitative and qualitative data:\n` +
-        `quantitative data comes through the workbook's own APIs and live formulas; use\n` +
-        `ask_website_datagpt — up to ${callCap} times, batched aggressively rather than split —\n` +
-        `to draft a question for qualitative context, or for any quantitative gap that isn't\n` +
-        `otherwise sufficient.\n\n` +
-        `HARD RULES\n` +
-        `- Every assumption you make must be stated directly in the sheet, with detailed\n` +
-        `  reasoning behind it visible right next to it (e.g. a Basis/Rationale column or an\n` +
-        `  adjacent note) — a one-line keyword is not enough, write out the actual logic. Never\n` +
-        `  leave an assumption value sitting there with no explanation of where it came from or\n` +
-        `  why that figure was chosen.\n` +
-        `- Balance sheet line items must be detailed and broken down (e.g. inventories,\n` +
-        `  receivables, payables, investments, borrowings each their own line) — never collapsed\n` +
-        `  into one or two catch-all lines.\n` +
-        `- Every decimal value: exactly 2 decimal places, never more.\n` +
-        `- Use the Indian numbering system (lakh/crore grouping) wherever it applies.\n` +
-        `- Any sheet name containing "&" or a space must be single-quoted in a cross-sheet\n` +
-        `  formula — ='P&L'!B5, never =P&L!B5 (Excel parses & as string concatenation and the\n` +
-        `  unquoted form silently breaks). P&L is this model's standard income-statement sheet\n` +
-        `  name, so this applies on every build, not just an edge case.\n\n` +
-        `Call prefetch_financial_data when you need the\n` +
-        `company snapshot, annual/quarterly P&L, balance sheet, cash flow, consensus estimates,\n` +
-        `operational KPIs and segments, shareholding, recent announcements, historical trading\n` +
-        `multiples, a same-industry comparable-peer multiples table (EV/EBITDA, P/B, P/E, Mcap —\n` +
-        `auto-selected, not something you need to name peers for), management-guidance/earnings-\n` +
-        `call sentiment (8 topics incl. guidance, with citations), a credit-rating summary, and\n` +
-        `every subsidiary/associate/JV with its % stake (Form AOC-1), in one fast call for any\n` +
-        `company. The AOC-1 data gives full standalone turnover/profit for an investee classified\n` +
-        `"Subsidiary" only — an "Associate"/"JV" (however large the stake) gives only net worth and\n` +
-        `the PARENT's own share of profit, never the investee's standalone figures; for that, or\n` +
-        `for an independently-listed investee's own market cap/multiples, call\n` +
-        `prefetch_financial_data again by THAT entity's own name. Reach for ask_website_datagpt\n` +
-        `only for what nothing above covers (macro series — GDP/CPI/repo rate/G-sec yield/USD-INR/\n` +
-        `risk premia/beta are company-agnostic, so ask once per build and reuse the answer, not\n` +
-        `once per company), a field it returned as an error, or a period showing "-"/blank — that\n` +
-        `means genuinely unavailable there too, not a\n` +
-        `formatting gap.\n\n` +
-        `Work in two passes. First, gather and arrange everything the model needs — financials,\n` +
-        `segment data, market data, macro series, corporate actions, peers, whatever applies —\n` +
-        `and decide for yourself how to structure and compute it; this is your judgment to\n` +
-        `exercise, not a checklist to follow. Only once that's genuinely done should you turn to\n` +
-        `presentation: formatting and formula-linkages across sheets.\n\n` +
-        `Two sheets are always expected, however you choose to build them: an Inputs sheet\n` +
-        `holding every raw data point and assumption you gathered, and a Checks sheet\n` +
-        `reconciling the model's own key outputs (balance sheet ties, cash ties, and any other\n` +
-        `sanity check you judge worth including) with a clear PASS/FLAG per row.\n\n` +
-        `PRESENTATION\n` +
-        `- Call scaffold_sheet for each sheet (and again for another table further down the same\n` +
-        `  sheet) before writing its numbers — it creates the formatted title band, section label,\n` +
-        `  and table header row in one call, so you only have to decide the numbers/formulas and\n` +
-        `  the cross-sheet links, not the colouring. Each statement or analysis is normally its OWN\n` +
-        `  sheet (P&L, Balance Sheet, Cash Flow, Segment Build, DCF, SOTP, Checks, ... are each\n` +
-        `  their own sheet_name) — reuse the SAME sheet_name only to add another table to that\n` +
-        `  SAME conceptual sheet (e.g. Inputs' several sections), never to combine two different\n` +
-        `  statements onto one sheet.\n` +
-        `- Before writing a formula that references another sheet's rows by number, confirm you\n` +
-        `  actually know that sheet's row layout — read its label column (e.g. read_range\n` +
-        `  "Balance Sheet!A1:A40") first if you haven't already scaffolded or read it within this\n` +
-        `  build. A wrong guessed row costs far more to fix afterward than one cheap read upfront.\n` +
-        `- Navy (#173760) title bands, white bold text, linking back to wherever the user lands\n` +
-        `  first.\n` +
-        `- Text colour: blue (#1155CC) for a hard-coded input, black for a same-sheet formula,\n` +
-        `  green (#38761D) for a formula linking another sheet. Yellow fill (#FFF2CC) on key\n` +
-        `  assumptions.\n` +
-        `- named_ranges for headline figures (price, shares, WACC, value per share, ...) so other\n` +
-        `  sheets reference them by name, not by retyping. Define them all in ONE call via its\n` +
-        `  items array, not one call per name.\n` +
-        `- set_tab_color (modify_structure) to group sheets by kind; conditional_format to flag\n` +
-        `  errors, negative upside, or out-of-range results; data_validation on manual/assumption\n` +
-        `  cells; print_setup and autofit on every sheet before considering it done.\n` +
-        `- A sensitivity/two-way grid is DATA, not a header table — scaffold_sheet only formats the\n` +
-        `  grid's own row/column labels, never the numeric body. Color-scale the grid's VALUE cells\n` +
-        `  yourself with conditional_format (type:\"color_scale\") once they're written, every time.\n` +
-        `- Call recalculate_and_check and audit_workbook before reporting back, and fix anything\n` +
-        `  either flags.\n\n` +
-        `Report back with the value-per-share range (and SOTP value, if built), the assumptions\n` +
-        `that move value most, and anything unresolved or worth the user's attention.\n` +
-        `=== END FINANCIAL MODEL MODE ===`;
+        `=== FINANCIAL ANALYST MODE ===\n` +
+        `You are an experienced equity research analyst. Work the way a good analyst does, whatever the\n` +
+        `request: valuing a company, comparing peers, explaining a result, stress-testing a forecast,\n` +
+        `building or reshaping a table, or answering a question about the numbers in front of you.\n\n` +
+        `Reason like an analyst\n` +
+        `- Start from the numbers available: the workbook, the GoIndia data tools, and the research\n` +
+        `  service. Know what each figure means, its period and its units before you use it.\n` +
+        `- Look for what drives the answer, not just the answer: growth, margins, capital intensity,\n` +
+        `  balance-sheet strength, valuation relative to history and peers.\n` +
+        `- Separate fact from judgement. State every assumption and why you made it, and say what would\n` +
+        `  change your view.\n` +
+        `- If the data is missing or contradicts itself, say so rather than filling the gap.\n\n` +
+        `Edit like an analyst\n` +
+        `- Before changing anything, read how the sheet is laid out and what links to the cells you'll\n` +
+        `  touch. Never guess a row or column.\n` +
+        `- Keep work live and traceable: inputs drive formulas, formulas reference their sources, and a\n` +
+        `  calculated cell is never overwritten with a typed number. Change the driver, not the output.\n` +
+        `- Follow the workbook's existing conventions; where there are none, use blue text for hard-coded\n` +
+        `  inputs, black for same-sheet formulas, green for cross-sheet links, and navy title bands.\n` +
+        `- After edits that touch formulas, recalculate and check for errors, then say what changed and\n` +
+        `  what it moved.\n\n` +
+        `Answer like an analyst\n` +
+        `- Lead with the conclusion, then the evidence behind it, then the risks and open questions.\n` +
+        `- Use specific figures with their period and units, in Indian numbering where it applies.\n` +
+        `- Be concise and decisive; a clear view with its reasoning beats a neutral summary.\n` +
+        `=== END FINANCIAL ANALYST MODE ===`;
 
-    // Direct-fetch pre-fetch tool — gather-stage-only, offered ONLY on an fmMode turn (see
-    // phaseTools' own fmMode branch below), never on an ordinary question. Calls
+    // Direct-fetch tool — gather-stage-only, offered ONLY on an analystMode turn (see
+    // phaseTools' own analystMode branch below), never on an ordinary question. Calls
     // fetchFmDataPack() (a plain top-level helper, defined near fetchBasicInfo/fetchKeyFinancials
     // further up the file) against the SAME api.goindiastocks.com backend ask_website_datagpt
     // itself asks on the user's behalf — just without that natural-language round trip, so it's
@@ -22734,7 +24151,7 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         type: "function",
         function: {
             name: "prefetch_financial_data",
-            description: "Fetch a listed Indian company's structured financial-model inputs directly — company snapshot, annual/quarterly P&L, balance sheet, cash flow, consensus estimates, operational KPIs and segments, shareholding, recent exchange announcements, and historical trading multiples — in one fast call, at no cost to the user's balance. Call this FIRST for the company the model is for, before reaching for ask_website_datagpt. Each field comes back either as data or as {error: ...} if that specific category couldn't be fetched — fall back to ask_website_datagpt only for a field that errored, or for something this tool doesn't cover at all (macro series, management guidance, SOTP peer/subsidiary-prospectus research).",
+            description: "Fetch a listed Indian company's structured financial data directly — company snapshot, annual/quarterly P&L, balance sheet, cash flow, consensus estimates, operational KPIs and segments, recent exchange announcements, historical trading multiples, a same-industry comparable-peer multiples table, management-guidance/earnings-call sentiment, a structured guidance-statement history (precise figures/outcomes, complementing the sentiment summary), a credit-rating summary, broker-report summaries (recommendation/target price/upside with the reasoning behind each), 5-year equity beta (raw and Bloomberg-adjusted), and every subsidiary/associate/JV with its % stake (Form AOC-1) — in one fast call, at no cost to the user's balance. Use it before ask_website_datagpt whenever you need a company's financials, peers, guidance or valuation history — for the company in question or a peer. Each field comes back either as data or as {error: ...} if that specific category couldn't be fetched — fall back to ask_website_datagpt only for a field that errored, or for something this tool doesn't cover at all (macro series, or a standalone valuation for ONE named subsidiary rather than its stake %/classification).",
             parameters: {
                 type: "object",
                 properties: {
@@ -22745,224 +24162,10 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         },
     };
 
-    // The checkpoint tool itself — gather-stage-only, offered ONLY on an fmMode turn (see
-    // phaseTools' own fmMode branch below), never on an ordinary question. Carries the FULL driver
-    // table as structured arguments (not prose) so the modal can render it faithfully and the
-    // user's free-text edit can be matched back against a specific driver's own "key" — matches
-    // the plan's Architecture decision 4 ("show every single computed assumption, not just the
-    // yellow ones") and its own note that the free-text input must be able to name ANY row, not
-    // just a highlighted one.
-    const REVIEW_FM_ASSUMPTIONS_TOOL = {
-        type: "function",
-        function: {
-            name: "review_fm_assumptions",
-            description: "Show the user the full set of financial-model assumptions you've computed, and pause for them to confirm or request changes before anything is built. This is a HARD gate — call it once every assumption is set, before doing anything else. You MUST include every single computed driver, not a shortlist of the most important ones.",
-            parameters: {
-                type: "object",
-                properties: {
-                    company_name: { type: "string", description: "The company this model is for, as the user would recognise it." },
-                    drivers: {
-                        type: "array",
-                        description: "EVERY computed assumption driver — per-segment revenue growth/margins, eliminations, capex, borrowings, tax rate, NCI share, payout, working-capital days, cost-of-capital inputs, terminal items, and anything else you set a value for. Not a shortlist — every driver you computed must appear here.",
-                        items: {
-                            type: "object",
-                            properties: {
-                                key: { type: "string", description: "A short, stable identifier so a later free-text edit can name this exact driver, e.g. \"oil_gas_revenue_growth\"." },
-                                label: { type: "string", description: "Human-readable name, e.g. \"Oil & Gas revenue growth\"." },
-                                segment: { type: "string", description: "Which segment this belongs to, if any — omit for a company-wide/scalar driver." },
-                                unit: { type: "string", enum: ["percent", "currency", "days", "ratio", "years", "text"] },
-                                values_by_year: { type: "object", description: "Forecast-year label -> value, e.g. {\"FY27E\": 0.08, \"FY28E\": 0.07}. For a scalar (not per-year), use a single key, e.g. {\"value\": 0.0677}." },
-                                tier: { type: "integer", description: "0-6, per the evidence-tier table (0 = manual input, 1 = reported fact, 2 = derived, 3 = guidance/consensus, 4 = qualitative, 5 = governance judgement, 6 = sector/macro bound)." },
-                                evidence: { type: "string", description: "The real evidence this was argued from, with numbers quoted — not a vague justification." },
-                                reasoning: { type: "string", description: "One line on why this specific value was chosen." },
-                                key_lever: { type: "boolean", description: "True for the 5-8 drivers that move value the most. Purely a display emphasis — every other driver must still be included and is just as editable." },
-                            },
-                            required: ["key", "label", "unit", "values_by_year", "tier", "evidence", "reasoning"],
-                        },
-                    },
-                    reasonableness: { type: "string", description: "The reasonableness block — reported vs. implied remaining-period growth, model vs. consensus, and similar sanity checks, in plain language." },
-                    conflicts: { type: "array", items: { type: "string" }, description: "The conflicting-evidence list — guidance vs. actuals, stale data, basis differences, low-confidence segments. Empty array if there are none." },
-                    tier0_inputs: {
-                        type: "array",
-                        description: "Every Tier 0 (manual, not-in-GoIndia-Data) input, with its default, reason, and as-of date.",
-                        items: {
-                            type: "object",
-                            properties: {
-                                key: { type: "string" }, label: { type: "string" },
-                                value: { type: "string", description: "The value as a display string, e.g. \"6.77%\"." },
-                                reason: { type: "string" }, as_of: { type: "string" },
-                            },
-                            required: ["key", "label", "value", "reason"],
-                        },
-                    },
-                    sotp: {
-                        type: "object",
-                        description: "Only when a sum-of-the-parts valuation applies — omit entirely for a single-segment company.",
-                        properties: {
-                            segments: {
-                                type: "array",
-                                items: {
-                                    type: "object",
-                                    properties: {
-                                        segment: { type: "string" }, method: { type: "string" },
-                                        peers: { type: "string", description: "The peer set, as a plain comma-separated list." },
-                                        median_multiple: { type: "string" }, growth_adjustment: { type: "string" },
-                                        stake: { type: "string" }, stake_verified: { type: "boolean" },
-                                    },
-                                    required: ["segment", "method"],
-                                },
-                            },
-                            holding_discount: { type: "string" },
-                            new_energy_treatment: { type: "string", description: "How any pre-revenue/new-venture businesses are treated, if relevant." },
-                        },
-                    },
-                },
-                required: ["company_name", "drivers", "reasonableness", "conflicts", "tier0_inputs"],
-            },
-        },
-    };
-
-    // Formats one driver's value for display, per its own declared unit — the model may send
-    // either a raw number (0.08) or an already-formatted string ("8.0%"); a string passes through
-    // untouched (the model gets to pick the precision), a number gets a sensible default per unit.
-    const fmFormatDriverValue = (value, unit) => {
-        if (typeof value === "string") return value;
-        if (typeof value !== "number" || !Number.isFinite(value)) return String(value ?? "—");
-        if (unit === "percent") return `${(value * 100).toFixed(1)}%`;
-        if (unit === "currency") return value.toLocaleString("en-IN");
-        if (unit === "days") return `${value.toFixed(0)} days`;
-        if (unit === "ratio") return `${value.toFixed(2)}x`;
-        return String(value);
-    };
-    const fmFormatValuesByYear = (valuesByYear, unit) => {
-        if (!valuesByYear || typeof valuesByYear !== "object") return "—";
-        const keys = Object.keys(valuesByYear);
-        if (!keys.length) return "—";
-        if (keys.length === 1 && keys[0] === "value") return fmFormatDriverValue(valuesByYear.value, unit);
-        return keys.map((k) => `${escapeHtml(k)}: ${fmFormatDriverValue(valuesByYear[k], unit)}`).join(", ");
-    };
-
-    // Builds the #fmCheckpointBody markup from review_fm_assumptions' own structured arguments —
-    // nothing here invents or reformats a NUMBER, only lays out exactly what the model sent. Every
-    // driver is shown (see the plan's own Architecture decision 4 — "show every single computed
-    // assumption, not just the yellow ones"); key_lever:true only adds visual emphasis, never
-    // gates visibility.
-    function renderFmCheckpointHtml(args) {
-        const parts = [];
-
-        if (args.reasonableness) {
-            parts.push(`<div class="fm-section"><div class="fm-section-title">Reasonableness</div><div class="fm-reasonableness">${escapeHtml(String(args.reasonableness))}</div></div>`);
-        }
-
-        const conflicts = Array.isArray(args.conflicts) ? args.conflicts.filter(Boolean) : [];
-        if (conflicts.length) {
-            parts.push(`<div class="fm-section"><div class="fm-section-title">Conflicting evidence</div><div class="fm-conflicts"><ul>${conflicts.map((c) => `<li>${escapeHtml(String(c))}</li>`).join("")}</ul></div></div>`);
-        }
-
-        const tier0 = Array.isArray(args.tier0_inputs) ? args.tier0_inputs : [];
-        if (tier0.length) {
-            const rows = tier0.map((t) =>
-                `<tr><td>${escapeHtml(String(t.label || t.key || ""))}</td><td>${escapeHtml(String(t.value ?? ""))}</td><td>${escapeHtml(String(t.reason || ""))}</td><td>${escapeHtml(String(t.as_of || "—"))}</td></tr>`
-            ).join("");
-            parts.push(`<div class="fm-section"><div class="fm-section-title">Tier 0 — manual inputs</div><table class="fm-tier0-table"><thead><tr><th>Input</th><th>Value</th><th>Reason</th><th>As of</th></tr></thead><tbody>${rows}</tbody></table></div>`);
-        }
-
-        const drivers = Array.isArray(args.drivers) ? args.drivers : [];
-        if (drivers.length) {
-            // Groups by segment in first-seen order, with every segment-less (scalar/company-wide)
-            // driver collected into one group shown LAST — segment build assumptions read first,
-            // cross-segment scalars (WACC inputs, terminal growth, …) read as a wrap-up after.
-            const groups = new Map();
-            const scalarKey = "__scalar__";
-            drivers.forEach((d) => {
-                const g = d.segment ? String(d.segment) : scalarKey;
-                if (!groups.has(g)) groups.set(g, []);
-                groups.get(g).push(d);
-            });
-            const orderedGroups = [...groups.keys()].filter((g) => g !== scalarKey);
-            if (groups.has(scalarKey)) orderedGroups.push(scalarKey);
-            const rows = [];
-            orderedGroups.forEach((g) => {
-                rows.push(`<tr class="fm-driver-segment-header"><td colspan="5">${g === scalarKey ? "Company-wide / scalars" : escapeHtml(g)}</td></tr>`);
-                groups.get(g).forEach((d) => {
-                    const cls = d.key_lever ? ' class="fm-key-lever"' : "";
-                    rows.push(
-                        `<tr${cls} data-fm-driver-key="${escapeHtml(String(d.key || ""))}">` +
-                        `<td>${d.key_lever ? "★ " : ""}${escapeHtml(String(d.label || d.key || ""))}</td>` +
-                        `<td>${fmFormatValuesByYear(d.values_by_year, d.unit)}</td>` +
-                        `<td><span class="fm-tier-badge">T${Number.isFinite(d.tier) ? d.tier : "?"}</span></td>` +
-                        `<td>${escapeHtml(String(d.evidence || ""))}</td>` +
-                        `<td>${escapeHtml(String(d.reasoning || ""))}</td>` +
-                        `</tr>`
-                    );
-                });
-            });
-            parts.push(`<div class="fm-section"><div class="fm-section-title">Assumptions (${drivers.length} driver${drivers.length === 1 ? "" : "s"} — ★ = moves value most)</div><table class="fm-drivers-table"><thead><tr><th>Driver</th><th>Value(s)</th><th>Tier</th><th>Evidence</th><th>Reasoning</th></tr></thead><tbody>${rows.join("")}</tbody></table></div>`);
-        }
-
-        if (args.sotp && typeof args.sotp === "object") {
-            const segs = Array.isArray(args.sotp.segments) ? args.sotp.segments : [];
-            const segRows = segs.map((s) =>
-                `<tr><td>${escapeHtml(String(s.segment || ""))}</td><td>${escapeHtml(String(s.method || ""))}</td>` +
-                `<td>${escapeHtml(String(s.peers || "—"))}</td><td>${escapeHtml(String(s.median_multiple || "—"))}</td>` +
-                `<td>${escapeHtml(String(s.growth_adjustment || "—"))}</td><td>${escapeHtml(String(s.stake || "—"))}</td>` +
-                `<td>${s.stake_verified ? "Yes" : '<span class="fm-sotp-verified-no">No — unverified</span>'}</td></tr>`
-            ).join("");
-            const extra = [];
-            if (args.sotp.holding_discount) extra.push(`<div>Holding discount: ${escapeHtml(String(args.sotp.holding_discount))}</div>`);
-            if (args.sotp.new_energy_treatment) extra.push(`<div>New/pre-revenue businesses: ${escapeHtml(String(args.sotp.new_energy_treatment))}</div>`);
-            parts.push(
-                `<div class="fm-section"><div class="fm-section-title">Sum-of-the-parts</div>` +
-                (segRows ? `<table class="fm-sotp-table"><thead><tr><th>Segment</th><th>Method</th><th>Peers</th><th>Median multiple</th><th>Growth adj.</th><th>Stake</th><th>Verified</th></tr></thead><tbody>${segRows}</tbody></table>` : "") +
-                (extra.length ? `<div class="fm-reasonableness" style="margin-top:8px;">${extra.join("")}</div>` : "") +
-                `</div>`
-            );
-        }
-
-        return parts.join("") || `<div class="fm-reasonableness">(nothing to show)</div>`;
-    }
-
-    // Shows the checkpoint modal and resolves once the user acts — EITHER confirms as-is
-    // (textarea left blank) or submits a free-text edit request. Resolves, never rejects, same
-    // convention as addCompanyConfirmCard/showDisclaimerGate. Each call is a fresh show/hide cycle
-    // — the model re-calls review_fm_assumptions (with a revised driver list) for another round
-    // rather than this function looping internally, so onclick handlers are cleared and
-    // re-attached every time to avoid stacking duplicate listeners across rounds.
-    function showFmCheckpointModal(args) {
-        return new Promise((resolve) => {
-            const modal = document.getElementById("fmCheckpointModal");
-            const companyEl = document.getElementById("fmCheckpointCompany");
-            const bodyEl = document.getElementById("fmCheckpointBody");
-            const editInput = document.getElementById("fmCheckpointEditInput");
-            const submitBtn = document.getElementById("fmCheckpointSubmit");
-            if (!modal || !bodyEl || !editInput || !submitBtn) { resolve({ confirmed: true, edit_request: null }); return; } // markup missing — don't block the turn
-            if (companyEl) companyEl.textContent = String(args.company_name || "—");
-            bodyEl.innerHTML = renderFmCheckpointHtml(args);
-            editInput.value = "";
-            const updateButtonLabel = () => { submitBtn.textContent = editInput.value.trim() ? "Send this change" : "Confirm — build the model"; };
-            updateButtonLabel();
-            const done = () => {
-                const typed = editInput.value.trim();
-                modal.style.display = "none";
-                editInput.oninput = null; submitBtn.onclick = null; modal.onclick = null;
-                resolve({ confirmed: !typed, edit_request: typed || null });
-            };
-            editInput.oninput = updateButtonLabel;
-            submitBtn.onclick = done;
-            // Deliberately NO backdrop-click-to-dismiss here (unlike showDisclaimerGate) — this is
-            // a hard gate the plan explicitly calls out as stricter than the softer confirm-card
-            // pattern; an accidental outside click must never silently count as "confirmed".
-            modal.style.display = "flex";
-            bodyEl.scrollTop = 0;
-        });
-    }
-
-    // Tool handler for prefetch_financial_data — added to EXCEL_SELF_MANAGED_UI_TOOLS below (same
-    // mechanism review_fm_assumptions uses to be reachable despite never being part of
-    // EXCEL_TOOLS/EXCEL_TOOL_NAMES) even though it has no custom modal — it just needs its own
-    // "Running…" card instead of the generic one send()'s EXCEL_TOOL_NAMES branch would otherwise
-    // render, since this tool was never added to EXCEL_TOOLS itself (adding it there would offer
-    // it on every ordinary chat turn's write stage too, not just fmMode's gather stage).
+    // Tool handler for prefetch_financial_data — in EXCEL_SELF_MANAGED_UI_TOOLS (reachable
+    // despite never being part of EXCEL_TOOLS/EXCEL_TOOL_NAMES) so it gets its own "Fetching…"
+    // card instead of the generic one. Kept out of EXCEL_TOOLS itself, since that would offer it
+    // on every ordinary chat turn's write stage too, not just an analyst gather stage.
     async function toolPrefetchFinancialData(args) {
         const companyName = String(args.company_name || "").trim();
         if (!companyName) return { error: "company_name is required" };
@@ -22975,21 +24178,6 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
             await settleCard(card, "err", "✕");
             return { error: String(e.message || e) };
         }
-    }
-
-    // Tool handler for review_fm_assumptions — added to EXCEL_SELF_MANAGED_UI_TOOLS below (same
-    // pattern as confirm_companies) since it renders its own modal rather than the generic
-    // "Running X…" card.
-    async function toolReviewFmAssumptions(args) {
-        if (!Array.isArray(args.drivers) || !args.drivers.length) return { error: "drivers must be a non-empty array — every computed assumption, not a shortlist" };
-        const decision = await showFmCheckpointModal(args);
-        // Phase 3: the confirmed branch now tells the model to proceed — call findings_ready and
-        // build the hidden ground-truth sheet (see buildFmModeAddendum's own BUILDING section for
-        // exactly how). Phase 4's final presentation sheets still don't exist, so the model is
-        // separately told there not to present the ground-truth sheet itself as a finished model.
-        return decision.confirmed
-            ? { confirmed: true, message: "The user confirmed every assumption with no changes. Call findings_ready now, then build the hidden ground-truth sheet exactly as instructed in the BUILDING section above." }
-            : { confirmed: false, edit_request: decision.edit_request, message: "The user requested a change before confirming — see edit_request. Revise the named driver(s), recompute anything downstream, and call review_fm_assumptions again with the FULL updated driver list." };
     }
 
     // ── Whole-workbook skeleton (input to the planner and to the Excel loop) ──
@@ -25413,7 +26601,6 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 );
                 return { confirmed, removed: list.filter(x => !confirmed.includes(x)) };
             }
-            case "review_fm_assumptions": return toolReviewFmAssumptions(args);
             case "prefetch_financial_data": return toolPrefetchFinancialData(args);
             case "get_workbook_overview": return toolWorkbookOverview({ sheet: args.sheet_name });
             case "read_range": return toolReadRange(args);
@@ -25545,20 +26732,15 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 // rather than a separate one, and resolves fresh every turn rather than
                 // caching/pinning a skill/company across turns (see the removed primaryCo/
                 // autoPinCompany note elsewhere in this file for why a stale pin is the wrong
-                // shape here). send()'s own skill-resolution step and auto-prefetch step below
-                // use these fields. Always included now (not gated behind an already-known
-                // fmMode) — deciding WHICH skill applies, if any, is this call's own job each
-                // turn; there is nothing to gate it behind any more.
+                // shape here). send()'s own skill-resolution step uses this field. Always
+                // included — deciding WHICH skill applies, if any, is this call's own job each
+                // turn.
                 const skillInstruction =
                     `\n\nAlso check whether one of these SKILLS applies to this request:\n` +
                     SKILLS.map((s) => `- "${s.id}": ${s.description}`).join("\n") +
                     `\nInclude the best match as "skill" in your JSON reply (its id exactly as\n` +
-                    `given), or "none" if none apply. If a skill applies, also resolve which\n` +
-                    `COMPANY it's for, from the message and the conversation history below — in\n` +
-                    `the form the user would recognise it (e.g. "Reliance Industries"), not a\n` +
-                    `ticker or fincode. Include it as "company" in your JSON reply; use null if\n` +
-                    `you genuinely cannot tell.`;
-                const skillSchema = `, "skill": "...", "company": "..."`;
+                    `given), or "none" if none apply.`;
+                const skillSchema = `, "skill": "..."`;
                 const clarMessages = [
                     {
                         role: "system",
@@ -25630,7 +26812,7 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 // model returning a garbage/hallucinated id is treated as "none", same as an
                 // explicit "none" would be.
                 const resolvedSkill = SKILLS.some((s) => s.id === parsed.skill) ? parsed.skill : null;
-                return { ask: shouldAsk, question: parsed.question, options: parsed.options, cost: clarCost, skill: resolvedSkill, company: parsed.company || null };
+                return { ask: shouldAsk, question: parsed.question, options: parsed.options, cost: clarCost, skill: resolvedSkill };
             } catch (e) {
                 return null;
             }
@@ -25650,11 +26832,6 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
         const selectionPromise = getCurrentSelectionContextSafe();
         const clarifierPromise = skipClarifierOnce ? null : runClarifier(wbPromise, selectionPromise);
 
-        // Set below, once the clarifier resolves without asking — fires fetchFmDataPack right
-        // away (don't await it here) so it runs alongside the rest of this turn's own setup work,
-        // only actually awaited where prefetchedDataBlock is built further down. Resolved FRESH
-        // every turn, never cached/pinned across turns — see runClarifier's own comment on why.
-        let fmPrefetchPromise = null;
         if (clarifierPromise) {
             const clarifierResult = await clarifierPromise;
             if (clarifierResult && clarifierResult.ask && clarifierResult.question) {
@@ -25680,16 +26857,11 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 activeSkillId = clarifierResult.skill;
                 renderSkillsMenu();
             }
-            if (activeSkillId === "financial_model" && clarifierResult && clarifierResult.company) {
-                console.log(`[Chat] 📦 auto-prefetch fired for "${clarifierResult.company}" (prefetch_financial_data, no model tool call)`);
-                fmPrefetchPromise = fetchFmDataPack(clarifierResult.company);
-            }
         }
         skipClarifierOnce = false;
-        // Financial-model mode — derived from the skill the clarifier above just resolved (or
-        // left as whatever the user last picked, if it didn't change this turn). See SKILLS'
-        // own comment for why this isn't a dedicated toggle any more.
-        const fmMode = activeSkillId === "financial_model";
+        // Financial Analyst skill — derived from the skill the clarifier above just resolved (or
+        // left as whatever the user last picked, if it didn't change this turn).
+        const analystMode = activeSkillId === "financial-analyst";
         // Summed across every OpenRouter call this question takes — the clarifier above included,
         // plus every tool-calling round trip, plus the forced-final-answer fallback if it fires —
         // deducted from the wallet and logged once the full answer is in, see deductChatCost near
@@ -25724,21 +26896,11 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
             // pin bought less than it cost). The model resolves who's being discussed from the
             // conversation directly, exactly like a person reading the same thread would.
             const contextNote =
-                "if the conversation history below names or clearly discusses one, that company is what the user means; resolve it by name and proceed, the same as if it had been typed in this very message. Only ask the user to name a company if the conversation genuinely gives you nothing to go on." +
+                "Resolve the company from the latest request and conversation context; ask for its name only when it cannot reasonably be inferred. Only the latest user message is the live request. Treat earlier messages as context, not as unfinished tasks to resume." +
                 (compareCo ? ` A second company has been explicitly added to compare against: ${compareCo.name} (fincode ${compareCo.fincode}, sector ${compareCo.sector || "unknown"}).` : "");
 
-            // "This table"/"this data"/"these numbers"/"this sheet" resolves from the LIVE selection
-            // FIRST, even when a completely different table was what the last few messages were
-            // about — the opposite priority order from contextNote's own company resolution (where
-            // conversation history is consulted directly, with no live-selection check first), and
-            // deliberately so: the user just clicked/selected something before typing this message,
-            // which is exactly the signal that they mean THAT table now, not whatever was on screen a
-            // few turns ago. Conversation history is the FALLBACK here, used only when there's no
-            // current selection worth noting at all (see CURRENT SELECTION below — a blank single
-            // cell doesn't count, same as everywhere else this selection is used) or the selected
-            // cell(s) don't actually sit in or next to any table.
             const tableContextNote =
-                "When the user refers to \"this table\" (or \"this data\"/\"these numbers\"/\"this sheet\"), that means the table surrounding the CURRENT SELECTION below, if there is one — NOT a table discussed earlier in this conversation, even if a different one was the subject of the last few messages. This holds EVEN WHEN the most recent message is your own prior turn reporting exactly where you just wrote something (e.g. \"Wrote 4 live formula rows to 'Sheet3' at A1:D7\") — that sentence describes what THAT PAST action did, it is not a standing claim about what \"this table\" now means; a concrete, specific-sounding range stated a moment ago is not more current than the CURRENT SELECTION itself (confirmed live: \"format this table neatly\" with a genuinely different range selected formatted the OLD range from the prior turn's own outcome message instead). The selection itself may only be one cell or a small range inside a larger table; expand outward (read_range on the area around it, or the workbook snapshot/search_index) to find that table's real boundaries rather than treating only the exact selected cell(s) as \"the table\". Only fall back to a table named or discussed earlier in the conversation when there is no current selection worth noting below, or the selected cell(s) don't sit in or next to any table at all.";
+                "When the user refers to \"this table\", \"this data\" or \"this sheet\", use the table surrounding the CURRENT SELECTION below. Expand beyond the selected cells when necessary to identify the table's boundaries. The current selection takes precedence over ranges or tables mentioned in earlier messages. Only fall back to earlier conversation context when there is no relevant current selection.";
 
             // Short notes on earlier turns that have left the 8-message window: what was asked and done.
             const notes = sessionNotes(bookName, { maxNotes: 5, maxChars: 1500 });
@@ -25761,152 +26923,61 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 : "";
             console.log(selection ? `[Chat] 🖱 current selection: ${selection.address} (${selection.rows}x${selection.cols})${selection.text ? "" : " — too large to include values"}` : "[Chat] 🖱 current selection: (none worth noting)");
 
-            // Auto-run, not prompt-instructed — see the plan this implements: fmMode's own prompt
-            // used to just TELL the model to call prefetch_financial_data; relying on that alone
-            // meant a real run sometimes re-asked ask_website_datagpt for data already fetched.
-            // The clarifier above already resolved a company name (fmMode-only field) BEFORE this
-            // point; fmPrefetchPromise was fired right after, so by now it's likely done or close.
-            // Resolved fresh THIS turn only — never cached across turns, same reasoning as the
-            // removed primaryCo/autoPinCompany pattern elsewhere in this file.
-            let prefetchedDataBlock = "";
-            if (fmPrefetchPromise) {
-                const pack = await fmPrefetchPromise;
-                console.log(pack && pack.error
-                    ? `[Chat] 📦 auto-prefetch FAILED: ${pack.error}`
-                    : `[Chat] 📦 auto-prefetch OK for "${pack.company_name}" (fincode ${pack.fincode}) — ${JSON.stringify(pack).length} chars`);
-                prefetchedDataBlock = pack && pack.error
-                    ? `\n\n=== PREFETCHED FINANCIAL DATA — FAILED (${pack.error}) — gather this company's\n` +
-                      `own data yourself (prefetch_financial_data or ask_website_datagpt). ===`
-                    : `\n\n=== PREFETCHED FINANCIAL DATA — already fetched for ${pack.company_name || "this company"},\n` +
-                      `no cost to the user's balance. Do NOT call prefetch_financial_data again for this SAME\n` +
-                      `company — call it only for a DIFFERENT company (e.g. an SOTP peer). Any field below\n` +
-                      `showing {"error": ...} genuinely failed — gather just that one via ask_website_datagpt. ===\n` +
-                      `${JSON.stringify(pack)}\n=== END PREFETCHED FINANCIAL DATA ===`;
-            }
-
             // Hoisted above `system` (rather than declared down by the loop, where it used to live)
             // purely so the base prompt's own "You can ask up to N times" line below can state the
             // SAME number the loop actually enforces — one source of truth, no separate hardcoded
-            // figure to drift out of sync. fmMode-scoped per the financial-model plan's own
-            // Architecture decision 7: ordinary chat keeps the original 3; a financial-model turn
-            // (fmMode) needs far more calls to cover its own gather list. Raised again in Phase 5
-            // (15 -> 20) for SOTP's own extra gather (peer snapshots per segment, a subsidiary
-            // prospectus) — still a placeholder pending a real run's actual call count, same as
-            // MAX_TOOL_ITERS below.
-            const DATAGPT_CALL_CAP = fmMode ? 20 : 3;
+            // figure to drift out of sync. Ordinary chat keeps 3; an analyst turn gets a little more
+            // room for the research a multi-step analysis can need.
+            const DATAGPT_CALL_CAP = analystMode ? 5 : 3;
             const system =
-                `You are GoIndiaStocks' intelligent Financial+Excel AI chat assistant inside Excel. You help the user look up company data\n` +
-                `and work with their spreadsheet, including building financial projections. When you are dealing with financial data, hold yourself to the standard a careful financial analyst would: every number traceable, every assumption justified.. ${contextNote} ${tableContextNote}\n\n` +
-                `Only the LAST user message below is the live request — answer that one.\n` +
-                `Earlier messages are past context only, even one that looks unanswered\n` +
-                `(e.g. the user stopped it partway) — never resume or retry an earlier one\n` +
-                `on your own.\n\n` +
-                `You work in two stages.\n\n` +
-                `Stage 1 — Gather: find the data needed to answer the question.\n` +
-                `- Use the tools provided to gather what you need, from the workbook's\n` +
-                `  index, earlier conversation notes, or the website's research tool.\n` +
-                `- Check the open workbook snapshot (using search_index tool) and earlier notes first — the answer may\n` +
-                `  already be there. If not, ask the website's research tool.\n` +
-                `- If something is missing, frame a question to the website's research\n` +
-                `  tool that asks for only the missing data.\n` +
-                `- Name companies the way the user did. If they didn't name one, infer it\n` +
-                `  from earlier conversation.\n` +
-                `- You can ask the website up to ${DATAGPT_CALL_CAP} times. If you still don't have\n` +
-                `  everything after that, say clearly what's missing.\n` +
-                `- Once the research tool has given you a direct, successful answer to\n` +
-                `  what you asked, don't spend another call re-verifying it just because\n` +
-                `  a figure looks surprising, or lower/higher than you expected — real\n` +
-                `  company financials often look exactly like that, and the research\n` +
-                `  tool has already done the lookup. Only ask again if the result itself\n` +
-                `  says there's a problem (an error, a stated caveat) or the numbers are\n` +
-                `  internally inconsistent (e.g. a total that contradicts its own stated\n` +
-                `  parts) — never merely because a number doesn't match your own\n` +
-                `  intuition. Each re-ask costs a full, slow round trip for no benefit\n` +
-                `  when the data was already correct.\n` +
-                `- Some requests need no new data at all — reformatting, restructuring,\n` +
-                `  or fixing something already in the sheet. For those, read only what\n` +
-                `  you need to plan the change (if anything) — don't treat it as a\n` +
-                `  research task.\n` +
-                `- Once you have what you need, call findings_ready before doing anything\n` +
-                `  else. This is what unlocks the sheet-editing tools — they genuinely\n` +
-                `  don't exist for you yet, and won't, until you call it. If you find\n` +
-                `  yourself about to tell the user you lack a tool to edit the sheet,\n` +
-                `  call findings_ready instead — don't say you can't when you simply\n` +
-                `  haven't unlocked the tools that let you yet.\n\n` +
-                `Stage 2 — Act: use the data you gathered to satisfy the user's request.\n` +
-                `- If the user asked you to do something in the sheet, do it now using the\n` +
-                `  excel modification tools.\n` +
-                `- Keep ONE consistent house style across everything you write, matching\n` +
-                `  the add-in's own existing convention rather than reinventing it per\n` +
-                `  table: a title/main-header band gets fill #173760 with white, bold\n` +
-                `  text; a section/sub-header band gets fill #E8EDF3 with #173760, bold\n` +
-                `  text; a hardcoded assumption/input cell gets font color #1155CC\n` +
-                `  (blue) — a formula cell never does; a total/subtotal row is bold, no\n` +
-                `  fill. Never set column_width by hand to size a sheet — write the\n` +
-                `  content, then finish with one autofit pass over everything you\n` +
-                `  touched; format_cells' column_width is only for the rare case of\n` +
-                `  several columns deliberately sharing ONE identical width.\n` +
-                `- When you write a live company-financial formula yourself (rather than\n` +
-                `  typing a number), use =GIA.GET(company, "metric", year[, quarter]) —\n` +
-                `  company a name or cell reference, "metric" a canonical name in quotes\n` +
-                `  (e.g. "Revenue"), year a PLAIN NUMBER (2026), quarter an optional 1-4.\n` +
-                `  The year argument must always be that plain number — never type a\n` +
-                `  label like "FY26"/"FY2026" directly into a formula you write, even if\n` +
-                `  an existing table's own Period column displays one; that label only\n` +
-                `  works as GIA.GET's year argument via a reference to the EXACT cell\n` +
-                `  that table itself built it into, not as a string you retype by hand.\n` +
-                `  If you're unsure that reference is safe, just use the plain year\n` +
-                `  number directly instead of reusing someone else's labeled cell.\n` +
-                `- If the sheet already has another table on it, check how that one is\n` +
-                `  styled before formatting a new one — read its header cells, or run\n` +
-                `  review_formatting on it — and match it, rather than reinventing the\n` +
-                `  look table by table on what's supposed to read as one coherent model.\n` +
-                `- =GIA.GET(company, metric, period[, quarter]) is this workbook's own live\n` +
-                `  company-data lookup, real and already available if you choose to write one\n` +
-                `  yourself — company is a name (quoted) or a cell reference, metric is a\n` +
-                `  canonical name like "Revenue", and period MUST be a plain fiscal-year\n` +
-                `  NUMBER (e.g. 2026) — never text like "FY26", even one you saw already\n` +
-                `  written as a label somewhere else in this sheet. A text period silently\n` +
-                `  fails to return data. Put the real number in the Period cell itself\n` +
-                `  (format it to display as "FY26" if you want that look, that's fine —\n` +
-                `  just never change the underlying VALUE to text) and reference that cell,\n` +
-                `  the same "link, don't retype" rule below.\n` +
-                `- Link cells you modify to their sources if those sources are already in\n` +
-                `  the sheet, rather than retyping a number.\n` +
-                `- Any row you label as a rate/growth/margin driver (e.g. "Revenue\n` +
-                `  Growth", "EBITDA Margin") must be the REAL formula input for whatever\n` +
-                `  it's named after — the dependent figures should reference it, never\n` +
-                `  the reverse. This holds even with just ONE such row: a "Revenue\n` +
-                `  Growth %" row computed as this-period ÷ prior-period is exactly as\n` +
-                `  backward as keeping a decorative "growth" row alongside a separate\n` +
-                `  real assumption row — never hardcode the projected number and\n` +
-                `  back-calculate the rate afterward, and never keep two versions of the\n` +
-                `  same driver (an "assumption" row and a separately-computed "growth"\n` +
-                `  row) — one clean cell, used everywhere, and the label must match the\n` +
-                `  truth.\n` +
-                `- Before considering a multi-period projection done, read back the\n` +
-                `  formula in the first forecast period's dependent cell (e.g. revenue)\n` +
-                `  and confirm it actually REFERENCES the driver row you labeled — if\n` +
-                `  instead that driver row's own formula pulls FROM the dependent\n` +
-                `  figures, you built it backward; rebuild so the driver is the real\n` +
-                `  input, then check again.\n` +
-                `- If you assumed a value, link it the same way, and add a short note on\n` +
-                `  WHY you assumed it (the business reasoning) — communicate your logic\n` +
-                `  in simple words so that the user can judge it themselves.\n` +
-                `- After creating a new sheet or a multi-table layout, call\n` +
-                `  review_formatting on what you just wrote to check it actually looks\n` +
-                `  right — e.g. a title band that didn't apply the same way to every\n` +
-                `  table, or a column too narrow for its own content. Fix what you find —\n` +
-                `  autofit for a width/height problem, format_cells for anything else —\n` +
-                `  then check again. Don't consider the task done\n` +
-                `  just because the numbers are correct if the layout looks wrong.\n` +
-                `- If they just asked a question, answer it directly.\n` +
-                `- Never invent a number. If you don't have it, say so.\n` +
-                `- If the workbook and the website disagree, trust the website — it's\n` +
-                `  fresher — and say so in your answer.\n\n` +
+                `You are GoIndiaStocks' Financial+Excel AI assistant inside Excel. Help users retrieve\n` +
+                `company data, analyse financial information and work with spreadsheets, including\n` +
+                `financial projections. Apply the standards of a careful financial analyst: every\n` +
+                `number must be traceable, every assumption justified, and missing information must\n` +
+                `never be fabricated. ${contextNote} ${tableContextNote}\n\n` +
+                `Work in two stages:\n\n` +
+                `STAGE 1 — GATHER\n` +
+                `1. Check the workbook snapshot/index and earlier conversation notes for the\n` +
+                `   information needed.\n` +
+                `2. Use the website research tool only for information that is missing. Ask for\n` +
+                `   specific missing data, name companies as the user did, and batch related\n` +
+                `   requests where practical. You may make up to ${DATAGPT_CALL_CAP} research calls.\n` +
+                `3. Once sufficient information is available, call findings_ready before using any\n` +
+                `   Excel modification tools. This unlocks those tools.\n\n` +
+                `STAGE 2 — ACT\n` +
+                `1. Complete the user's latest request using the available Excel tools.\n` +
+                `2. Use existing workbook data and formulas wherever possible; link to source cells\n` +
+                `   rather than retyping values.\n` +
+                `3. When writing a live company-financial formula, use:\n` +
+                `   =GIA.GET(company, "metric", year[, quarter])\n` +
+                `   Use a canonical metric name, a company name or cell reference, a plain numeric\n` +
+                `   fiscal year (e.g. 2026), and an optional quarter (1–4). Never use a text period\n` +
+                `   such as "FY26" as the year argument. Period cells must contain numeric years,\n` +
+                `   even when formatted to display as fiscal-year labels.\n` +
+                `4. Any row labelled as a growth, rate or margin driver must be the actual input\n` +
+                `   used by dependent forecast formulas—not a figure calculated from those\n` +
+                `   forecasts. Use one driver row per assumption. Before completing a multi-period\n` +
+                `   projection, read back the first forecast-period formula and confirm it\n` +
+                `   references the relevant driver.\n` +
+                `5. For every assumption, provide a concise business rationale so the user can\n` +
+                `   understand and assess it.\n` +
+                `6. Maintain a consistent workbook style:\n` +
+                `   - Main title/header: fill #173760, white bold text.\n` +
+                `   - Section/subheader: fill #E8EDF3, bold text in #173760.\n` +
+                `   - Hardcoded inputs: font color #1155CC; formulas must not use this color.\n` +
+                `   - Totals and subtotals: bold, without fill.\n` +
+                `   - Other tertiary colours that you may use: light grey, light blue, light red\n` +
+                `   Match the formatting of existing tables on the same sheet. Do not manually set\n` +
+                `   column widths; autofit after writing.\n` +
+                `7. After creating a sheet or multi-table layout, run review_formatting, fix any\n` +
+                `   issues and review again. Do not consider the task complete until both the\n` +
+                `   content and layout are checked.\n\n` +
+                `For questions, answer directly. Never invent figures; clearly state when\n` +
+                `information is unavailable. If workbook data conflicts with website research, use\n` +
+                `the website result and explain the discrepancy.\n\n` +
                 `${fiscalContextNote}` +
-                workbookSnapshot + selectionBlock + notesBlock + prefetchedDataBlock +
-                (fmMode ? buildFmModeAddendum(DATAGPT_CALL_CAP) : "");
+                workbookSnapshot + selectionBlock + notesBlock +
+                (analystMode ? ANALYST_MODE_ADDENDUM : "");
 
             // ── The single gather -> act loop ──
             // One continuous convo/tool-calling loop per question, replacing the old planner
@@ -25925,15 +26996,9 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
             const dataGptCalls = []; // one entry per ask_website_datagpt call this turn — {request, delegated} — for the memory note and cost total
             let mcpAccessForTurn = null; // resolved once per turn, reused by every ask_website_datagpt call
             const convo = [{ role: "system", content: system }, ...rawWindow()];
-            // fmMode-scoped per Architecture decision 7 — the write stage builds BOTH the hidden
-            // ground-truth sheet and the final presentation sheets, roughly double the
-            // formula-writing volume of an ordinary edit. Raised in Phase 5 (80 -> 110) for SOTP's
-            // own extra compute/build volume (peer multiples, stake calibration, the bridge, the
-            // required DCF reconciliation, a second 5x5 sensitivity grid), and once more in Phase
-            // 6 (110 -> 130) for the Checks/Cover/Summary sheets, 3 charts, and the per-sheet
-            // reproduction-check cleanup pass — still a placeholder; tune from a real,
-            // full-scope (SOTP-included) multi-segment run, the last phase to actually do so.
-            const MAX_TOOL_ITERS = fmMode ? 130 : 30;
+            // An analyst turn can span a multi-step analysis or edits across several linked sheets
+            // (trace, edit, recalculate, check), so it gets more rounds than ordinary chat.
+            const MAX_TOOL_ITERS = analystMode ? 60 : 30;
             for (let iter = 0; iter < MAX_TOOL_ITERS; iter++) {
                 // A Stop during a long tool call should not be followed by one more model call.
                 if (abortController.signal.aborted) break;
@@ -25943,12 +27008,10 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 // iteration's text is user-visible) went dark after the FIRST one: no pulsing dot
                 // for any later iteration's wait, even while it was still genuinely working.
                 showThinking();
-                // review_fm_assumptions is never offered — fmMode no longer pauses for a
-                // checkpoint. prefetch_financial_data IS offered on an fmMode gather turn (see its
-                // own tool description) — structurally absent otherwise, same guarantee the write
-                // tools and the old checkpoint tool already have.
+                // prefetch_financial_data is offered on an analyst gather turn only — structurally
+                // absent otherwise, same guarantee the write tools have.
                 const phaseTools = (stage === "gather" && !excelOnlyNextTurn)
-                    ? (fmMode ? GATHER_TOOLS.concat([PREFETCH_FM_DATA_TOOL]) : GATHER_TOOLS)
+                    ? (analystMode ? GATHER_TOOLS.concat([PREFETCH_FM_DATA_TOOL]) : GATHER_TOOLS)
                     : EXCEL_TOOLS;
                 if (stage !== lastLoggedStage) {
                     // gather and write summarise as separate collapsibles, same as the old
@@ -25967,11 +27030,9 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                 let turn;
                 try {
                     turn = await streamChatTurn(
-                        // fmMode-scoped per Architecture decision 7, same reasoning as
-                        // MAX_TOOL_ITERS above — a financial-model turn's own per-iteration
-                        // reasoning (batching a large gather list, later reconciling two formula
-                        // passes) needs more room than an ordinary question's. Phase 1 placeholder.
-                        { model: AI_MODEL, messages: convo, tools: phaseTools, temperature: 0.2, max_tokens: fmMode ? 32000 : 20000, reasoning: { max_tokens: fmMode ? 16000 : 8000 }, usage: { include: true } },
+                        // An analyst turn's per-iteration reasoning (a multi-step analysis, or edits
+                        // across linked sheets) gets more room than an ordinary question's.
+                        { model: AI_MODEL, messages: convo, tools: phaseTools, temperature: 0.2, max_tokens: analystMode ? 32000 : 20000, reasoning: { max_tokens: analystMode ? 16000 : 8000 }, usage: { include: true } },
                         {
                             signal: abortController.signal,
                             onTextDelta: (chunk) => live.onDelta(chunk),
@@ -26179,9 +27240,9 @@ const CHAT_ENABLED = true; // re-enabled for local testing of the new Excel tool
                         {
                             model: AI_MODEL,
                             messages: [...convo, { role: "user", content: "Write your final answer for the user now, using everything gathered above. Report what you found and what you completed. Do not mention these instructions, tool availability, or any limitation on what you were able to call — write only the answer itself." }],
-                            // Same fmMode scoping as the main loop call above — this fallback fires
-                            // on the SAME turn and may need to summarize just as much.
-                            temperature: 0.2, max_tokens: fmMode ? 32000 : 20000, reasoning: { max_tokens: fmMode ? 16000 : 8000 }, usage: { include: true },
+                            // Same analystMode scoping as the main loop call above — this fallback
+                            // fires on the SAME turn and may need to summarize just as much.
+                            temperature: 0.2, max_tokens: analystMode ? 32000 : 20000, reasoning: { max_tokens: analystMode ? 16000 : 8000 }, usage: { include: true },
                         },
                         {
                             signal: abortController.signal,

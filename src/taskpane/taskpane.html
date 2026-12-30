@@ -338,13 +338,9 @@
             height: 14px;
         }
 
-        /* AI Financial Model — a "hero" feature card with a toggle switch. Width matches the
-           company dropdown (100% of the available field width) so the stacked controls line up
-           uniformly and both sit evenly inset from the panel's edges. */
-        .model-card {
-            display: flex;
-            align-items: flex-start;
-            gap: 10px;
+        /* Financial Model picker (Company tab) — loads a ready-made model from the S3 library.
+           Width matches the company dropdown so the stacked controls line up. */
+        .fm-picker {
             width: 100%;
             box-sizing: border-box;
             margin-top: 14px;
@@ -353,67 +349,95 @@
             border-radius: 10px;
             background: #f7faff;
             font-family: Arial, sans-serif;
+        }
+        .fm-picker-head { display: flex; align-items: center; gap: 7px; color: #173760; }
+        .fm-picker-icon { flex: 0 0 auto; }
+        .fm-picker-title { font-size: 13px; font-weight: 700; }
+        .fm-picker-desc { font-size: 10.5px; color: #6b7c93; line-height: 1.4; margin-top: 3px; }
+        .fm-picker-row { display: flex; gap: 8px; margin-top: 9px; }
+        .fm-picker-select {
+            flex: 1 1 auto; min-width: 0;
+            padding: 7px 8px;
+            border: 1px solid #ccd6e3; border-radius: 6px;
+            background: #fff; color: #2c3744;
+            font-family: Arial, sans-serif; font-size: 12px;
+        }
+        .fm-picker-select:disabled { background: #f2f4f7; color: #8b98a8; }
+        .fm-picker-quarter { flex: 0 0 92px; }
+        .fm-picker-note { font-size: 10.5px; line-height: 1.4; margin-top: 6px; color: #6b7c93; }
+        .fm-picker-note:empty { display: none; }
+        .fm-picker-note-ok { color: #1e6b3a; }
+        .fm-picker-note-err { color: #b91c1c; }
+        .fm-picker-btn {
+            width: 100%; margin-top: 9px; padding: 8px 10px;
+            border: none; border-radius: 6px;
+            background: #173760; color: #fff;
+            font-family: Arial, sans-serif; font-size: 12px; font-weight: 700;
             cursor: pointer;
-            user-select: none;
-            transition: border-color 0.18s, box-shadow 0.18s, background 0.18s;
         }
-        .model-card:hover { border-color: #8bbef4; }
-        .model-card:has(.mc-input:checked) {
-            border-color: #173760;
-            background: #eaf1ff;
-            box-shadow: 0 2px 10px rgba(23, 55, 96, 0.13);
+        .fm-picker-btn:hover:not(:disabled) { background: #224a80; }
+        .fm-picker-btn:disabled { background: #b8c2cf; cursor: not-allowed; }
+        .fm-picker [hidden], .fm-toast[hidden] { display: none; }
+        .fb-body > .fm-picker { margin-top: 0; }
+        /* One line even when all four are ticked (bold is wider) and the pane has a scrollbar, which
+           appears as soon as a chosen company makes the page taller; two by two when narrower. */
+        .fm-picker .format-row { margin-top: 10px; gap: 6px 4px; flex-wrap: nowrap; justify-content: space-between; max-width: 300px; }
+        .fm-picker .format-opt { white-space: nowrap; }
+        @media (max-width: 345px) { .fm-picker .format-row { display: grid; grid-template-columns: 1fr 1fr; } }
+        .fm-picker #buttons { margin: 11px 0 0; }
+        /* Download Data is the main action of the pane; the model's button is the outlined one */
+        #fmPickerGet { background: #fff; color: #173760; border: 1.5px solid #173760; box-shadow: none; }
+        #fmPickerGet:hover:not(:disabled) { background: #f0f5ff; }
+        #fmPickerGet:disabled { background: #f2f4f7; color: #8b98a8; border-color: #ccd6e3; }
+        .fb-label-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+        .fb-label-row .fb-label-link, .fb-label-row .fb-label-link:hover {
+            width: auto; min-width: 0; margin: 0; padding: 0; border: none; background: none; box-shadow: none; transform: none;
+            color: #2563eb; font-family: Arial, sans-serif; font-size: 10.5px; font-weight: 400; cursor: pointer;
         }
-        .model-card:has(.mc-input:disabled) {
-            cursor: not-allowed;
-            opacity: 0.6;
-            background: #f5f5f5;
-            border-color: #ddd;
+        .fb-label-row .fb-label-link:hover { text-decoration: underline; }
+        /* undo the pane-wide button look (margin, shadow, padding) for the small ones */
+        .fm-picker button, .fm-toast button { margin-bottom: 0; }
+        .fm-picker .fm-list-get { margin: 0; }
+        .fm-picker .fm-link, .fm-picker .fm-list-get, .fm-toast .fm-toast-close { box-shadow: none; width: auto; min-width: 0; transform: none; }
+        .fm-picker .fm-link, .fm-toast .fm-toast-close, .fm-picker .fm-link:hover, .fm-toast .fm-toast-close:hover { background: none; padding: 0; }
+        .fm-picker .fm-picker-row .fm-picker-desc { flex: 1 1 auto; margin-top: 0; font-size: 11.5px; }
+        .fm-btn-plain { background: #fff; color: #173760; border: 1px solid #ccd6e3; }
+        .fm-btn-plain:hover:not(:disabled) { background: #f0f5ff; }
+        .fm-link {
+            border: none; background: none; padding: 0; margin-top: 7px;
+            color: #2563eb; font-family: Arial, sans-serif; font-size: 11px; text-align: left; cursor: pointer;
         }
-
-        .mc-input { position: absolute; opacity: 0; width: 0; height: 0; }
-
-        .mc-icon {
-            font-size: 20px;
-            line-height: 1.15;
-            flex: 0 0 auto;
-            opacity: 0.5;
-            transition: opacity 0.18s;
+        .fm-link:hover { text-decoration: underline; }
+        .fm-list-btn { margin: 0 0 0 auto; }
+        .fm-limit { margin-top: 10px; padding-top: 10px; border-top: 1px solid #d6e5f5; font-size: 11px; color: #2c3744; }
+        .fm-limit .fm-picker-row { margin-top: 5px; }
+        .fm-limit-reason { width: 100%; box-sizing: border-box; margin-top: 7px; }
+        .fm-list { margin-top: 10px; border-top: 1px solid #d6e5f5; max-height: 190px; overflow-y: auto; }
+        .fm-list-row {
+            display: flex; align-items: center; justify-content: space-between; gap: 8px;
+            padding: 7px 0; border-bottom: 1px solid #e8eef6; font-size: 11px; color: #2c3744;
         }
-        .model-card:has(.mc-input:checked) .mc-icon { opacity: 1; }
-
-        .mc-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
-        .mc-titlerow { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-        .mc-title { font-size: 13px; font-weight: 700; color: #173760; }
-        .mc-badge {
-            font-size: 9px; font-weight: 700; letter-spacing: 0.03em; text-transform: uppercase;
-            color: #173760; background: #e4edfb; border: 1px solid #cfe0f5;
-            border-radius: 100px; padding: 1px 7px; line-height: 1.5;
+        .fm-list-name { min-width: 0; overflow-wrap: anywhere; }
+        .fm-list-state { flex: none; color: #6b7c93; }
+        .fm-list-failed { color: #b91c1c; }
+        .fm-list-get {
+            flex: none; padding: 4px 8px; border: 1px solid #173760; border-radius: 5px;
+            background: #fff; color: #173760; font-family: Arial, sans-serif; font-size: 10.5px; font-weight: 700; cursor: pointer;
         }
-        .mc-desc { font-size: 10.5px; color: #6b7c93; line-height: 1.4; margin-top: 3px; }
-        .mc-cost { display: block; font-size: 10px; color: #8b98a8; margin-top: 3px; }
-        .mc-insufficient { display: none; font-size: 10px; color: #b91c1c; font-weight: 700; margin-top: 3px; }
-        .model-card:has(.mc-input:disabled) .mc-cost { display: none; }
-        .model-card:has(.mc-input:disabled) .mc-insufficient { display: block; }
-
-        /* toggle switch (purely visual — the whole card is the label) */
-        .mc-switch { flex: 0 0 auto; position: relative; width: 40px; height: 22px; margin-top: 2px; }
-        .mc-track {
-            position: absolute; inset: 0;
-            border-radius: 999px;
-            background: #c6ccd6;
-            transition: background 0.18s;
+        .fm-list-get:disabled { opacity: 0.6; cursor: not-allowed; }
+        /* Result of a request, over whatever tab is open */
+        .fm-toast {
+            position: fixed; left: 12px; right: 12px; bottom: 12px; z-index: 1150;
+            max-width: 420px; margin: 0 auto; box-sizing: border-box; padding: 12px 14px;
+            border: 1.5px solid #d6e5f5; border-radius: 10px; background: #fff;
+            box-shadow: 0 8px 28px rgba(0,0,0,0.25); font-family: Arial, sans-serif;
         }
-        .mc-track::before {
-            content: "";
-            position: absolute; width: 16px; height: 16px; left: 3px; top: 3px;
-            border-radius: 50%;
-            background: #fff;
-            box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
-            transition: transform 0.18s;
+        .fm-toast-title { padding-right: 22px; font-size: 12.5px; font-weight: 700; color: #173760; }
+        .fm-toast-text { margin-top: 3px; font-size: 11px; line-height: 1.4; color: #55606e; }
+        .fm-toast-close {
+            position: absolute; top: 6px; right: 8px; border: none; background: none;
+            font-size: 18px; line-height: 1; color: #6b7c93; cursor: pointer;
         }
-        .model-card:has(.mc-input:checked) .mc-track { background: #173760; }
-        .model-card:has(.mc-input:checked) .mc-track::before { transform: translateX(18px); }
-        .model-card:has(.mc-input:focus-visible) .mc-track { outline: 2px solid #8bbef4; outline-offset: 2px; }
 
         .selected-chips {
             display: flex;
@@ -737,18 +761,18 @@
             border: 2px dotted #f39c12;
             background-color: #fff8e5;
             color: #333;
-            padding: 10px 12px;
-            margin-top: 12px;
+            padding: 6px 10px;
+            margin-top: 8px;
             border-radius: 8px;
             display: flex;
             align-items: center;
-            font-size: 13px;
+            font-size: 11.5px;
             position: relative;
         }
 
         #infoBox .icon {
             margin-right: 8px;
-            font-size: 18px;
+            font-size: 15px;
         }
 
         #infoBox .text {
@@ -758,7 +782,7 @@
         #infoBox .closeBtn {
             cursor: pointer;
             font-weight: bold;
-            font-size: 18px;
+            font-size: 15px;
             margin-left: 10px;
             color: #666;
         }
@@ -771,7 +795,8 @@
            color keywords (orange/green/blue/red) with the add-in's actual palette. "action" draws
            the eye toward clicking Refresh; "neutral" is deliberately muted since there's nothing to
            do; "warn"/"err" match the amber/red tones used elsewhere in the add-in. */
-        #dataStatus { font-size: 12.5px; }
+        #dataStatus { font-size: 11.5px; }
+        #refreshStatusBtn { margin: 0; padding: 5px 12px; font-size: 12px; min-width: 0; width: auto; }
         .data-status-neutral { color: #6b7686; }
         .data-status-action { color: #173760; font-weight: 700; }
         .data-status-warn { color: #92400e; }
@@ -1531,31 +1556,12 @@
                             <button class="data-tab" data-type="compare">Compare</button>
                         </div>
 
-                        <!-- Format selector (Company tab) — inline multi-select text toggles -->
-                        <div class="fb-field">
-                            <label class="fb-label">Data sources</label>
-                            <div id="companyDataControls" class="format-row">
-                                <label class="format-opt" title="Standardised Ind-AS statements">
-                                    <input type="checkbox" id="indASCheck" checked>
-                                    <span class="chk"></span>
-                                    <span class="lbl">IndAS</span>
-                                </label>
-                                <label class="format-opt" title="Granular, detailed line-item breakdown">
-                                    <input type="checkbox" id="detailedCheck" checked>
-                                    <span class="chk"></span>
-                                    <span class="lbl">Detailed</span>
-                                </label>
-                                <label class="format-opt" title="Operational / business KPIs, downloaded on their own — no financial model required">
-                                    <input type="checkbox" id="operationalCheck">
-                                    <span class="chk"></span>
-                                    <span class="lbl">Operational</span>
-                                </label>
-                            </div>
-                        </div>
-
                         <!-- Company Dropdown -->
                         <div class="fb-field">
-                            <label class="fb-label">Select Company</label>
+                            <div class="fb-label-row">
+                                <label class="fb-label" for="dropdownToggle">Select Company</label>
+                                <button type="button" id="helpBtn" class="fb-label-link" title="Open this company's page on goindiastocks.com">Company page ↗</button>
+                            </div>
                             <div id="companyDropdownWrap">
                                 <div class="dropdown" id="customDropdown">
                                     <input type="text" class="dropdown-toggle" id="dropdownToggle"
@@ -1588,25 +1594,76 @@
                             <div class="compare-hint">Select 2–5 companies, then click Download Data</div>
                         </div>
 
-                        <!-- AI Financial Model (Company tab) — optional hero feature, whole card is the toggle -->
-                        <label id="includeOptions" class="model-card" title="Turn on to also build a full AI financial model">
-                            <input type="checkbox" id="aiModelCheck" class="mc-input">
-                            <span class="mc-icon">✨</span>
-                            <span class="mc-body">
-                                <span class="mc-titlerow">
-                                    <span class="mc-title">AI Financial Model</span>
-                                </span>
-                                <span class="mc-desc">Generate a financial model for the selected company using AI.</span>
-                                <span class="mc-cost">₹15–30, depending on company</span>
-                                <span class="mc-insufficient">Insufficient balance</span>
-                            </span>
-                            <span class="mc-switch"><span class="mc-track"></span></span>
-                        </label>
-                    </div>
-                    <div class="fb-footer">
-                        <div id="buttons" style="display:flex; gap:10px;">
-                            <button type="button" id="refreshBtn" class="fb-submit" style="flex:2;">Download Data</button>
-                            <button type="button" id="helpBtn" class="fb-btn-secondary" style="flex:1;">Help</button>
+                        <!-- Financial Data card: what to download, and the button that does it -->
+                        <div class="fm-picker">
+                            <div class="fm-picker-head">
+                                <svg class="fm-picker-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+                                <span class="fm-picker-title">Financial Data</span>
+                            </div>
+                            <!-- inline multi-select text toggles -->
+                            <div id="companyDataControls" class="format-row">
+                                <label class="format-opt" title="Standardised Ind-AS statements">
+                                    <input type="checkbox" id="indASCheck" checked>
+                                    <span class="chk"></span>
+                                    <span class="lbl">IndAS</span>
+                                </label>
+                                <label class="format-opt" title="Granular, detailed line-item breakdown">
+                                    <input type="checkbox" id="detailedCheck" checked>
+                                    <span class="chk"></span>
+                                    <span class="lbl">Detailed</span>
+                                </label>
+                                <label class="format-opt" title="Operational / business KPIs, downloaded on their own — no financial model required">
+                                    <input type="checkbox" id="operationalCheck">
+                                    <span class="chk"></span>
+                                    <span class="lbl">Operational</span>
+                                </label>
+                                <label class="format-opt" title="Figures exactly as the company published them, each linked to its source PDF page">
+                                    <input type="checkbox" id="asReportedCheck">
+                                    <span class="chk"></span>
+                                    <span class="lbl">As Reported</span>
+                                </label>
+                            </div>
+                            <div id="asReportedStatus" class="fm-picker-note" role="status" hidden></div>
+                            <div id="buttons">
+                                <button type="button" id="refreshBtn" class="fb-submit">Download Data</button>
+                            </div>
+                        </div>
+
+                        <!-- Financial Model card (Company tab): get a ready model for the selected company, or
+                             ask for one (setupFinancialModelPicker in taskpane.js draws every state).
+                             Keeps the includeOptions id so the tab switcher still shows it only on the
+                             Company tab. -->
+                        <div id="includeOptions" class="fm-picker">
+                            <div class="fm-picker-head">
+                                <svg class="fm-picker-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"></rect><line x1="3" y1="9" x2="21" y2="9"></line><line x1="3" y1="15" x2="21" y2="15"></line><line x1="9" y1="9" x2="9" y2="21"></line></svg>
+                                <span class="fm-picker-title">Financial Model</span>
+                                <button type="button" id="fmListBtn" class="fm-link fm-list-btn" hidden>My requests</button>
+                            </div>
+                            <div class="fm-picker-row">
+                                <div id="fmCardText" class="fm-picker-desc" aria-live="polite">Select a company above to see its financial model.</div>
+                                <select id="fmPickerQuarter" class="fm-picker-select fm-picker-quarter" aria-label="Quarter" hidden></select>
+                            </div>
+                            <button type="button" id="fmPickerGet" class="fm-picker-btn" hidden></button>
+                            <button type="button" id="fmCardLink" class="fm-link" hidden></button>
+                            <div id="fmPickerNote" class="fm-picker-note" aria-live="polite"></div>
+                            <div id="fmLimitForm" class="fm-limit" hidden>
+                                <label for="fmLimitChoice">Requests per month</label>
+                                <div class="fm-picker-row">
+                                    <select id="fmLimitChoice" class="fm-picker-select">
+                                        <option value="50">50</option>
+                                        <option value="100">100</option>
+                                        <option value="custom">Other</option>
+                                    </select>
+                                    <input id="fmLimitCustom" class="fm-picker-select" type="number" min="31" max="1000" placeholder="Number" aria-label="Number of requests" hidden>
+                                </div>
+                                <input id="fmLimitReason" class="fm-picker-select fm-limit-reason" type="text" maxlength="500" placeholder="Reason (optional)" aria-label="Reason (optional)">
+                                <div class="fm-picker-note">Applies to this month only. Each request still costs the same.</div>
+                                <div class="fm-picker-row">
+                                    <button type="button" id="fmLimitSend" class="fm-picker-btn">Send request</button>
+                                    <button type="button" id="fmLimitCancel" class="fm-picker-btn fm-btn-plain">Cancel</button>
+                                </div>
+                            </div>
+                            <div id="fmList" class="fm-list" hidden></div>
                         </div>
                     </div>
                 </div>
@@ -1650,50 +1707,6 @@
                         margin-bottom: 12px;
                     }
 
-                    /* Financial-model checkpoint (review_fm_assumptions) — reuses .dz-overlay/
-                       .dz-header/.dz-body/.dz-footer for the same chrome every other modal here
-                       already has, but needs far more room: the full driver table can run 50+ rows
-                       for a multi-segment company (every computed assumption shown, not just the
-                       5-8 highlighted ones — see the implementation plan's own Architecture
-                       decision 4). .fm-checkpoint-box overrides ONLY .dz-box's sizing. */
-                    .fm-checkpoint-box { max-width: 900px; width: 95%; max-height: 92vh; }
-                    .fm-checkpoint-body { padding: 14px 18px; }
-                    .fm-section { margin-bottom: 16px; }
-                    .fm-section-title { font-size: 12.5px; font-weight: 700; color: #173760; margin: 0 0 6px; }
-                    .fm-reasonableness, .fm-conflicts { font-size: 12px; color: #3a4350; line-height: 1.6; }
-                    .fm-conflicts ul { margin: 0; padding-left: 18px; }
-                    .fm-conflicts li { margin-bottom: 4px; }
-                    .fm-tier0-table, .fm-drivers-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
-                    .fm-tier0-table th, .fm-drivers-table th {
-                        text-align: left; background: #e8edf3; color: #173760; font-weight: 700;
-                        padding: 6px 8px; border-bottom: 1px solid #d6e0ea; position: sticky; top: 0;
-                    }
-                    .fm-tier0-table td, .fm-drivers-table td {
-                        padding: 6px 8px; border-bottom: 1px solid #eef1f5; vertical-align: top;
-                    }
-                    .fm-drivers-table tr.fm-key-lever { background: #fff2cc; }
-                    .fm-drivers-table tr.fm-key-lever td:first-child { font-weight: 700; color: #8a4b00; }
-                    .fm-driver-segment-header td {
-                        background: #d0d9f0; color: #173760; font-weight: 700; font-size: 11px;
-                        padding: 5px 8px;
-                    }
-                    .fm-tier-badge {
-                        display: inline-block; min-width: 16px; text-align: center; font-size: 10px;
-                        font-weight: 700; border-radius: 4px; padding: 1px 4px;
-                        background: #edf1f6; color: #51607a;
-                    }
-                    .fm-sotp-table { width: 100%; border-collapse: collapse; font-size: 11.5px; margin-top: 6px; }
-                    .fm-sotp-table th { text-align: left; background: #e8edf3; color: #173760; font-weight: 700; padding: 6px 8px; }
-                    .fm-sotp-table td { padding: 6px 8px; border-bottom: 1px solid #eef1f5; }
-                    .fm-sotp-verified-no { color: #b3401f; font-weight: 700; }
-                    .fm-checkpoint-footer { flex-direction: column; align-items: stretch; gap: 8px; padding: 12px 16px; }
-                    .fm-edit-input {
-                        width: 100%; box-sizing: border-box; min-height: 56px; resize: vertical;
-                        border: 1px solid #d6e0ea; border-radius: 8px; padding: 8px 10px;
-                        font-family: Arial, sans-serif; font-size: 12px; color: #2c3744;
-                    }
-                    .fm-edit-input:focus { outline: none; border-color: #7fa3d6; }
-                    .fm-checkpoint-footer-actions { display: flex; justify-content: flex-end; }
                     .dz-gen { font-size: 11px; color: #777; line-height: 1.5; }
                     .dz-gen b { color: #173760; }
                     .wallet-balance-row {
@@ -3289,14 +3302,14 @@
                 <div id="infoBox">
                 <span class="icon">⚠️</span>
                 <span class="text">
-                    Reminder: Clicking the <b>Download Data</b> button will replace the existing data in your Key Financials, Quarterly and Annual Data sheets with the new company's data.
+                    <b>Download Data</b> replaces the data sheets already in this workbook.
                 </span>
                 <span class="closeBtn">&times;</span>
                 </div>
 
 
-                <!-- Data status container — full width, matching the dropdown/model-card above -->
-                <div id="dataStatusRow" style="margin-top:22px; width:100%; box-sizing:border-box; display:flex; padding:10px 12px; align-items:center; gap:10px; background:#fff; border:1.5px solid #d6e5f5; border-radius:8px;">
+                <!-- Data status container — full width, matching the dropdown/model picker above -->
+                <div id="dataStatusRow" style="margin-top:8px; width:100%; box-sizing:border-box; display:flex; padding:6px 10px; align-items:center; gap:10px; background:#fff; border:1.5px solid #d6e5f5; border-radius:8px;">
                     <div id="dataStatus" class="data-status-neutral" style="flex: 1 1 auto; min-width: 0;">
                         Checking for new data...
                     </div>
@@ -3637,13 +3650,10 @@
                        label change — the button's own text always just reads "Skills". */
                     .chat-skills-toggle.active { background: #173760; border-color: #173760; color: #fff; }
                     .chat-skills-toggle.active:hover { background: #0f2545; }
-                    /* Its own position:relative container so #chatSkillsMenu (reusing
-                       .chat-mode-menu's own left:0 anchor) opens under THIS button, not under
-                       .chat-mode-wrap's left edge (where the write-mode button's own menu already
-                       anchors) — .chat-mode-wrap itself is a flex row, not a stacking context for
-                       more than one anchored dropdown. */
-                    .chat-skills-wrap { position: relative; display: inline-flex; align-items: center; }
-                    .chat-mode-menu { display: none; position: absolute; bottom: calc(100% + 4px); left: 0; min-width: 240px; background: #fff; border: 1px solid #d6e5f5; border-radius: 10px; box-shadow: 0 10px 28px rgba(0,0,0,0.18); overflow: hidden; z-index: 1300; }
+                    /* Not positioned, so #chatSkillsMenu is placed within .chat-mode-wrap like the write-mode
+                       menu; taskpane.js moves it under its own button as far as the pane's width allows. */
+                    .chat-skills-wrap { display: inline-flex; align-items: center; }
+                    .chat-mode-menu { display: none; position: absolute; bottom: calc(100% + 4px); left: 0; box-sizing: border-box; width: max-content; min-width: min(240px, 100%); max-width: 100%; max-height: calc(100vh - 130px); background: #fff; border: 1px solid #d6e5f5; border-radius: 10px; box-shadow: 0 10px 28px rgba(0,0,0,0.18); overflow: hidden auto; z-index: 1300; }
                     .chat-mode-menu.open { display: block; }
                     .chat-mode-item { display: flex; align-items: center; gap: 8px; padding: 8px 10px; cursor: pointer; }
                     .chat-mode-item:hover { background: #f0f5ff; }
@@ -3887,18 +3897,14 @@
                                     <span id="chatModeBtnLabel">Manual</span>
                                     <span class="chat-mode-caret">▾</span>
                                 </button>
-                                <!-- A skill (e.g. Financial Model) is normally auto-detected per
+                                <!-- A skill (e.g. Financial Analyst) is normally auto-detected per
                                      message by the clarifier's own LLM call (see SKILLS/
                                      runClarifier in taskpane.js) and, once it picks one, stays
                                      selected for the rest of the conversation automatically — this
                                      dropdown is only for manual control: picking one ahead of a
                                      message that won't itself read as needing it, or picking "None"
-                                     once a build is actually finished so an unrelated follow-up
-                                     doesn't keep paying that skill's own prompt/budget. Wrapped in
-                                     its own position:relative container (.chat-skills-wrap) so its
-                                     menu anchors to THIS button, not to .chat-mode-wrap's own
-                                     left edge (where the write-mode button above already anchors
-                                     its own menu). -->
+                                     so an unrelated follow-up doesn't keep paying that skill's own
+                                     prompt/budget. The menu opens under this button. -->
                                 <div class="chat-skills-wrap">
                                     <button type="button" class="chat-mode-btn chat-skills-toggle" id="chatSkillsBtn" title="Skills — none active. Click to choose.">
                                         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 5.4L19 10l-5.2 1.6L12 17l-1.8-5.4L5 10l5.2-1.6L12 3z"></path></svg>
@@ -3906,9 +3912,9 @@
                                         <span class="chat-mode-caret">▾</span>
                                     </button>
                                     <div class="chat-mode-menu" id="chatSkillsMenu">
-                                        <div class="chat-mode-item" data-skill="financial_model">
-                                            <span class="chat-mode-item-text"><b>Financial Model</b><small>Three-statement model, DCF, and SOTP valuation for a listed Indian company</small></span>
-                                            <span class="chat-mode-tick" data-tick="financial_model">✓</span>
+                                        <div class="chat-mode-item" data-skill="financial-analyst">
+                                            <span class="chat-mode-item-text"><b>Financial Analyst</b><small>Reasons, edits and answers like an equity research analyst</small></span>
+                                            <span class="chat-mode-tick" data-tick="financial-analyst">✓</span>
                                         </div>
                                         <div class="chat-mode-item" data-skill="none">
                                             <span class="chat-mode-item-text"><b>None</b><small>No skill active — ordinary chat</small></span>
@@ -3940,29 +3946,6 @@
                         </div>
                     </div>
 
-                    <!-- Financial-model checkpoint (review_fm_assumptions, Phase 2 of the
-                         financial-model skill plan). A sibling of #chatPanel, not nested inside
-                         it, so it is not affected by that element's own view-specific CSS
-                         overrides (e.g. body[data-view="datagpt"] #chatPanel above) — still a
-                         position:fixed full-viewport overlay regardless, same as every other
-                         .dz-overlay modal in this file, since no ancestor here has a transform/
-                         filter/perspective that would create a new containing block for it.
-                         Content (the driver table, reasonableness block, conflicts, Tier-0 inputs,
-                         SOTP summary) is rendered entirely by JS (see renderFmCheckpoint in
-                         taskpane.js) from the tool call's own structured arguments — nothing
-                         static here beyond the chrome and the edit textarea/button. -->
-                    <div id="fmCheckpointModal" class="dz-overlay">
-                        <div class="dz-box fm-checkpoint-box">
-                            <div class="dz-header">Review assumptions — <span id="fmCheckpointCompany">—</span></div>
-                            <div class="dz-body fm-checkpoint-body" id="fmCheckpointBody"></div>
-                            <div class="dz-footer fm-checkpoint-footer">
-                                <textarea id="fmCheckpointEditInput" class="fm-edit-input" placeholder="Leave blank to confirm as-is, or type what you'd like changed — e.g. &quot;lower the Oil &amp; Gas revenue growth to 6% and use a 6.5% risk-free rate instead&quot;."></textarea>
-                                <div class="fm-checkpoint-footer-actions">
-                                    <button id="fmCheckpointSubmit" class="dz-agree">Confirm — build the model</button>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
                 </div>
                 <!-- ╚════ END ASK-CLAUDE CHAT ════╝ -->
 
@@ -4212,6 +4195,29 @@
             return data;
         }
 
+        function chooseCompany(c) {
+            const toggle = document.getElementById("dropdownToggle");
+            toggle.value = c.CompName;
+            toggle.dataset.value = c.fincode;
+            toggle.dataset.sector = c.sector_type;
+            document.getElementById("dropdownMenu").classList.remove("active");
+            document.getElementById("customDropdown").classList.remove("open");
+            // The Financial Model card follows this selection.
+            document.dispatchEvent(new CustomEvent("goia:company-selected"));
+        }
+
+        // For the "model is ready" pop-up in taskpane.js: selects a company as if it was clicked in
+        // the dropdown. Waits up to 15 s for the company list; false if it is not in there.
+        window.goiaSelectCompany = async (fincode) => {
+            for (let i = 0; i < 30 && !(companies && companies.length); i++) await new Promise((r) => setTimeout(r, 500));
+            const c = (companies || []).find((x) => Number(x.fincode) === Number(fincode));
+            if (!c) return false;
+            const companyTab = document.querySelector('.data-tab[data-type="company"]');
+            if (companyTab && !companyTab.classList.contains("active")) companyTab.click();
+            chooseCompany(c);
+            return true;
+        };
+
         function populateCustomDropdown(filteredCompanies, resetToggle = false) {
             const list = document.getElementById("dropdownList");
             const toggle = document.getElementById("dropdownToggle");
@@ -4231,13 +4237,7 @@
                 li.dataset.value = c.fincode;
                 li.dataset.sector = c.sector_type;
 
-                li.addEventListener("click", () => {
-                    toggle.value = c.CompName;
-                    toggle.dataset.value = c.fincode;
-                    toggle.dataset.sector = c.sector_type;
-                    document.getElementById("dropdownMenu").classList.remove("active");
-                    document.getElementById("customDropdown").classList.remove("open");
-                });
+                li.addEventListener("click", () => chooseCompany(c));
 
                 list.appendChild(li);
             });
@@ -4248,10 +4248,24 @@
             populateCustomDropdown(companies, true); // initial load resets toggle
         }
 
+        // Open lists end inside the window instead of making the pane scroll.
+        function fitDropdowns() {
+            document.querySelectorAll(".dropdown-menu.active").forEach((menu) => {
+                const top = menu.parentElement.getBoundingClientRect().bottom;
+                menu.style.maxHeight = `${Math.max(120, Math.min(300, window.innerHeight - top - 10))}px`;
+            });
+            const list = document.getElementById("fmList"); // "My requests"
+            list.style.maxHeight = "";
+            const extra = document.documentElement.scrollHeight - window.innerHeight;
+            if (!list.hidden && extra > 0) list.style.maxHeight = `${Math.max(96, list.offsetHeight - extra - 2)}px`;
+        }
+        window.addEventListener("resize", fitDropdowns);
+        document.getElementById("fmListBtn").addEventListener("click", () => setTimeout(fitDropdowns));
+
         // Open dropdown on focus, select all text so user can immediately type a new search
         document.getElementById("dropdownToggle").addEventListener("focus", () => {
             document.getElementById("dropdownToggle").select();
-            document.getElementById("dropdownMenu").classList.add("active");
+            document.getElementById("dropdownMenu").classList.add("active"); fitDropdowns();
             document.getElementById("customDropdown").classList.add("open");
         });
 
@@ -4260,7 +4274,7 @@
             const query = e.target.value.toLowerCase();
             const filtered = companies.filter(c => c.CompName.toLowerCase().includes(query));
             populateCustomDropdown(filtered);
-            document.getElementById("dropdownMenu").classList.add("active");
+            document.getElementById("dropdownMenu").classList.add("active"); fitDropdowns();
             document.getElementById("customDropdown").classList.add("open");
         });
 
@@ -4322,13 +4336,13 @@
         document.getElementById("compareToggle").addEventListener("focus", () => {
             document.getElementById("compareToggle").select();
             populateCompareDropdown(companies);
-            document.getElementById("compareDropdownMenu").classList.add("active");
+            document.getElementById("compareDropdownMenu").classList.add("active"); fitDropdowns();
             document.getElementById("compareDropdown").classList.add("open");
         });
         document.getElementById("compareToggle").addEventListener("input", (e) => {
             const q = e.target.value.toLowerCase();
             populateCompareDropdown(companies.filter(c => c.CompName.toLowerCase().includes(q)));
-            document.getElementById("compareDropdownMenu").classList.add("active");
+            document.getElementById("compareDropdownMenu").classList.add("active"); fitDropdowns();
             document.getElementById("compareDropdown").classList.add("open");
         });
         document.getElementById("compareToggle").addEventListener("blur", () => {
@@ -4403,13 +4417,11 @@
             return { fincode, name };
         };
 
-        // Prevent both mode checkboxes from being unchecked simultaneously
-        document.getElementById("indASCheck").addEventListener("change", function () {
-            if (!this.checked && !document.getElementById("detailedCheck").checked) this.checked = true;
-        });
-        document.getElementById("detailedCheck").addEventListener("change", function () {
-            if (!this.checked && !document.getElementById("indASCheck").checked) this.checked = true;
-        });
+        // At least one data source stays ticked
+        const sourceChecks = ["indASCheck", "detailedCheck", "operationalCheck", "asReportedCheck"].map((id) => document.getElementById(id));
+        sourceChecks.forEach((box) => box.addEventListener("change", () => {
+            if (!sourceChecks.some((b) => b.checked)) box.checked = true;
+        }));
 
         // Refresh button — validate based on active data type
         document.getElementById("refreshBtn").addEventListener("click", () => {
@@ -4432,22 +4444,23 @@
             warning.style.display = "none";
         });
 
-        // Help button
-        document.getElementById("helpBtn").addEventListener("click", () => {
-            const company = getSelectedCompany();
-            if (!company) {
-                alert("⚠ Please select a company first.");
-                return;
-            }
-
-            const { fincode } = company;
-            const url = `https://www.goindiastocks.com/companyinfo/${encodeURIComponent(fincode)}`;
-            window.open(url, "_blank");
-        });
-
         initCustomDropdown();
     </script>
     </main>
+    <!-- Financial Model pop-up: a requested model is ready / failed, or a limit request was decided.
+         Outside #addinUI, because applyRibbonView hides everything in there that a pane does not use. -->
+    <div id="fmToast" class="fm-toast" role="status" hidden></div>
+    <!-- Asked before a download replaces As Reported data or deletes old sheets (confirmDownload in taskpane.js) -->
+    <div id="arReplaceModal" class="dz-overlay" role="dialog" aria-modal="true" aria-labelledby="arReplaceTitle">
+        <div class="dz-box">
+            <div class="dz-header" id="arReplaceTitle">Replace As Reported data?</div>
+            <div class="dz-body"><div class="dz-warn" id="arReplaceText" style="margin-bottom:0; white-space:pre-line;"></div></div>
+            <div class="fb-footer" style="display:flex; gap:10px;">
+                <button type="button" id="arReplaceYes" class="fb-submit">Replace</button>
+                <button type="button" id="arReplaceNo" class="fb-btn-secondary">Cancel</button>
+            </div>
+        </div>
+    </div>
 </body>
 
 </html>
