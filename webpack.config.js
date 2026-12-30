@@ -261,6 +261,17 @@ module.exports = async (env, options) => {
             to: "[name][ext]",
           },
           {
+            // "Open in Excel" in the model-is-ready email; also lifted to the dist/ root below.
+            from: "open-model.html",
+            to: "[name][ext]",
+          },
+          {
+            // The whole PDF behind an "As Reported" number. Links to it are written into workbooks,
+            // so it is also lifted to the dist/ root below.
+            from: "source-pdf.html",
+            to: "[name][ext]",
+          },
+          {
             from: "index.html",
             to: "[name][ext]",
           },
@@ -350,7 +361,7 @@ module.exports = async (env, options) => {
               // root — so the hosted link 404s even though the file is sitting right there one
               // folder down. Confirmed live: Partner Center's "Your offer must have the helpUrl
               // property set" re-submission opened exactly that 404.
-              files: ["google-signin-dialog.html", "google-signin-callback.html", "_headers", "help.html"],
+              files: ["google-signin-dialog.html", "google-signin-callback.html", "_headers", "help.html", "open-model.html", "source-pdf.html"],
               from: outputPath,
               to: distRoot,
             }),

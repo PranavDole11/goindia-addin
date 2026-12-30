@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex">
+    <title>Source PDF | GoIndia</title>
+    <!-- The whole PDF behind an "As Reported" number (src/taskpane/as-reported.js). Opened by the panel, where it follows
+         every number clicked, and by the "PDF p.8" links in the sheets, which also work without the add-in.
+         ?f=<fincode>&y=<filing>&t=result|annual_report&p=<page>[&b=x0,y0,x1,y1][&w=<text>][&d=1 in an Office dialog]
+         Everything is checked here, and the address is built here, so a link can't open anyone else's file. -->
+    <style>
+        * { box-sizing: border-box; }
+        [hidden] { display: none !important; }
+        body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: #e9edf2; color: #2c3744; font: 13px Arial, sans-serif; }
+        header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; background: #173760; border-bottom: 2px solid #d80404; color: #fff; }
+        header button { padding: 4px 10px; border: 1px solid #fff; border-radius: 5px; background: none; color: #fff; font: inherit; cursor: pointer; }
+        header button:hover { background: #21497e; }
+        #what { flex: 1 1 200px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        #box { flex: 1; min-height: 0; overflow: auto; overflow-y: scroll; padding: 12px; }
+        #msg { padding: 40px 16px; text-align: center; }
+        #page { position: relative; margin: 0 auto; background: #fff; }
+        canvas { display: block; }
+        #hl { position: absolute; background: rgba(255,213,0,.38); mix-blend-mode: multiply; box-shadow: 0 0 0 2px rgba(255,213,0,.38), 0 0 0 4px #e08600; }
+    </style>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+</head>
+<body>
+<header>
+    <span id="what"></span>
+    <button id="prev" title="Previous page" aria-label="Previous page">&#9664;</button><span id="no"></span><button id="next" title="Next page" aria-label="Next page">&#9654;</button>
+    <button id="out" title="Zoom out" aria-label="Zoom out">&minus;</button><button id="in" title="Zoom in" aria-label="Zoom in">+</button>
+</header>
+<div id="box"><div id="msg" role="status">Loading the PDF…</div><div id="page" hidden><canvas id="cv"></canvas><div id="hl" hidden></div></div></div>
+<script>
+    (function () {
+        var $ = function (id) { return document.getElementById(id); };
+        var lib = window.pdfjsLib, at = null, doc = null, file = "", n = 1, zoom = 1, turn = 0;
+        if (lib) lib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+        function say(text) { $("msg").textContent = text; $("msg").hidden = !text; $("page").hidden = !!text; }
+        function valid(c) {
+            if (!c || !/^\d{1,9}$/.test(c.f) || !/^\d{4,5}$/.test(c.y) || !/^(result|annual_report)$/.test(c.t) || !/^[1-9]\d{0,3}$/.test(c.p)) return null;
+            var b = String(c.b || "").split(",").map(Number);
+            return { file: "fincode=" + c.f + "&year=" + c.y + "&doc_type=" + c.t, page: +c.p, what: String(c.w || "").slice(0, 300),
+                box: b.length === 4 && b.every(function (x) { return x >= 0 && x <= 1; }) && b[2] > b[0] ? b : null };
+        }
+        async function draw(center) {
+            var my = ++turn, page = await doc.getPage(n);
+            if (my !== turn) return;
+            say("");
+            var ratio = window.devicePixelRatio || 1, scale = Math.max(.2, ($("box").clientWidth - 24) / page.getViewport({ scale: 1 }).width) * zoom;
+            var vp = page.getViewport({ scale: scale * ratio }), cv = document.createElement("canvas");
+            cv.id = "cv"; cv.width = vp.width; cv.height = vp.height; cv.style.width = vp.width / ratio + "px"; cv.style.height = vp.height / ratio + "px";
+            await page.render({ canvasContext: cv.getContext("2d"), viewport: vp }).promise;
+            if (my !== turn) return;
+            $("cv").replaceWith(cv);
+            $("page").style.width = vp.width / ratio + "px";
+            $("no").textContent = n + " / " + doc.numPages;
+            var b = n === at.page && at.box, h = $("hl");
+            h.hidden = !b;
+            if (b) { h.style.left = b[0] * 100 + "%"; h.style.top = b[1] * 100 + "%"; h.style.width = (b[2] - b[0]) * 100 + "%"; h.style.height = (b[3] - b[1]) * 100 + "%"; }
+            if (center && b) h.scrollIntoView({ block: "center", inline: "center" });
+            else if (center) $("box").scrollTop = 0;
+        }
+        async function show(c) {
+            c = valid(c);
+            if (!c) { if (!at) { say("This link isn't complete. Open it again from the sheet."); $("what").textContent = "Source PDF"; } return; }
+            at = c;
+            $("what").textContent = $("what").title = c.what || "Source PDF";
+            try {
+                if (file !== c.file) {
+                    file = c.file; doc = null; turn++;
+                    $("no").textContent = "";
+                    say("Loading the PDF…");
+                    var d = await lib.getDocument({ url: "https://api.goindiastocks.com/result_scraping/pdf?" + c.file }).promise;
+                    if (file !== c.file) return;
+                    doc = d;
+                } else if (!doc) return; // still loading: it opens at the newest number
+                n = Math.min(at.page, doc.numPages);
+                await draw(true);
+            } catch (e) { if (file === c.file) { file = ""; doc = null; say("Couldn't load this PDF. Try again in a moment."); } }
+        }
+        function go(d) { if (doc) { n = Math.min(doc.numPages, Math.max(1, n + d)); draw(true); } }
+        function size(k) { if (doc) { zoom = Math.min(4, Math.max(.4, zoom * k)); draw(); } }
+        $("prev").onclick = function () { go(-1); }; $("next").onclick = function () { go(1); };
+        $("in").onclick = function () { size(1.25); }; $("out").onclick = function () { size(.8); };
+        var q = new URLSearchParams(location.search), first = {};
+        ["f", "y", "t", "p", "b", "w"].forEach(function (k) { first[k] = q.get(k) || ""; });
+        show(first);
+        window.addEventListener("message", function (e) { if (e.origin === location.origin && e.data && e.data.goiaSource) show(e.data.goiaSource); });
+        if (q.get("d") === "1") {
+            var s = document.createElement("script");
+            s.src = "https://appsforoffice.microsoft.com/lib/1/hosted/office.js";
+            s.onload = function () {
+                Office.onReady(function () {
+                    if (!Office.context.ui || !Office.context.ui.addHandlerAsync) return;
+                    Office.context.ui.addHandlerAsync(Office.EventType.DialogParentMessageReceived, function (m) {
+                        try { show(JSON.parse(m.message).goiaSource); } catch (e) { /* not for us */ }
+                    });
+                });
+            };
+            document.head.appendChild(s);
+        }
+    })();
+</script>
+</body>
+</html>
