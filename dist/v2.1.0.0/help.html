@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>GoIndia Stocks Help</title>
+</head>
+<body>
+    <h1>GoIndia Stocks Help</h1>
+
+    <p>How to use the GoIndia Stocks formulas and the main features of the add-in.</p>
+    <ul>
+        <li>Formulas: <a href="#get">GIA.GET</a>, <a href="#entity">GIA.ENTITY</a></li>
+        <li>Features: <a href="#financials">Get Financials</a>, <a href="#as-reported">As Reported</a>, <a href="#models">Financial models</a>, <a href="#tablegpt">Data Wizard and TableGPT</a>, <a href="#datagpt">Ask DataGPT</a></li>
+    </ul>
+
+    <h2 id="get">GIA.GET(company, metric, period, [quarter])</h2>
+    <p>Looks up one financial figure for a company. Type it with just the company name, the metric, and a year, and it fills in on its own — it updates again whenever you change any of those three.</p>
+    <ul>
+        <li><b>company</b> — the company's name, e.g. "Tata Motors".</li>
+        <li><b>metric</b> — the financial metric to look up, e.g. "Revenue" or "Diluted EPS".</li>
+        <li><b>period</b> — the year to look up, e.g. 2026. You can also click a cell that already has a period like "FY26" or "Q3 FY26" in it.</li>
+        <li><b>quarter</b> (optional) — only for a quarterly figure: the quarter number, 1-4. Leave this out for the full-year figure.</li>
+    </ul>
+    <p>Example: <code>=GIA.GET("Tata Motors", "Revenue", 2026)</code></p>
+
+    <h2 id="entity">GIA.ENTITY(entityType, entityName, metricName, period)</h2>
+    <p>Looks up one figure for an entity that isn't a company — a sector, a PMS provider, an MTF/Bulk-Block company, an F&amp;O contract, a mutual fund scheme, and so on. Build it from the Table Builder's Formula Picker rather than typing it by hand, since the exact spelling of the entity name — and what counts as a valid period — varies by entity type.</p>
+    <ul>
+        <li><b>entityType</b> — the kind of entity, e.g. "Sector", "F&amp;O", "PMS", "MTF". Must match one of the entity types offered in the Formula Picker.</li>
+        <li><b>entityName</b> — the entity's own name: a sector name, a PMS provider, a specific F&amp;O contract, a mutual fund scheme, and so on, depending on entityType.</li>
+        <li><b>metricName</b> — the metric's name, exactly as shown in the Formula Picker's metric list for that entity type.</li>
+        <li><b>period</b> — the period to look up. Pick it from the Formula Picker rather than guessing the format — it varies by metric (a plain year, a quarter label, a calendar date, or "Latest").</li>
+    </ul>
+    <p>Example: <code>=GIA.ENTITY("Sector", "Information Technology", "Revenue Growth", "FY26")</code></p>
+
+    <h2 id="financials">Get Financials</h2>
+    <p>Downloads a company's financial data into your workbook. Click <b>Get Financials</b> in the GoIndia Stocks tab, select a company, tick the data you want and click <b>Download Data</b>.</p>
+    <ul>
+        <li><b>IndAS</b> and <b>Detailed</b> — two layouts of the annual and quarterly statements.</li>
+        <li><b>Operational</b> — the company's operating figures, on their own sheet.</li>
+        <li><b>As Reported</b> — the figures as printed in the company's own filings (see below).</li>
+    </ul>
+    <p>Downloading another company replaces the data sheets from the earlier download. To keep them, use a new workbook.</p>
+
+    <h2 id="as-reported">As Reported</h2>
+    <p>On the As Reported sheet, click a blue, underlined number to see the PDF page it came from, with the number highlighted. The page opens in the task pane. Click <b>Open full PDF</b> to see the whole document.</p>
+    <p>As Reported data isn't available for every company yet.</p>
+
+    <h2 id="models">Financial models</h2>
+    <p>When you select a company in Get Financials, the <b>Financial Model</b> card shows whether a model is ready.</p>
+    <ul>
+        <li><b>Get Model</b> adds the finished model to your workbook as new sheets. It is free.</li>
+        <li><b>Request Model</b> asks us to build one, usually in 15–20 minutes. It is free for the 500 largest companies by market value and ₹40 for others. The button shows the price before you click. If we can't build the model, the ₹40 goes back to your wallet.</li>
+        <li><b>Notify Me</b> tells you when a model that someone else requested is ready. It is free.</li>
+    </ul>
+    <p>We email you when your model is ready, and the add-in shows a message. You can request up to 5 models in 5 hours and 30 in a month. Models for banks and finance companies aren't available yet.</p>
+    <p>Models are AI-generated. Please check their figures and assumptions before relying on them.</p>
+
+    <h2 id="tablegpt">Data Wizard and TableGPT</h2>
+    <p>Click <b>Data Wizard</b> to build a table in your sheet. You can describe it to <b>TableGPT</b> in plain English, or click <b>Open Table Builder</b> to choose the companies, metrics and periods yourself.</p>
+    <p>Examples for TableGPT:</p>
+    <ul>
+        <li>"Revenue, EBITDA and PAT of the top 10 IT companies for FY26"</li>
+        <li>"Gold domestic prices for the past 10 days"</li>
+    </ul>
+
+    <h2 id="datagpt">Ask DataGPT</h2>
+    <p>A chat that answers questions about companies and can edit your sheet. In <b>Manual</b> mode it asks before changing anything. In <b>Auto</b> mode it edits without asking. AI answers can contain mistakes, so please check important figures.</p>
+
+    <h2 id="diagnostic">PING(), WHOAMI(), RECALCPROBE(), GETTABLE()</h2>
+    <p>These are internal diagnostic functions used during development to verify the add-in's own plumbing. They don't look up any real financial data and aren't meant for everyday use.</p>
+
+    <h2>Need more help?</h2>
+    <p>Contact us at: <a href="mailto:pranav@GoIndiaAdvisors.com">pranav@GoIndiaAdvisors.com</a></p>
+</body>
+</html>
+
+
