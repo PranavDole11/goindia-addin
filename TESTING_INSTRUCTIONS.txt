@@ -1,36 +1,49 @@
-Testing Instructions - GoIndia Excel Add-in
+Testing Instructions - GoIndia Excel Add-in (v2.1.0.0)
 
 Overview
-Authenticates users and populates Excel with company financial data. Two optional features call a third-party AI service (OpenRouter): an AI Financial Model builder, and DataGPT, a chat assistant that answers questions and can write to the sheet. Only company financial figures are sent - never credentials or personal data.
+The add-in signs users in and fills Excel with financial data for Indian listed companies. Two features, DataGPT and TableGPT, use a third-party AI service (OpenRouter). It receives the user's question and any workbook content needed to answer it, never the user's login details. Financial models are AI-generated in advance on our server.
 
 Setup
-1. Excel > Insert > Get Add-ins > My Add-ins > Upload My Add-in > upload manifest.xml.
-2. A "GoIndia Stocks" tab appears in the ribbon (not the Home tab). It has four buttons: Download Data, Ask DataGPT, Feedback, Profile.
-3. Click any button, then sign in:
+1. Open Excel (desktop or web) and load the add-in from the submitted manifest.
+2. A "GoIndia Stocks" tab appears in the ribbon with these buttons: Get Financials, Data Wizard, Ask DataGPT, Feedback, Profile, Log Out.
+3. Click Get Financials and sign in:
    Username: ut@gmail.com
    Password: 123
 
-Test account note: this account is not a real wallet customer, so its balance always reads Rs 0.00. It is deliberately exempt from all balance checks - the AI Financial Model toggle and the DataGPT send button both stay enabled despite the Rs 0.00.
+Test account: it has no wallet, so its balance shows a dash (-). It is exempt from balance checks, and none of the steps below cost anything.
 
-A. Download Data
-4. Click Download Data. Select a company (e.g. "ACC Ltd."). Leave the data-format tickboxes at their defaults.
-5. Optional: turn ON the AI Financial Model card (OFF by default). This sends the downloaded financials to OpenRouter to build a 5-year projected model. Takes ~30-90+ seconds with a progress status.
-6. Click Download Data. Sheets Key Financials, Quarterly Data, Annual Data and Index populate. If the AI model was enabled, 7 more sheets prefixed "FM " appear (Assumptions, Operational, P&L, Balance Sheet, Capex & FCF, Valuation & DCF, Summary).
-7. Verify all sheets populate correctly and FM sheets are fully computed, not blank.
+Please use "Tata Consultancy Services Ltd." where a company is needed. It has data for every feature; some smaller companies do not have As Reported data.
 
-B. DataGPT
-8. Click Ask DataGPT. Type a question, e.g. "What was ACC's revenue last year?" and press Enter.
-9. Progress steps appear while it works, then a formatted answer. Responses take ~10-60 seconds.
-10. The mode picker above the message box toggles between "Ask before writing" (default - prompts before editing the sheet) and "Write automatically". Test either.
+A. Get Financials - download data
+4. Click Get Financials and select Tata Consultancy Services Ltd.
+5. Under Financial Data, keep IndAS and Detailed ticked, and also tick Operational and As Reported.
+6. Click Download Data. These sheets are filled: Key Financials, Quarterly Data, Annual Data, Index, Operational Data and As Reported.
 
-C. Feedback and Profile
-11. Click Feedback, enter any text, submit. A confirmation appears.
-12. Click Profile to view the username, wallet balance with recent charges, and the Disclaimer. Confirm the Privacy Policy link in the manifest opens correctly.
+B. As Reported - see the source of a number
+7. Open the As Reported sheet and click any blue, underlined number. The PDF page it came from opens in the task pane with the number highlighted.
+8. Use - , + and Whole page to zoom. Click Open full PDF to see the whole document (a window on desktop, a browser tab on the web).
+9. Optional: select another company, such as Infosys Ltd., and download again with As Reported ticked. The add-in asks before replacing the earlier company's As Reported data.
 
-D. Data Wizard - Build tables populated with company data using natural language input
+C. Get Financials - financial model
+10. Select Tata Consultancy Services Ltd. The Financial Model card shows the quarter and a Get Model button.
+11. Click Get Model. The model's sheets are added to the workbook, with names that start with the company's short name. Nothing is charged.
+Note: other users can request a model for a company that does not have one. The test account can only get models that are ready.
+
+D. Data Wizard - build tables
+12. Click Data Wizard. In the TableGPT box, type "Top 10 IT companies by revenue" and send it. A table is added to the sheet.
+13. Click Open Table Builder to build a table by hand: choose companies, metrics and periods, then click Insert table.
+
+E. Ask DataGPT
+14. Click Ask DataGPT and ask "What was TCS's revenue last year?". Progress steps appear, then an answer. Most answers take 10-60 seconds.
+15. The menu below the message box switches between Manual (default: asks before editing the sheet) and Auto (edits without asking).
+
+F. Feedback, Profile and Log Out
+16. Click Feedback, enter any text and submit. A confirmation appears.
+17. Click Profile to see the username, wallet balance and disclaimer.
+18. Click Log Out to return to the sign-in screen.
 
 Notes
-- Test in Excel desktop or Excel on the web. All backend calls use HTTPS.
-- Test account is pre-configured to simulate customer use.
+- An internet connection is needed. All backend calls use HTTPS.
+- Get Model needs a version of Excel that can insert sheets from a file (ExcelApi 1.13). Older versions show a message instead.
 
 Contact: hello@goindiaadvisors.com

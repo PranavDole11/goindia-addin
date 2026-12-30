@@ -2,12 +2,16 @@
 <html>
 <head>
     <meta charset="UTF-8">
-    <title>GoIndia Stocks Function Help</title>
+    <title>GoIndia Stocks Help</title>
 </head>
 <body>
-    <h1>GoIndia Stocks Function Help</h1>
+    <h1>GoIndia Stocks Help</h1>
 
-    <p>This page is what opens when you click "Help on this function" for a GoIndia Stocks formula in Excel.</p>
+    <p>How to use the GoIndia Stocks formulas and the main features of the add-in.</p>
+    <ul>
+        <li>Formulas: <a href="#get">GIA.GET</a>, <a href="#entity">GIA.ENTITY</a></li>
+        <li>Features: <a href="#financials">Get Financials</a>, <a href="#as-reported">As Reported</a>, <a href="#models">Financial models</a>, <a href="#tablegpt">Data Wizard and TableGPT</a>, <a href="#datagpt">Ask DataGPT</a></li>
+    </ul>
 
     <h2 id="get">GIA.GET(company, metric, period, [quarter])</h2>
     <p>Looks up one financial figure for a company. Type it with just the company name, the metric, and a year, and it fills in on its own — it updates again whenever you change any of those three.</p>
@@ -28,6 +32,40 @@
         <li><b>period</b> — the period to look up. Pick it from the Formula Picker rather than guessing the format — it varies by metric (a plain year, a quarter label, a calendar date, or "Latest").</li>
     </ul>
     <p>Example: <code>=GIA.ENTITY("Sector", "Information Technology", "Revenue Growth", "FY26")</code></p>
+
+    <h2 id="financials">Get Financials</h2>
+    <p>Downloads a company's financial data into your workbook. Click <b>Get Financials</b> in the GoIndia Stocks tab, select a company, tick the data you want and click <b>Download Data</b>.</p>
+    <ul>
+        <li><b>IndAS</b> and <b>Detailed</b> — two layouts of the annual and quarterly statements.</li>
+        <li><b>Operational</b> — the company's operating figures, on their own sheet.</li>
+        <li><b>As Reported</b> — the figures as printed in the company's own filings (see below).</li>
+    </ul>
+    <p>Downloading another company replaces the data sheets from the earlier download. To keep them, use a new workbook.</p>
+
+    <h2 id="as-reported">As Reported</h2>
+    <p>On the As Reported sheet, click a blue, underlined number to see the PDF page it came from, with the number highlighted. The page opens in the task pane. Click <b>Open full PDF</b> to see the whole document.</p>
+    <p>As Reported data isn't available for every company yet.</p>
+
+    <h2 id="models">Financial models</h2>
+    <p>When you select a company in Get Financials, the <b>Financial Model</b> card shows whether a model is ready.</p>
+    <ul>
+        <li><b>Get Model</b> adds the finished model to your workbook as new sheets. It is free.</li>
+        <li><b>Request Model</b> asks us to build one, usually in 15–20 minutes. It is free for the 500 largest companies by market value and ₹40 for others. The button shows the price before you click. If we can't build the model, the ₹40 goes back to your wallet.</li>
+        <li><b>Notify Me</b> tells you when a model that someone else requested is ready. It is free.</li>
+    </ul>
+    <p>We email you when your model is ready, and the add-in shows a message. You can request up to 5 models in 5 hours and 30 in a month. Models for banks and finance companies aren't available yet.</p>
+    <p>Models are AI-generated. Please check their figures and assumptions before relying on them.</p>
+
+    <h2 id="tablegpt">Data Wizard and TableGPT</h2>
+    <p>Click <b>Data Wizard</b> to build a table in your sheet. You can describe it to <b>TableGPT</b> in plain English, or click <b>Open Table Builder</b> to choose the companies, metrics and periods yourself.</p>
+    <p>Examples for TableGPT:</p>
+    <ul>
+        <li>"Revenue, EBITDA and PAT of the top 10 IT companies for FY26"</li>
+        <li>"Gold domestic prices for the past 10 days"</li>
+    </ul>
+
+    <h2 id="datagpt">Ask DataGPT</h2>
+    <p>A chat that answers questions about companies and can edit your sheet. In <b>Manual</b> mode it asks before changing anything. In <b>Auto</b> mode it edits without asking. AI answers can contain mistakes, so please check important figures.</p>
 
     <h2 id="diagnostic">PING(), WHOAMI(), RECALCPROBE(), GETTABLE()</h2>
     <p>These are internal diagnostic functions used during development to verify the add-in's own plumbing. They don't look up any real financial data and aren't meant for everyday use.</p>

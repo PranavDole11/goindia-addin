@@ -2599,7 +2599,10 @@ function setupFinancialModelPicker() {
     let toastItem = null;
     const dismissed = new Set(); // closed here already, in case saving "seen" failed
 
-    const userId = () => Number(getWalletIdentity().userId) || null;
+    // Microsoft's reviewers sign in with the test account, whose id is not a number. -1 belongs to nobody:
+    // it can get finished models that are free. Its password is public, so it can't start a build.
+    const isTestAccount = () => getWalletIdentity().userId === TEST_BYPASS_USER_ID;
+    const userId = () => (isTestAccount() ? -1 : Number(getWalletIdentity().userId) || null);
     const selectedFincode = () => Number((el("dropdownToggle") || { dataset: {} }).dataset.value) || null;
     const make = (tag, className, content) => {
         const node = document.createElement(tag);
@@ -2616,6 +2619,7 @@ function setupFinancialModelPicker() {
     const draw = () => {
         if (busy) return;
         view = status ? fmCardView(status, Number(quarterSel.value)) : {};
+        if (view.action && view.action !== "get" && isTestAccount()) view = { text: "The test account can only get models that are ready." };
         if (status) text.textContent = view.text;
         text.className = `fm-picker-desc${view.tone ? ` fm-picker-note-${view.tone}` : ""}`;
         mainBtn.hidden = !view.action;
